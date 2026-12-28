@@ -55,3 +55,21 @@ func TestBM25FocusSelectionAndCJK(t *testing.T) {
 		t.Fatalf("expected WEB_READ_PAGE_CHANGED error, got changed=%v err=%v", changed, err)
 	}
 }
+
+func TestBM25BreadcrumbDoesNotOutrankSubstantiveSection(t *testing.T) {
+	md := strings.Join([]string{
+		"文档 · 隐私",
+		"",
+		"## 隐私政策与本地脱敏",
+		"本节详细解释了隐私保护、遥测关闭与发给供应商的内容脱敏机制，涵盖 API key 替换、本地模型脱敏与公网地址校验。",
+		"",
+		"## 其它章节",
+		strings.Repeat("这是一段与隐私无关的其他功能说明文字用于超过预算。", 40),
+	}, "\n")
+
+	doc := Parse(md)
+	res := doc.SelectByFocus("隐私 脱敏", 300)
+	if len(res.Selected) != 1 || res.Selected[0].ID != "s1" {
+		t.Fatalf("expected only substantive section s1 (dropping low-score 7-char breadcrumb s0), got %+v", res.Selected)
+	}
+}

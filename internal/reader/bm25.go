@@ -164,6 +164,9 @@ func (d Document) SelectByFocus(focus string, maxChars int) FocusResult {
 			tf[t] += 2.0 // Boost matches in section headings.
 		}
 		dl := float64(len(docTokens[i]) + len(headingTokens[i]))
+		// Floor document length to prevent ultra-short breadcrumbs (e.g. "Docs · Privacy")
+		// from receiving artificially inflated BM25 length-normalized scores.
+		effDL := math.Max(dl, 25.0)
 		score := 0.0
 		for _, qt := range qTerms {
 			freq := tf[qt]
@@ -173,8 +176,11 @@ func (d Document) SelectByFocus(focus string, maxChars int) FocusResult {
 			df := float64(docFreq[qt])
 			idf := math.Log(1.0 + (float64(n)-df+0.5)/(df+0.5))
 			num := freq * (bm25K1 + 1.0)
-			den := freq + bm25K1*(1.0-bm25B+bm25B*(dl/avgDL))
+			den := freq + bm25K1*(1.0-bm25B+bm25B*(effDL/avgDL))
 			score += idf * (num / den)
+		}
+		if d.Sections[i].Chars < 40 {
+			score *= 0.35
 		}
 		ranked[i] = scoredIdx{idx: i, score: score}
 	}
@@ -188,10 +194,17 @@ func (d Document) SelectByFocus(focus string, maxChars int) FocusResult {
 
 	chosenIdx := make(map[int]float64)
 	used := 0
+	topScore := 0.0
+	if len(ranked) > 0 {
+		topScore = ranked[0].score
+	}
 	for _, r := range ranked {
 		sec := d.Sections[r.idx]
 		if len(chosenIdx) > 0 && r.score == 0 {
 			break
+		}
+		if len(chosenIdx) > 0 && sec.Chars < 30 && topScore > 0 && r.score < topScore*0.20 {
+			continue
 		}
 		if used > 0 && used+sec.Chars > maxChars {
 			continue

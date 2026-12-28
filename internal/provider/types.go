@@ -2,7 +2,9 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -151,6 +153,33 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("%s HTTP %d: %s", e.Provider, e.StatusCode, e.Message)
 	}
 	return fmt.Sprintf("%s: %s", e.Provider, e.Message)
+}
+
+// IsProviderFault reports whether an error indicates an upstream provider/key/infrastructure
+// failure (rate limit, auth, quota, 5xx, timeout, network error) rather than a page-level or
+// request-level issue (e.g. target URL returning 404/410 or invalid user input).
+// Router rolling stats and circuit breakers only penalize providers on provider faults.
+func IsProviderFault(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var coolingErr *keypool.AllCoolingError
+	if errors.As(err, &coolingErr) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity, http.StatusUnsupportedMediaType:
+			return false
+		default:
+			return true
+		}
+	}
+	return true
 }
 
 // ExtractMarkdownTitle pulls the first ATX heading from Markdown text if no title was provided.

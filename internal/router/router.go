@@ -360,7 +360,9 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 	}
 
 	// 2. Singleflight coalescing for identical concurrent searches.
+	ranAsLeader := false
 	val, err, shared := r.searchSF.Do(cacheKey, func() (any, error) {
+		ranAsLeader = true
 		chain, err := r.resolveSearchChain(req.Provider)
 		if err != nil {
 			return nil, err
@@ -402,7 +404,7 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 	}
 
 	out := cloneSearchResponse(*(val.(*provider.SearchResponse)))
-	if shared {
+	if shared && !ranAsLeader {
 		r.coalescedCount.Add(1)
 		if out.Trace != nil {
 			out.Trace.Coalesced = true
@@ -447,7 +449,7 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 			})
 			return resp, nil
 		}
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && provider.IsProviderFault(err) {
 			r.searchStats.RecordFailure(p.Name())
 		}
 		errMsg := "nil response"
@@ -519,8 +521,8 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 				cancelAll()
 				return res.resp, nil
 			}
-			// Only penalize real failures, not sibling cancellation.
-			if hedgeCtx.Err() == nil && ctx.Err() == nil {
+			// Only penalize real provider faults, not sibling cancellation or 400 input errors.
+			if hedgeCtx.Err() == nil && ctx.Err() == nil && provider.IsProviderFault(res.err) {
 				r.searchStats.RecordFailure(res.name)
 			}
 			errMsg := "nil response"
@@ -631,7 +633,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 					graceCh = graceTimer.C
 				}
 			} else {
-				if fuseCtx.Err() == nil && ctx.Err() == nil {
+				if fuseCtx.Err() == nil && ctx.Err() == nil && provider.IsProviderFault(res.err) {
 					r.searchStats.RecordFailure(res.name)
 				}
 				errMsg := "nil response"
@@ -694,7 +696,9 @@ func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provide
 		sfKey = fmt.Sprintf("live:%d:%s", time.Now().UnixNano(), cacheKey)
 	}
 
+	ranAsLeader := false
 	val, err, shared := r.fetchSF.Do(sfKey, func() (any, error) {
+		ranAsLeader = true
 		chain, err := r.resolveFetchChain(req.Provider)
 		if err != nil {
 			return nil, err
@@ -713,7 +717,7 @@ func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provide
 				r.putCachedFetch(cacheKey, *resp)
 				return resp, nil
 			}
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && provider.IsProviderFault(err) {
 				r.fetchStats.RecordFailure(p.Name())
 			}
 			if err != nil {
@@ -730,7 +734,7 @@ func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provide
 	if err != nil {
 		return nil, err
 	}
-	if shared {
+	if shared && !ranAsLeader {
 		r.coalescedCount.Add(1)
 	}
 	out := *(val.(*provider.FetchResponse))
@@ -1051,10 +1055,14 @@ func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
 	if !ok {
 		return provider.FetchResponse{}, false
 	}
-	if r.now().After(ent.expiresAt) {
+	now := r.now()
+	if now.After(ent.expiresAt) {
 		delete(r.fetchCache, key)
 		return provider.FetchResponse{}, false
 	}
+	// Sliding TTL: keep an actively paginated / web_read document warm in cache.
+	ent.expiresAt = now.Add(r.cfg.Fetch.CacheTTL)
+	r.fetchCache[key] = ent
 	return ent.resp, true
 }
 

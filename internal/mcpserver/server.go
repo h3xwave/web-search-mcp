@@ -285,7 +285,7 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		fmt.Fprintf(&b, "### [%s] %s\n\n%s", sec.ID, sec.Heading, sec.Text)
 	}
 	if !res.ReturnedAll {
-		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, res.ContentID)
+		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, resp.Provider, res.ContentID)
 	}
 	return textResult(b.String()), nil, nil
 }

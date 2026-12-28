@@ -264,3 +264,61 @@ func TestRouterHedgedSearchCancelsSlowPrimary(t *testing.T) {
 		t.Errorf("hedged search took too long: %s", time.Since(start))
 	}
 }
+
+func TestRouterPage404DoesNotTripCircuitAndSingleflightCountsSaved(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchCacheTTL = 0
+
+	var searchCalls atomic.Int32
+	p := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			searchCalls.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			return &provider.SearchResponse{
+				Provider: "keenable",
+				Results:  []provider.SearchResult{{Title: "Hit", URL: "https://example.com"}},
+			}, nil
+		},
+		fetchFn: func(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			return nil, &provider.APIError{Provider: "keenable", StatusCode: 404, Message: "not found"}
+		},
+	}
+
+	r := NewWithProviders(cfg, []provider.Searcher{p}, []provider.Fetcher{p})
+
+	// 5 consecutive 404 target pages MUST NOT trip keenable's circuit breaker or record provider failures!
+	for i := 0; i < 5; i++ {
+		_, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/missing"})
+		if err == nil {
+			t.Fatalf("expected 404 error")
+		}
+	}
+	st := r.Status()
+	fs := st.FetchStats24h["keenable"]
+	if fs.Failures != 0 || fs.CircuitState != "closed" {
+		t.Fatalf("404 target URLs should not penalize provider or open circuit, got %+v", fs)
+	}
+
+	// 5 concurrent identical searches -> exactly 4 saved (coalesced), NOT 5!
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := r.Search(context.Background(), provider.SearchRequest{Query: "exact sf"})
+			if err != nil {
+				t.Errorf("search failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if searchCalls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", searchCalls.Load())
+	}
+	if got := r.Status().CoalescedHits; got != 4 {
+		t.Fatalf("expected exactly 4 coalesced follower hits (5-1), got %d", got)
+	}
+}
