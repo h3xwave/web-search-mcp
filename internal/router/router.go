@@ -1,0 +1,1133 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/netutil"
+	"github.com/h3xwave/web-search-mcp/internal/provider"
+	"github.com/h3xwave/web-search-mcp/internal/query"
+	"github.com/h3xwave/web-search-mcp/internal/state"
+	"github.com/h3xwave/web-search-mcp/internal/stats"
+)
+
+// Router coordinates multi-provider Search and Fetch with 5 routing policies,
+// 4 retrieval strategies (single/hedged/fused/auto), bilingual query hints,
+// singleflight request coalescing, TTL caches, 24h rolling telemetry, live quota sync,
+// and atomic non-secret state persistence.
+type Router struct {
+	cfg       *config.Config
+	searchers map[string]provider.Searcher
+	fetchers  map[string]provider.Fetcher
+	store     *state.Store
+
+	searchStats *stats.Tracker
+	fetchStats  *stats.Tracker
+
+	rrSearch atomic.Uint64
+	rrFetch  atomic.Uint64
+
+	coalescedCount atomic.Int64
+	searchCacheHit atomic.Int64
+	fetchCacheHit  atomic.Int64
+
+	searchSF singleflight.Group
+	fetchSF  singleflight.Group
+
+	cacheMu     sync.Mutex
+	fetchCache  map[string]fetchCacheEntry
+	searchCache map[string]searchCacheEntry
+
+	saveMu    sync.Mutex
+	saveTimer *time.Timer
+
+	now func() time.Time
+}
+
+type fetchCacheEntry struct {
+	resp      provider.FetchResponse
+	expiresAt time.Time
+}
+
+type searchCacheEntry struct {
+	resp      provider.SearchResponse
+	expiresAt time.Time
+}
+
+// New constructs a Router using the given Config, real HTTP clients, and optional state persistence.
+func New(cfg *config.Config) *Router {
+	apiClient := netutil.NewAPIClient(cfg.Network.Proxy, cfg.Server.ProviderTimeout)
+	keenable := provider.NewKeenableWithCooldown(cfg.Providers.Keenable, apiClient, cfg.Providers.CooldownMax)
+	tavily := provider.NewTavilyWithCooldown(cfg.Providers.Tavily, apiClient, cfg.Providers.CooldownMax)
+	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
+
+	return NewWithProviders(
+		cfg,
+		[]provider.Searcher{keenable, tavily},
+		[]provider.Fetcher{keenable, tavily, local},
+	)
+}
+
+// NewWithProviders builds a Router with injected Searcher/Fetcher implementations.
+func NewWithProviders(cfg *config.Config, searchers []provider.Searcher, fetchers []provider.Fetcher) *Router {
+	return NewWithProvidersAndClock(cfg, searchers, fetchers, time.Now)
+}
+
+// NewWithProvidersAndClock builds a Router with injectable clock for deterministic testing.
+func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher, fetchers []provider.Fetcher, now func() time.Time) *Router {
+	if now == nil {
+		now = time.Now
+	}
+	sm := make(map[string]provider.Searcher, len(searchers))
+	for _, s := range searchers {
+		sm[s.Name()] = s
+	}
+	fm := make(map[string]provider.Fetcher, len(fetchers))
+	for _, f := range fetchers {
+		fm[f.Name()] = f
+	}
+
+	r := &Router{
+		cfg:         cfg,
+		searchers:   sm,
+		fetchers:    fm,
+		store:       state.NewStore(cfg.Server.StateFile),
+		searchStats: stats.NewTracker(now),
+		fetchStats:  stats.NewTracker(now),
+		fetchCache:  make(map[string]fetchCacheEntry),
+		searchCache: make(map[string]searchCacheEntry),
+		now:         now,
+	}
+
+	r.loadState()
+
+	if r.store.Path() != "" {
+		r.searchStats.SetOnChange(r.scheduleSave)
+		r.fetchStats.SetOnChange(r.scheduleSave)
+		for _, p := range r.allProviders() {
+			if pa, ok := p.(provider.PoolAware); ok {
+				pa.SetOnKeyStateChange(r.scheduleSave)
+			}
+		}
+	}
+
+	return r
+}
+
+// StartBackground kicks off initial and periodic live quota sync until ctx is canceled.
+func (r *Router) StartBackground(ctx context.Context) {
+	interval := r.cfg.Providers.QuotaRefreshInterval
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	go func() {
+		// Initial lightweight sync right after startup.
+		syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = r.RefreshQuotas(syncCtx)
+		cancel()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = r.RefreshQuotas(tCtx)
+				tCancel()
+			}
+		}
+	}()
+}
+
+// Close cancels any pending debounce timer and flushes state atomically to disk.
+func (r *Router) Close() error {
+	r.saveMu.Lock()
+	if r.saveTimer != nil {
+		r.saveTimer.Stop()
+		r.saveTimer = nil
+	}
+	r.saveMu.Unlock()
+	return r.FlushState()
+}
+
+// RefreshQuotas concurrently syncs live usage/balance for every QuotaSyncer provider.
+func (r *Router) RefreshQuotas(ctx context.Context) map[string]string {
+	errs := make(map[string]string)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, p := range r.allProviders() {
+		if !p.Configured() {
+			continue
+		}
+		syncer, ok := p.(provider.QuotaSyncer)
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(name string, s provider.QuotaSyncer) {
+			defer wg.Done()
+			if err := s.SyncQuota(ctx); err != nil {
+				mu.Lock()
+				errs[name] = err.Error()
+				mu.Unlock()
+			}
+		}(p.Name(), syncer)
+	}
+	wg.Wait()
+	_ = r.FlushState()
+	return errs
+}
+
+// FlushState writes the current non-secret key pools and rolling stats to disk.
+func (r *Router) FlushState() error {
+	if r.store == nil || r.store.Path() == "" {
+		return nil
+	}
+	f := &state.File{
+		Version:     1,
+		Keys:        make(map[string]map[string]state.KeySnapshot),
+		SearchStats: r.searchStats.Export(),
+		FetchStats:  r.fetchStats.Export(),
+	}
+	for _, p := range r.allProviders() {
+		if pa, ok := p.(provider.PoolAware); ok {
+			f.Keys[p.Name()] = pa.ExportKeyState()
+		}
+	}
+	return r.store.Save(f)
+}
+
+func (r *Router) loadState() {
+	if r.store == nil || r.store.Path() == "" {
+		return
+	}
+	f, err := r.store.Load()
+	if err != nil || f == nil {
+		return
+	}
+	r.searchStats.Import(f.SearchStats)
+	r.fetchStats.Import(f.FetchStats)
+	for _, p := range r.allProviders() {
+		if pa, ok := p.(provider.PoolAware); ok {
+			if saved, exists := f.Keys[p.Name()]; exists {
+				pa.ImportKeyState(saved)
+			}
+		}
+	}
+}
+
+func (r *Router) scheduleSave() {
+	if r.store == nil || r.store.Path() == "" {
+		return
+	}
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	if r.saveTimer != nil {
+		return
+	}
+	r.saveTimer = time.AfterFunc(1500*time.Millisecond, func() {
+		r.saveMu.Lock()
+		r.saveTimer = nil
+		r.saveMu.Unlock()
+		_ = r.FlushState()
+	})
+}
+
+// StatusReport summarizes routing policy, retrieval strategy, cache/coalescing counters,
+// 24h rolling search/fetch metrics, and redacted per-key pool health.
+type StatusReport struct {
+	Policy         string                    `json:"policy"`
+	SearchStrategy string                    `json:"search_strategy"`
+	AdaptiveHedge  bool                      `json:"adaptive_hedge"`
+	SearchOrder    []string                  `json:"search_order"`
+	FetchOrder     []string                  `json:"fetch_order"`
+	ProxyMode      string                    `json:"proxy_mode"`
+	StateFile      string                    `json:"state_file,omitempty"`
+	SearchCache    int                       `json:"search_cache_entries"`
+	FetchCache     int                       `json:"fetch_cache_entries"`
+	SearchCacheHit int64                     `json:"search_cache_hits"`
+	FetchCacheHit  int64                     `json:"fetch_cache_hits"`
+	CoalescedHits  int64                     `json:"singleflight_coalesced_hits"`
+	SearchStats24h map[string]stats.Summary  `json:"search_stats_24h"`
+	FetchStats24h  map[string]stats.Summary  `json:"fetch_stats_24h"`
+	Providers      []provider.ProviderStatus `json:"providers"`
+	SyncErrors     map[string]string         `json:"quota_sync_errors,omitempty"`
+}
+
+func (r *Router) Status() StatusReport {
+	provs := r.allProviders()
+	list := make([]provider.ProviderStatus, 0, len(provs))
+	var searchNames, fetchNames []string
+	for _, p := range provs {
+		list = append(list, p.Status())
+		if _, ok := r.searchers[p.Name()]; ok {
+			searchNames = append(searchNames, p.Name())
+		}
+		if _, ok := r.fetchers[p.Name()]; ok {
+			fetchNames = append(fetchNames, p.Name())
+		}
+	}
+
+	r.cacheMu.Lock()
+	scCount := len(r.searchCache)
+	fcCount := len(r.fetchCache)
+	r.cacheMu.Unlock()
+
+	return StatusReport{
+		Policy:         r.cfg.Routing.Policy,
+		SearchStrategy: r.cfg.Routing.SearchStrategy,
+		AdaptiveHedge:  r.cfg.Routing.AdaptiveHedge,
+		SearchOrder:    append([]string(nil), r.cfg.Routing.SearchOrder...),
+		FetchOrder:     append([]string(nil), r.cfg.Routing.FetchOrder...),
+		ProxyMode:      r.cfg.Network.Proxy,
+		StateFile:      r.store.Path(),
+		SearchCache:    scCount,
+		FetchCache:     fcCount,
+		SearchCacheHit: r.searchCacheHit.Load(),
+		FetchCacheHit:  r.fetchCacheHit.Load(),
+		CoalescedHits:  r.coalescedCount.Load(),
+		SearchStats24h: r.searchStats.AllSummaries(searchNames),
+		FetchStats24h:  r.fetchStats.AllSummaries(fetchNames),
+		Providers:      list,
+	}
+}
+
+// Search executes a web search with bilingual query hint parsing, short-TTL caching,
+// singleflight deduplication, policy-based provider ranking, and single/hedged/fused execution.
+func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+	req.Query = strings.TrimSpace(req.Query)
+	if req.Query == "" {
+		return nil, errors.New("query is required")
+	}
+	if req.Count <= 0 {
+		req.Count = r.cfg.Routing.DefaultSearchCount
+	}
+	if req.Count > 20 {
+		req.Count = 20
+	}
+
+	// 1. Bilingual query hints (non-destructive; explicit args always win).
+	var hints query.Hints
+	var hintsSummary []string
+	if r.cfg.Routing.QueryHints {
+		hints = query.ParseHints(req.Query, r.now())
+		if len(hints.AllowedDomains) > 0 {
+			req.AllowedDomains = mergeUniqueStrings(req.AllowedDomains, hints.AllowedDomains)
+			req.Query = hints.CleanQuery
+			hintsSummary = append(hintsSummary, "site="+strings.Join(hints.AllowedDomains, ","))
+		}
+		if len(hints.BlockedDomains) > 0 {
+			req.BlockedDomains = mergeUniqueStrings(req.BlockedDomains, hints.BlockedDomains)
+			req.Query = hints.CleanQuery
+			hintsSummary = append(hintsSummary, "-site="+strings.Join(hints.BlockedDomains, ","))
+		}
+		if req.RecencyDays <= 0 && strings.TrimSpace(req.TimeRange) == "" && hints.TimeRange != "" {
+			req.TimeRange = hints.TimeRange
+			req.RecencyDays = hints.RecencyDays
+			hintsSummary = append(hintsSummary, "time_range="+hints.TimeRange)
+		}
+	} else {
+		hints.Intent = query.IntentGeneral
+	}
+
+	strategy := r.resolveStrategy(req.Strategy, hints.Intent, req.Provider)
+	cacheKey := buildSearchCacheKey(req, strategy)
+
+	if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
+		if cached, ok := r.getCachedSearch(cacheKey); ok {
+			r.searchCacheHit.Add(1)
+			cached.Cached = true
+			if cached.Trace != nil {
+				tr := *cached.Trace
+				tr.Cached = true
+				cached.Trace = &tr
+			}
+			return &cached, nil
+		}
+	}
+
+	// 2. Singleflight coalescing for identical concurrent searches.
+	val, err, shared := r.searchSF.Do(cacheKey, func() (any, error) {
+		chain, err := r.resolveSearchChain(req.Provider)
+		if err != nil {
+			return nil, err
+		}
+
+		names := make([]string, len(chain))
+		for i, c := range chain {
+			names[i] = c.Name()
+		}
+
+		trace := &provider.RoutingTrace{
+			Policy:         r.cfg.Routing.Policy,
+			Strategy:       strategy,
+			Intent:         string(hints.Intent),
+			CandidateOrder: names,
+			HintsApplied:   strings.Join(hintsSummary, " "),
+		}
+
+		var resp *provider.SearchResponse
+		switch {
+		case strategy == "fused" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
+			resp, err = r.searchFused(ctx, req, chain, trace)
+		case strategy == "hedged" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
+			resp, err = r.searchHedged(ctx, req, chain, trace)
+		default:
+			resp, err = r.searchSequential(ctx, req, chain, trace)
+		}
+		if err != nil {
+			return nil, err
+		}
+		resp.Trace = trace
+		if r.cfg.Routing.SearchCacheTTL > 0 {
+			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
+		}
+		return resp, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := cloneSearchResponse(*(val.(*provider.SearchResponse)))
+	if shared {
+		r.coalescedCount.Add(1)
+		if out.Trace != nil {
+			out.Trace.Coalesced = true
+		}
+	}
+	return &out, nil
+}
+
+func (r *Router) resolveStrategy(override string, intent query.Intent, explicitProvider string) string {
+	if explicitProvider != "" && !strings.EqualFold(explicitProvider, "auto") {
+		return "single"
+	}
+	st := strings.ToLower(strings.TrimSpace(override))
+	if st == "" {
+		st = r.cfg.Routing.SearchStrategy
+	}
+	if st == "auto" {
+		if intent == query.IntentFreshNews {
+			return "hedged"
+		}
+		return "single"
+	}
+	return st
+}
+
+func (r *Router) searchSequential(ctx context.Context, req provider.SearchRequest, chain []provider.Searcher, trace *provider.RoutingTrace) (*provider.SearchResponse, error) {
+	var failures []string
+	for _, p := range chain {
+		start := time.Now()
+		attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
+		resp, err := p.Search(attemptCtx, req)
+		cancel()
+		elapsed := time.Since(start)
+
+		if err == nil && resp != nil {
+			r.searchStats.RecordSuccess(p.Name(), elapsed)
+			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+				Provider:  p.Name(),
+				KeyHint:   resp.KeyHint,
+				ElapsedMs: elapsed.Milliseconds(),
+				Hits:      len(resp.Results),
+			})
+			return resp, nil
+		}
+		if ctx.Err() == nil {
+			r.searchStats.RecordFailure(p.Name())
+		}
+		errMsg := "nil response"
+		if err != nil {
+			errMsg = err.Error()
+		}
+		trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+			Provider:  p.Name(),
+			ElapsedMs: elapsed.Milliseconds(),
+			Error:     errMsg,
+		})
+		failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), errMsg))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
+}
+
+func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, chain []provider.Searcher, trace *provider.RoutingTrace) (*provider.SearchResponse, error) {
+	type outcome struct {
+		idx     int
+		name    string
+		resp    *provider.SearchResponse
+		err     error
+		elapsed time.Duration
+	}
+
+	delay := r.cfg.Routing.HedgeDelay
+	if r.cfg.Routing.AdaptiveHedge {
+		delay = r.searchStats.DynamicHedgeDelay(chain[0].Name(), r.cfg.Routing.HedgeDelay)
+	}
+	trace.HedgeDelayMs = delay.Milliseconds()
+
+	hedgeCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
+	ch := make(chan outcome, 2)
+	launch := func(idx int, p provider.Searcher) {
+		go func() {
+			start := time.Now()
+			pCtx, cancel := context.WithTimeout(hedgeCtx, r.cfg.Server.ProviderTimeout)
+			defer cancel()
+			resp, err := p.Search(pCtx, req)
+			ch <- outcome{idx: idx, name: p.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+		}()
+	}
+
+	launch(0, chain[0])
+	started := 1
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	var failures []string
+	finished := 0
+
+	for finished < started {
+		select {
+		case res := <-ch:
+			finished++
+			if res.err == nil && res.resp != nil {
+				r.searchStats.RecordSuccess(res.name, res.elapsed)
+				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+					Provider:  res.name,
+					KeyHint:   res.resp.KeyHint,
+					ElapsedMs: res.elapsed.Milliseconds(),
+					Hits:      len(res.resp.Results),
+				})
+				cancelAll()
+				return res.resp, nil
+			}
+			// Only penalize real failures, not sibling cancellation.
+			if hedgeCtx.Err() == nil && ctx.Err() == nil {
+				r.searchStats.RecordFailure(res.name)
+			}
+			errMsg := "nil response"
+			if res.err != nil {
+				errMsg = res.err.Error()
+			}
+			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+				Provider:  res.name,
+				ElapsedMs: res.elapsed.Milliseconds(),
+				Error:     errMsg,
+			})
+			failures = append(failures, fmt.Sprintf("%s: %s", res.name, errMsg))
+
+			if started < 2 && ctx.Err() == nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				launch(1, chain[1])
+				started = 2
+			}
+		case <-timer.C:
+			if started < 2 && ctx.Err() == nil {
+				launch(1, chain[1])
+				started = 2
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	if len(chain) > 2 && ctx.Err() == nil {
+		resp, err := r.searchSequential(ctx, req, chain[2:], trace)
+		if err == nil {
+			return resp, nil
+		}
+		failures = append(failures, err.Error())
+	}
+
+	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
+}
+
+func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, chain []provider.Searcher, trace *provider.RoutingTrace) (*provider.SearchResponse, error) {
+	type outcome struct {
+		name    string
+		resp    *provider.SearchResponse
+		err     error
+		elapsed time.Duration
+	}
+
+	fanout := min(2, len(chain))
+	startAll := time.Now()
+	fuseCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
+	ch := make(chan outcome, fanout)
+	weights := make(map[string]float64, fanout)
+
+	for i := 0; i < fanout; i++ {
+		p := chain[i]
+		_, _, headroom := r.providerHeadroom(p)
+		w := r.searchStats.AdaptiveScore(p.Name(), headroom)
+		if w < 0.2 {
+			w = 0.2
+		}
+		weights[p.Name()] = w
+
+		go func(s provider.Searcher) {
+			start := time.Now()
+			pCtx, cancel := context.WithTimeout(fuseCtx, r.cfg.Server.ProviderTimeout)
+			defer cancel()
+			resp, err := s.Search(pCtx, req)
+			ch <- outcome{name: s.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+		}(p)
+	}
+
+	var (
+		good       []*provider.SearchResponse
+		failures   []string
+		graceTimer *time.Timer
+		graceCh    <-chan time.Time
+	)
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	received := 0
+	for received < fanout {
+		select {
+		case res := <-ch:
+			received++
+			if res.err == nil && res.resp != nil {
+				r.searchStats.RecordSuccess(res.name, res.elapsed)
+				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+					Provider:  res.name,
+					KeyHint:   res.resp.KeyHint,
+					ElapsedMs: res.elapsed.Milliseconds(),
+					Hits:      len(res.resp.Results),
+				})
+				good = append(good, res.resp)
+				// Once the first provider succeeds, bound waiting for stragglers by fusion_grace.
+				if len(good) == 1 && received < fanout && r.cfg.Routing.FusionGrace > 0 {
+					graceTimer = time.NewTimer(r.cfg.Routing.FusionGrace)
+					graceCh = graceTimer.C
+				}
+			} else {
+				if fuseCtx.Err() == nil && ctx.Err() == nil {
+					r.searchStats.RecordFailure(res.name)
+				}
+				errMsg := "nil response"
+				if res.err != nil {
+					errMsg = res.err.Error()
+				}
+				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+					Provider:  res.name,
+					ElapsedMs: res.elapsed.Milliseconds(),
+					Error:     errMsg,
+				})
+				failures = append(failures, fmt.Sprintf("%s: %s", res.name, errMsg))
+			}
+		case <-graceCh:
+			cancelAll()
+			received = fanout // stop waiting for straggler
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	if len(good) > 0 {
+		return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+	}
+
+	if len(chain) > fanout && ctx.Err() == nil {
+		resp, err := r.searchSequential(ctx, req, chain[fanout:], trace)
+		if err == nil {
+			return resp, nil
+		}
+		failures = append(failures, err.Error())
+	}
+
+	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
+}
+
+// Fetch retrieves clean Markdown/text for a URL via policy-ranked providers with SSRF guard,
+// singleflight deduplication, and TTL caching.
+func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+	req.URL = strings.TrimSpace(req.URL)
+	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, false); err != nil {
+		return nil, err
+	}
+	if req.MaxChars <= 0 {
+		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
+	}
+
+	bypassCache := req.MaxAgeHours != nil && *req.MaxAgeHours == 0
+	cacheKey := buildFetchCacheKey(req)
+	if !bypassCache {
+		if cached, ok := r.getCachedFetch(cacheKey); ok {
+			r.fetchCacheHit.Add(1)
+			cached.Cached = true
+			return &cached, nil
+		}
+	}
+
+	sfKey := cacheKey
+	if bypassCache {
+		sfKey = fmt.Sprintf("live:%d:%s", time.Now().UnixNano(), cacheKey)
+	}
+
+	val, err, shared := r.fetchSF.Do(sfKey, func() (any, error) {
+		chain, err := r.resolveFetchChain(req.Provider)
+		if err != nil {
+			return nil, err
+		}
+
+		var failures []string
+		for _, p := range chain {
+			start := time.Now()
+			attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
+			resp, err := p.Fetch(attemptCtx, req)
+			cancel()
+			elapsed := time.Since(start)
+
+			if err == nil && resp != nil && strings.TrimSpace(resp.Content) != "" {
+				r.fetchStats.RecordSuccess(p.Name(), elapsed)
+				r.putCachedFetch(cacheKey, *resp)
+				return resp, nil
+			}
+			if ctx.Err() == nil {
+				r.fetchStats.RecordFailure(p.Name())
+			}
+			if err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", p.Name(), err))
+			} else {
+				failures = append(failures, fmt.Sprintf("%s: empty content", p.Name()))
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, fmt.Errorf("all fetch providers failed for %s (%s)", req.URL, strings.Join(failures, "; "))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		r.coalescedCount.Add(1)
+	}
+	out := *(val.(*provider.FetchResponse))
+	return &out, nil
+}
+
+func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, error) {
+	reqName := strings.ToLower(strings.TrimSpace(requested))
+	if reqName != "" && reqName != "auto" {
+		p, ok := r.searchers[reqName]
+		if !ok {
+			return nil, fmt.Errorf("unknown search provider %q (available: keenable, tavily)", requested)
+		}
+		if !p.Configured() {
+			return nil, fmt.Errorf("search provider %q is not configured (missing API key or disabled)", requested)
+		}
+		return []provider.Searcher{p}, nil
+	}
+
+	base := make([]provider.Searcher, 0, len(r.cfg.Routing.SearchOrder))
+	for _, name := range r.cfg.Routing.SearchOrder {
+		if p, ok := r.searchers[name]; ok && p.Configured() {
+			base = append(base, p)
+		}
+	}
+	if len(base) == 0 {
+		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY and/or TAVILY_API_KEY in config.yaml or environment)")
+	}
+	return r.rankSearchers(base), nil
+}
+
+func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error) {
+	reqName := strings.ToLower(strings.TrimSpace(requested))
+	if reqName != "" && reqName != "auto" {
+		p, ok := r.fetchers[reqName]
+		if !ok {
+			return nil, fmt.Errorf("unknown fetch provider %q (available: keenable, tavily, local)", requested)
+		}
+		if !p.Configured() {
+			return nil, fmt.Errorf("fetch provider %q is not configured (missing API key or disabled)", requested)
+		}
+		return []provider.Fetcher{p}, nil
+	}
+
+	base := make([]provider.Fetcher, 0, len(r.cfg.Routing.FetchOrder))
+	for _, name := range r.cfg.Routing.FetchOrder {
+		if p, ok := r.fetchers[name]; ok && p.Configured() {
+			base = append(base, p)
+		}
+	}
+	if len(base) == 0 {
+		return nil, errors.New("no fetch provider is configured")
+	}
+	return r.rankFetchers(base), nil
+}
+
+func (r *Router) rankSearchers(base []provider.Searcher) []provider.Searcher {
+	if len(base) <= 1 {
+		return base
+	}
+	orderIdx := make(map[string]int, len(base))
+	for i, p := range base {
+		orderIdx[p.Name()] = i
+	}
+
+	out := append([]provider.Searcher(nil), base...)
+	switch r.cfg.Routing.Policy {
+	case "ordered":
+		sort.SliceStable(out, func(i, j int) bool {
+			oi := r.searchStats.IsCircuitOpen(out[i].Name())
+			oj := r.searchStats.IsCircuitOpen(out[j].Name())
+			if oi != oj {
+				return !oi
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+
+	case "round_robin":
+		shift := int((r.rrSearch.Add(1) - 1) % uint64(len(out)))
+		rotated := make([]provider.Searcher, len(out))
+		for i := range out {
+			rotated[i] = out[(i+shift)%len(out)]
+		}
+		out = rotated
+
+	case "fastest":
+		sort.SliceStable(out, func(i, j int) bool {
+			si := r.searchStats.Summary(out[i].Name())
+			sj := r.searchStats.Summary(out[j].Name())
+			if (si.CircuitState == "open") != (sj.CircuitState == "open") {
+				return si.CircuitState != "open"
+			}
+			li := effectiveLatencyMs(si)
+			lj := effectiveLatencyMs(sj)
+			if li != lj {
+				return li < lj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+
+	case "cheapest":
+		sort.SliceStable(out, func(i, j int) bool {
+			hi, _, ri := r.providerHeadroom(out[i])
+			hj, _, rj := r.providerHeadroom(out[j])
+			if (hi > 0) != (hj > 0) {
+				return hi > 0
+			}
+			if math.Abs(ri-rj) > 1e-6 {
+				return ri > rj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+
+	default: // adaptive
+		sort.SliceStable(out, func(i, j int) bool {
+			_, _, ri := r.providerHeadroom(out[i])
+			_, _, rj := r.providerHeadroom(out[j])
+			si := r.searchStats.AdaptiveScore(out[i].Name(), ri)
+			sj := r.searchStats.AdaptiveScore(out[j].Name(), rj)
+			if math.Abs(si-sj) > 1e-4 {
+				return si > sj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+	}
+	return out
+}
+
+func (r *Router) rankFetchers(base []provider.Fetcher) []provider.Fetcher {
+	if len(base) <= 1 {
+		return base
+	}
+	// Separate API extractors from "local" fallback unless user explicitly put "local" first.
+	if base[0].Name() == "local" || r.cfg.Routing.Policy == "ordered" {
+		return base
+	}
+
+	var apis []provider.Fetcher
+	var local []provider.Fetcher
+	for _, f := range base {
+		if f.Name() == "local" {
+			local = append(local, f)
+		} else {
+			apis = append(apis, f)
+		}
+	}
+	if len(apis) <= 1 {
+		return append(apis, local...)
+	}
+
+	orderIdx := make(map[string]int, len(apis))
+	for i, p := range apis {
+		orderIdx[p.Name()] = i
+	}
+
+	switch r.cfg.Routing.Policy {
+	case "round_robin":
+		shift := int((r.rrFetch.Add(1) - 1) % uint64(len(apis)))
+		rotated := make([]provider.Fetcher, len(apis))
+		for i := range apis {
+			rotated[i] = apis[(i+shift)%len(apis)]
+		}
+		apis = rotated
+
+	case "fastest":
+		sort.SliceStable(apis, func(i, j int) bool {
+			si := r.fetchStats.Summary(apis[i].Name())
+			sj := r.fetchStats.Summary(apis[j].Name())
+			if (si.CircuitState == "open") != (sj.CircuitState == "open") {
+				return si.CircuitState != "open"
+			}
+			li := effectiveLatencyMs(si)
+			lj := effectiveLatencyMs(sj)
+			if li != lj {
+				return li < lj
+			}
+			return orderIdx[apis[i].Name()] < orderIdx[apis[j].Name()]
+		})
+
+	case "cheapest":
+		sort.SliceStable(apis, func(i, j int) bool {
+			hi, _, ri := r.providerHeadroom(apis[i])
+			hj, _, rj := r.providerHeadroom(apis[j])
+			if (hi > 0) != (hj > 0) {
+				return hi > 0
+			}
+			if math.Abs(ri-rj) > 1e-6 {
+				return ri > rj
+			}
+			return orderIdx[apis[i].Name()] < orderIdx[apis[j].Name()]
+		})
+
+	default: // adaptive
+		sort.SliceStable(apis, func(i, j int) bool {
+			_, _, ri := r.providerHeadroom(apis[i])
+			_, _, rj := r.providerHeadroom(apis[j])
+			si := r.fetchStats.AdaptiveScore(apis[i].Name(), ri)
+			sj := r.fetchStats.AdaptiveScore(apis[j].Name(), rj)
+			if math.Abs(si-sj) > 1e-4 {
+				return si > sj
+			}
+			return orderIdx[apis[i].Name()] < orderIdx[apis[j].Name()]
+		})
+	}
+	return append(apis, local...)
+}
+
+func (r *Router) providerHeadroom(p provider.Provider) (int, int, float64) {
+	if pa, ok := p.(provider.PoolAware); ok {
+		return pa.Headroom()
+	}
+	if p.Configured() {
+		return 1, 1, 0.8
+	}
+	return 0, 0, 0
+}
+
+func (r *Router) allProviders() []provider.Provider {
+	seen := make(map[string]struct{})
+	var out []provider.Provider
+	for _, name := range []string{"keenable", "tavily", "local"} {
+		if s, ok := r.searchers[name]; ok {
+			out = append(out, s)
+			seen[name] = struct{}{}
+			continue
+		}
+		if f, ok := r.fetchers[name]; ok {
+			if _, dup := seen[name]; !dup {
+				out = append(out, f)
+				seen[name] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func effectiveLatencyMs(s stats.Summary) int64 {
+	if s.Samples == 0 || s.P50Ms <= 0 {
+		return 1500 // neutral prior so unseen providers remain eligible
+	}
+	return s.P50Ms
+}
+
+func buildSearchCacheKey(req provider.SearchRequest, strategy string) string {
+	allowed := append([]string(nil), req.AllowedDomains...)
+	blocked := append([]string(nil), req.BlockedDomains...)
+	sort.Strings(allowed)
+	sort.Strings(blocked)
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(req.Provider)),
+		strategy,
+		req.Query,
+		fmt.Sprintf("%d", req.Count),
+		strings.Join(allowed, ","),
+		strings.Join(blocked, ","),
+		fmt.Sprintf("%d", req.RecencyDays),
+		strings.ToLower(strings.TrimSpace(req.TimeRange)),
+		strings.ToLower(strings.TrimSpace(req.SearchDepth)),
+		strings.ToLower(strings.TrimSpace(req.Mode)),
+	}, "\x00")
+}
+
+func buildFetchCacheKey(req provider.FetchRequest) string {
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(req.Provider)),
+		req.URL,
+		strings.TrimSpace(req.Prompt),
+		strings.ToLower(strings.TrimSpace(req.ExtractDepth)),
+	}, "\x00")
+}
+
+func (r *Router) getCachedSearch(key string) (provider.SearchResponse, bool) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	ent, ok := r.searchCache[key]
+	if !ok {
+		return provider.SearchResponse{}, false
+	}
+	if r.now().After(ent.expiresAt) {
+		delete(r.searchCache, key)
+		return provider.SearchResponse{}, false
+	}
+	return cloneSearchResponse(ent.resp), true
+}
+
+func (r *Router) putCachedSearch(key string, resp provider.SearchResponse) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	now := r.now()
+	for k, v := range r.searchCache {
+		if now.After(v.expiresAt) {
+			delete(r.searchCache, k)
+		}
+	}
+	if len(r.searchCache) >= 128 {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range r.searchCache {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(r.searchCache, oldestKey)
+		}
+	}
+	r.searchCache[key] = searchCacheEntry{
+		resp:      resp,
+		expiresAt: now.Add(r.cfg.Routing.SearchCacheTTL),
+	}
+}
+
+func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	ent, ok := r.fetchCache[key]
+	if !ok {
+		return provider.FetchResponse{}, false
+	}
+	if r.now().After(ent.expiresAt) {
+		delete(r.fetchCache, key)
+		return provider.FetchResponse{}, false
+	}
+	return ent.resp, true
+}
+
+func (r *Router) putCachedFetch(key string, resp provider.FetchResponse) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	now := r.now()
+	for k, v := range r.fetchCache {
+		if now.After(v.expiresAt) {
+			delete(r.fetchCache, k)
+		}
+	}
+	if len(r.fetchCache) >= r.cfg.Fetch.CacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range r.fetchCache {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(r.fetchCache, oldestKey)
+		}
+	}
+	r.fetchCache[key] = fetchCacheEntry{
+		resp:      resp,
+		expiresAt: now.Add(r.cfg.Fetch.CacheTTL),
+	}
+}
+
+func cloneSearchResponse(in provider.SearchResponse) provider.SearchResponse {
+	out := in
+	if in.FusedProviders != nil {
+		out.FusedProviders = append([]string(nil), in.FusedProviders...)
+	}
+	if in.Results != nil {
+		out.Results = make([]provider.SearchResult, len(in.Results))
+		for i, res := range in.Results {
+			out.Results[i] = res
+			if res.Sources != nil {
+				out.Results[i].Sources = append([]string(nil), res.Sources...)
+			}
+		}
+	}
+	if in.Trace != nil {
+		tr := *in.Trace
+		if in.Trace.CandidateOrder != nil {
+			tr.CandidateOrder = append([]string(nil), in.Trace.CandidateOrder...)
+		}
+		if in.Trace.Attempts != nil {
+			tr.Attempts = append([]provider.AttemptTrace(nil), in.Trace.Attempts...)
+		}
+		out.Trace = &tr
+	}
+	return out
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, item := range list {
+			v := strings.ToLower(strings.TrimSpace(item))
+			if v == "" {
+				continue
+			}
+			if _, ok := seen[v]; ok {
+				continue
+			}
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
+}

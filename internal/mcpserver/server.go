@@ -1,0 +1,445 @@
+package mcpserver
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/provider"
+	"github.com/h3xwave/web-search-mcp/internal/reader"
+	"github.com/h3xwave/web-search-mcp/internal/router"
+)
+
+const (
+	ServerName    = "web-search-mcp"
+	ServerVersion = "0.2.0"
+)
+
+// Server wraps the official MCP Go SDK server and exposes both stdio and Streamable HTTP transports.
+type Server struct {
+	cfg    *config.Config
+	router *router.Router
+	mcpSrv *mcp.Server
+}
+
+type webSearchInput struct {
+	Query          string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
+	Count          int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
+	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, or tavily"`
+	Strategy       string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
+	AllowedDomains []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
+	BlockedDomains []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
+	RecencyDays    int      `json:"recency_days,omitempty" jsonschema:"Only return pages published within the last N days"`
+	TimeRange      string   `json:"time_range,omitempty" jsonschema:"Optional relative time range: day, week, month, or year"`
+	SearchDepth    string   `json:"search_depth,omitempty" jsonschema:"Optional Tavily depth override: auto, basic, fast, ultra-fast, or advanced"`
+	Mode           string   `json:"mode,omitempty" jsonschema:"Optional Keenable mode override: pro or realtime"`
+	NoCache        bool     `json:"no_cache,omitempty" jsonschema:"Bypass the short-TTL search result cache and fetch live results"`
+	Explain        bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
+}
+
+type webFetchInput struct {
+	URL          string   `json:"url" jsonschema:"Public http or https URL to fetch"`
+	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000)"`
+	Offset       int      `json:"offset,omitempty" jsonschema:"Character offset to continue reading a previously truncated page"`
+	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, or local"`
+	Prompt       string   `json:"prompt,omitempty" jsonschema:"Optional extraction prompt (Keenable prompt extraction or Tavily focused chunk reranking)"`
+	ExtractDepth string   `json:"extract_depth,omitempty" jsonschema:"Optional Tavily extract depth: basic or advanced"`
+	MaxAgeHours  *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read; -1 index only; 0..720)"`
+}
+
+type webReadInput struct {
+	URL         string   `json:"url" jsonschema:"Public http or https URL to inspect"`
+	Focus       string   `json:"focus,omitempty" jsonschema:"Question or topic used to BM25-rank the most relevant sections"`
+	Section     string   `json:"section,omitempty" jsonschema:"Specific section ID from an earlier outline (e.g. s2) to read in full"`
+	ContentID   string   `json:"content_id,omitempty" jsonschema:"8-char content_id returned by an earlier outline call to detect live page changes"`
+	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Character budget for returned passages (default 6000)"`
+	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, or local"`
+	MaxAgeHours *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read)"`
+}
+
+type providersStatusInput struct {
+	RefreshQuota bool `json:"refresh_quota,omitempty" jsonschema:"When true, live-sync Tavily GET /usage and Keenable GET /v1/billing before returning status"`
+}
+
+// New creates a configured MCP server with all search/fetch/read tools registered.
+func New(cfg *config.Config, r *router.Router) *Server {
+	s := &Server{
+		cfg:    cfg,
+		router: r,
+		mcpSrv: mcp.NewServer(&mcp.Implementation{
+			Name:    ServerName,
+			Version: ServerVersion,
+		}, nil),
+	}
+
+	falseVal := false
+	trueVal := true
+	readOnlyOpen := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: &falseVal,
+		IdempotentHint:  true,
+		OpenWorldHint:   &trueVal,
+	}
+	readOnlyLocal := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: &falseVal,
+		IdempotentHint:  true,
+		OpenWorldHint:   &falseVal,
+	}
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "web_search",
+		Description: "Search the web with adaptive routing, smart quota-aware multi-key pooling, bilingual query hints, single/hedged/fused (RRF) strategies, and singleflight coalescing.",
+		Annotations: readOnlyOpen,
+	}, s.handleWebSearch)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "web_fetch",
+		Description: "Fetch and extract a web page as clean Markdown using adaptive Keenable / Tavily Extract routing with automatic failover to local Readability. Supports offset pagination backed by an in-memory cache.",
+		Annotations: readOnlyOpen,
+	}, s.handleWebFetch)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "web_read",
+		Description: "Read long web pages within a tight character budget using local BM25 section ranking (CN+EN). Pass focus to get top passages plus an outline (s0..sN) and content_id, then pass section + content_id to read any section in full.",
+		Annotations: readOnlyOpen,
+	}, s.handleWebRead)
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "providers_status",
+		Description: "Inspect routing policy, 24h rolling search/fetch P50/P90 latency & success rates, cache/singleflight stats, and redacted multi-key pool health & live quotas.",
+		Annotations: readOnlyLocal,
+	}, s.handleProvidersStatus)
+
+	return s
+}
+
+// MCPServer returns the underlying SDK server (useful for in-memory tests).
+func (s *Server) MCPServer() *mcp.Server {
+	return s.mcpSrv
+}
+
+// RunStdio serves MCP over stdin/stdout until ctx is canceled or EOF.
+func (s *Server) RunStdio(ctx context.Context) error {
+	return s.mcpSrv.Run(ctx, &mcp.StdioTransport{})
+}
+
+// NewHTTPHandler builds an http.Handler serving Streamable HTTP at cfg.Server.Path and /healthz.
+func (s *Server) NewHTTPHandler() http.Handler {
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return s.mcpSrv
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		JSONResponse:                 true,
+		PropagateRequestCancellation: true,
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle(s.cfg.Server.Path, s.withBearerAuth(mcpHandler))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":  "ok",
+			"name":    ServerName,
+			"version": ServerVersion,
+			"path":    s.cfg.Server.Path,
+		})
+	})
+	return mux
+}
+
+func (s *Server) withBearerAuth(next http.Handler) http.Handler {
+	expected := strings.TrimSpace(s.cfg.Server.BearerToken)
+	if expected == "" {
+		return next
+	}
+	expectedBytes := []byte("Bearer " + expected)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expectedBytes) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="web-search-mcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in webSearchInput) (*mcp.CallToolResult, any, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
+	defer cancel()
+
+	resp, err := s.router.Search(reqCtx, provider.SearchRequest{
+		Query:          in.Query,
+		Count:          in.Count,
+		Provider:       in.Provider,
+		Strategy:       in.Strategy,
+		AllowedDomains: in.AllowedDomains,
+		BlockedDomains: in.BlockedDomains,
+		RecencyDays:    in.RecencyDays,
+		TimeRange:      in.TimeRange,
+		SearchDepth:    in.SearchDepth,
+		Mode:           in.Mode,
+		NoCache:        in.NoCache,
+		Explain:        in.Explain,
+	})
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+
+	return textResult(formatSearchResponse(resp, in.Explain)), nil, nil
+}
+
+func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFetchInput) (*mcp.CallToolResult, any, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
+	defer cancel()
+
+	maxChars := in.MaxChars
+	if maxChars <= 0 {
+		maxChars = s.cfg.Fetch.DefaultMaxChars
+	}
+	if maxChars > s.cfg.Fetch.MaxCharsLimit {
+		maxChars = s.cfg.Fetch.MaxCharsLimit
+	}
+	offset := in.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
+		URL:          in.URL,
+		Provider:     in.Provider,
+		Prompt:       in.Prompt,
+		ExtractDepth: in.ExtractDepth,
+		MaxAgeHours:  in.MaxAgeHours,
+		MaxChars:     s.cfg.Fetch.MaxCharsLimit,
+	})
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+
+	return textResult(formatFetchResponse(resp, offset, maxChars)), nil, nil
+}
+
+func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in webReadInput) (*mcp.CallToolResult, any, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
+	defer cancel()
+
+	resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
+		URL:         in.URL,
+		Provider:    in.Provider,
+		MaxAgeHours: in.MaxAgeHours,
+		MaxChars:    s.cfg.Fetch.MaxCharsLimit,
+	})
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+
+	doc := reader.Parse(resp.Content)
+
+	if secID := strings.TrimSpace(in.Section); secID != "" {
+		sec, _, err := doc.GetSection(secID, strings.TrimSpace(in.ContentID))
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		var b strings.Builder
+		writePageHeader(&b, resp)
+		fmt.Fprintf(&b, "Content-ID: %s | Section: %s (%s, %d chars)\n\n", doc.ContentID, sec.ID, sec.Heading, sec.Chars)
+		b.WriteString(sec.Text)
+		return textResult(b.String()), nil, nil
+	}
+
+	maxChars := in.MaxChars
+	if maxChars <= 0 {
+		maxChars = 6000
+	}
+	if maxChars > s.cfg.Fetch.MaxCharsLimit {
+		maxChars = s.cfg.Fetch.MaxCharsLimit
+	}
+
+	res := doc.SelectByFocus(in.Focus, maxChars)
+	var b strings.Builder
+	writePageHeader(&b, resp)
+	fmt.Fprintf(&b, "Content-ID: %s | Total: %d chars | Sections: %d\n\n", res.ContentID, res.TotalChars, len(res.Outline))
+
+	b.WriteString("## Outline\n")
+	for _, sec := range res.Outline {
+		fmt.Fprintf(&b, "- `%s` %s (%d chars)\n", sec.ID, sec.Heading, sec.Chars)
+	}
+	b.WriteString("\n## Selected Passages\n\n")
+	for i, sec := range res.Selected {
+		if i > 0 {
+			b.WriteString("\n\n---\n\n")
+		}
+		fmt.Fprintf(&b, "### [%s] %s\n\n%s", sec.ID, sec.Heading, sec.Text)
+	}
+	if !res.ReturnedAll {
+		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, res.ContentID)
+	}
+	return textResult(b.String()), nil, nil
+}
+
+func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolRequest, in providersStatusInput) (*mcp.CallToolResult, any, error) {
+	var syncErrs map[string]string
+	if in.RefreshQuota {
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		syncErrs = s.router.RefreshQuotas(syncCtx)
+		cancel()
+	}
+	status := s.router.Status()
+	if len(syncErrs) > 0 {
+		status.SyncErrors = syncErrs
+	}
+	raw, err := json.MarshalIndent(status, "", "  ")
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	return textResult(string(raw)), nil, nil
+}
+
+func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Provider: %s", resp.Provider)
+	if resp.KeyHint != "" {
+		fmt.Fprintf(&b, " (%s)", resp.KeyHint)
+	}
+	flags := ""
+	if resp.Cached {
+		flags += ", cached"
+	}
+	if resp.Trace != nil && resp.Trace.Coalesced {
+		flags += ", coalesced"
+	}
+	fmt.Fprintf(&b, " | %d results | %dms%s\n\n", len(resp.Results), resp.Elapsed.Milliseconds(), flags)
+
+	if len(resp.Results) == 0 {
+		b.WriteString("No results found.")
+	} else {
+		for i, r := range resp.Results {
+			title := r.Title
+			if title == "" {
+				title = r.URL
+			}
+			fmt.Fprintf(&b, "%d. %s — %s", i+1, title, r.URL)
+			if r.PublishedAt != "" {
+				fmt.Fprintf(&b, " (%s)", r.PublishedAt)
+			}
+			if len(r.Sources) > 1 {
+				fmt.Fprintf(&b, " [%s]", strings.Join(r.Sources, "+"))
+			}
+			b.WriteByte('\n')
+			if r.Snippet != "" {
+				b.WriteString(r.Snippet)
+				b.WriteByte('\n')
+			}
+			if i+1 < len(resp.Results) {
+				b.WriteByte('\n')
+			}
+		}
+	}
+
+	if explain && resp.Trace != nil {
+		rawTrace, err := json.Marshal(resp.Trace)
+		if err == nil {
+			b.WriteString("\n\nRouting-Trace: ")
+			b.Write(rawTrace)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int) string {
+	runes := []rune(resp.Content)
+	total := len(runes)
+
+	var b strings.Builder
+	writePageHeader(&b, resp)
+	b.WriteByte('\n')
+
+	if offset >= total {
+		fmt.Fprintf(&b, "[Offset %d is at or beyond end of document (%d characters total)]", offset, total)
+		return b.String()
+	}
+
+	end := offset + maxChars
+	if end > total {
+		end = total
+	}
+	b.WriteString(string(runes[offset:end]))
+
+	if rem := total - end; rem > 0 {
+		fmt.Fprintf(&b, "\n\n[%d more characters: call web_fetch with offset=%d to read on]", rem, end)
+	}
+	return b.String()
+}
+
+func writePageHeader(b *strings.Builder, resp *provider.FetchResponse) {
+	fmt.Fprintf(b, "URL: %s\n", resp.URL)
+	if resp.Title != "" {
+		fmt.Fprintf(b, "Title: %s\n", resp.Title)
+	}
+	cacheNote := ""
+	if resp.Cached {
+		cacheNote = ", cached"
+	}
+	if resp.KeyHint != "" {
+		fmt.Fprintf(b, "Source: %s (%s%s, %dms)\n", resp.Provider, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds())
+	} else {
+		fmt.Fprintf(b, "Source: %s (%dms%s)\n", resp.Provider, resp.Elapsed.Milliseconds(), cacheNote)
+	}
+}
+
+func textResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: text},
+		},
+	}
+}
+
+func errorResult(msg string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: msg},
+		},
+	}
+}
+
+// ListenAndServeHTTP starts the Streamable HTTP server and shuts it down gracefully when ctx ends.
+func (s *Server) ListenAndServeHTTP(ctx context.Context) error {
+	httpSrv := &http.Server{
+		Addr:              s.cfg.Server.Addr,
+		Handler:           s.NewHTTPHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
+}

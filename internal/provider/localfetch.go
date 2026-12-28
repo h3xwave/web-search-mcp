@@ -1,0 +1,173 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
+	readability "codeberg.org/readeck/go-readability/v2"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/netutil"
+)
+
+const maxLocalFetchBytes = 8 << 20 // 8 MiB
+
+// LocalFetcher performs SSRF-guarded HTTP fetching with Readability + HTML-to-Markdown cleanup.
+type LocalFetcher struct {
+	cfg     config.FetchConfig
+	proxy   string
+	client  *http.Client
+	enabled bool
+}
+
+// NewLocalFetcher builds a local fallback fetcher.
+func NewLocalFetcher(fetchCfg config.FetchConfig, proxyMode string, timeout time.Duration) *LocalFetcher {
+	return &LocalFetcher{
+		cfg:     fetchCfg,
+		proxy:   proxyMode,
+		client:  netutil.NewSafeFetchClient(proxyMode, timeout, fetchCfg.AllowPrivateURLs),
+		enabled: true,
+	}
+}
+
+// NewLocalFetcherWithClient allows injecting a custom http.Client for testing.
+func NewLocalFetcherWithClient(fetchCfg config.FetchConfig, client *http.Client) *LocalFetcher {
+	return &LocalFetcher{
+		cfg:     fetchCfg,
+		client:  client,
+		enabled: true,
+	}
+}
+
+func (l *LocalFetcher) Name() string     { return "local" }
+func (l *LocalFetcher) Configured() bool { return l.enabled }
+
+func (l *LocalFetcher) Status() ProviderStatus {
+	return ProviderStatus{
+		Name:       "local",
+		Enabled:    l.enabled,
+		Configured: l.enabled,
+		Supports:   []string{"fetch"},
+	}
+}
+
+func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+	start := time.Now()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
+	if err != nil {
+		return nil, err
+	}
+	ua := l.cfg.LocalUserAgent
+	if ua == "" {
+		ua = "web-search-mcp/0.1"
+	}
+	httpReq.Header.Set("User-Agent", ua)
+	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml,text/markdown,text/plain;q=0.9,*/*;q=0.5")
+
+	resp, err := l.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("local fetch %s: %w", req.URL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("local fetch HTTP %d for %s", resp.StatusCode, req.URL)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalFetchBytes))
+	if err != nil {
+		return nil, fmt.Errorf("local fetch read body: %w", err)
+	}
+
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+
+	finalURL := req.URL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+
+	switch {
+	case isPlainTextMedia(mediaType):
+		text := strings.TrimSpace(string(body))
+		if text == "" {
+			return nil, fmt.Errorf("local fetch returned empty content for %s", finalURL)
+		}
+		return &FetchResponse{
+			Provider: "local",
+			URL:      finalURL,
+			Title:    ExtractMarkdownTitle(text),
+			Content:  text,
+			Elapsed:  time.Since(start),
+		}, nil
+
+	case mediaType == "" || mediaType == "text/html" || mediaType == "application/xhtml+xml":
+		title, md, err := extractHTMLToMarkdown(body, finalURL)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(md) == "" {
+			return nil, fmt.Errorf("local fetch extracted empty markdown for %s", finalURL)
+		}
+		return &FetchResponse{
+			Provider: "local",
+			URL:      finalURL,
+			Title:    title,
+			Content:  md,
+			Elapsed:  time.Since(start),
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("local fetch unsupported content-type %q for %s", mediaType, finalURL)
+	}
+}
+
+func isPlainTextMedia(mt string) bool {
+	switch mt {
+	case "text/plain", "text/markdown", "text/x-markdown", "application/json", "application/xml", "text/xml", "text/csv", "application/yaml", "text/yaml":
+		return true
+	default:
+		return strings.HasSuffix(mt, "+json") || strings.HasSuffix(mt, "+xml")
+	}
+}
+
+func extractHTMLToMarkdown(body []byte, pageURL string) (string, string, error) {
+	parsedURL, _ := url.Parse(pageURL)
+	article, err := readability.FromReader(bytes.NewReader(body), parsedURL)
+	if err == nil && article.Node != nil {
+		var htmlBuf bytes.Buffer
+		if renderErr := article.RenderHTML(&htmlBuf); renderErr == nil && htmlBuf.Len() > 0 {
+			if md, convErr := htmltomarkdown.ConvertString(htmlBuf.String()); convErr == nil && strings.TrimSpace(md) != "" {
+				title := strings.TrimSpace(article.Title())
+				if title == "" {
+					title = ExtractMarkdownTitle(md)
+				}
+				return title, strings.TrimSpace(md), nil
+			}
+		}
+	}
+
+	// Fallback: convert raw HTML directly if readability couldn't isolate an article node.
+	md, convErr := htmltomarkdown.ConvertString(string(body))
+	if convErr != nil {
+		return "", "", fmt.Errorf("convert html to markdown: %w", convErr)
+	}
+	md = strings.TrimSpace(md)
+	title := ""
+	if err == nil {
+		title = strings.TrimSpace(article.Title())
+	}
+	if title == "" {
+		title = ExtractMarkdownTitle(md)
+	}
+	return title, md, nil
+}

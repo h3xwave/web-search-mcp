@@ -1,0 +1,485 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds the full runtime configuration for web-search-mcp.
+type Config struct {
+	Server    ServerConfig    `yaml:"server"`
+	Network   NetworkConfig   `yaml:"network"`
+	Routing   RoutingConfig   `yaml:"routing"`
+	Fetch     FetchConfig     `yaml:"fetch"`
+	Providers ProvidersConfig `yaml:"providers"`
+}
+
+type ServerConfig struct {
+	Transport       string        `yaml:"transport"`
+	Addr            string        `yaml:"addr"`
+	Path            string        `yaml:"path"`
+	BearerToken     string        `yaml:"bearer_token"`
+	RequestTimeout  time.Duration `yaml:"request_timeout"`
+	ProviderTimeout time.Duration `yaml:"provider_timeout"`
+	StateFile       string        `yaml:"state_file"`
+}
+
+type NetworkConfig struct {
+	Proxy string `yaml:"proxy"`
+}
+
+type RoutingConfig struct {
+	SearchOrder        []string      `yaml:"search_order"`
+	FetchOrder         []string      `yaml:"fetch_order"`
+	Policy             string        `yaml:"policy"`
+	SearchStrategy     string        `yaml:"search_strategy"`
+	AdaptiveHedge      bool          `yaml:"adaptive_hedge"`
+	HedgeDelay         time.Duration `yaml:"hedge_delay"`
+	FusionGrace        time.Duration `yaml:"fusion_grace"`
+	SearchCacheTTL     time.Duration `yaml:"search_cache_ttl"`
+	QueryHints         bool          `yaml:"query_hints"`
+	DefaultSearchCount int           `yaml:"default_search_count"`
+}
+
+type FetchConfig struct {
+	DefaultMaxChars  int           `yaml:"default_max_chars"`
+	MaxCharsLimit    int           `yaml:"max_chars_limit"`
+	CacheTTL         time.Duration `yaml:"cache_ttl"`
+	CacheMaxEntries  int           `yaml:"cache_max_entries"`
+	AllowPrivateURLs bool          `yaml:"allow_private_urls"`
+	LocalUserAgent   string        `yaml:"local_user_agent"`
+}
+
+type ProvidersConfig struct {
+	QuotaRefreshInterval time.Duration  `yaml:"quota_refresh_interval"`
+	CooldownMax          time.Duration  `yaml:"cooldown_max"`
+	Keenable             KeenableConfig `yaml:"keenable"`
+	Tavily               TavilyConfig   `yaml:"tavily"`
+}
+
+type KeenableConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	AppTitle    string   `yaml:"app_title"`
+	SearchMode  string   `yaml:"search_mode"`
+	AllowPublic bool     `yaml:"allow_public"`
+}
+
+type TavilyConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	APIKeys      []string `yaml:"api_keys"`
+	KeyStrategy  string   `yaml:"key_strategy"`
+	BaseURL      string   `yaml:"base_url"`
+	SearchDepth  string   `yaml:"search_depth"`
+	ExtractDepth string   `yaml:"extract_depth"`
+}
+
+// Default returns a Config populated with safe, production-ready defaults.
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Transport:       "stdio",
+			Addr:            "127.0.0.1:3430",
+			Path:            "/mcp",
+			RequestTimeout:  45 * time.Second,
+			ProviderTimeout: 15 * time.Second,
+			StateFile:       "off",
+		},
+		Network: NetworkConfig{
+			Proxy: "auto",
+		},
+		Routing: RoutingConfig{
+			SearchOrder:        []string{"keenable", "tavily"},
+			FetchOrder:         []string{"keenable", "tavily", "local"},
+			Policy:             "adaptive",
+			SearchStrategy:     "single",
+			AdaptiveHedge:      true,
+			HedgeDelay:         1200 * time.Millisecond,
+			FusionGrace:        2500 * time.Millisecond,
+			SearchCacheTTL:     2 * time.Minute,
+			QueryHints:         true,
+			DefaultSearchCount: 6,
+		},
+		Fetch: FetchConfig{
+			DefaultMaxChars:  15000,
+			MaxCharsLimit:    100000,
+			CacheTTL:         10 * time.Minute,
+			CacheMaxEntries:  128,
+			AllowPrivateURLs: false,
+			LocalUserAgent:   "web-search-mcp/0.2 (+https://github.com/h3xwave/web-search-mcp)",
+		},
+		Providers: ProvidersConfig{
+			QuotaRefreshInterval: 15 * time.Minute,
+			CooldownMax:          60 * time.Minute,
+			Keenable: KeenableConfig{
+				Enabled:     true,
+				KeyStrategy: "smart",
+				BaseURL:     "https://api.keenable.ai",
+				AppTitle:    "web-search-mcp",
+				SearchMode:  "pro",
+				AllowPublic: false,
+			},
+			Tavily: TavilyConfig{
+				Enabled:      true,
+				KeyStrategy:  "smart",
+				BaseURL:      "https://api.tavily.com",
+				SearchDepth:  "auto",
+				ExtractDepth: "basic",
+			},
+		},
+	}
+}
+
+// Load reads YAML config (if path is given or default file exists), merges
+// environment variable overrides, normalizes values, and validates settings.
+func Load(path string) (*Config, error) {
+	cfg := Default()
+
+	resolved := strings.TrimSpace(path)
+	if resolved == "" {
+		resolved = strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_CONFIG"))
+	}
+	var configDir string
+	if resolved != "" {
+		raw, err := os.ReadFile(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", resolved, err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", resolved, err)
+		}
+		configDir = filepath.Dir(resolved)
+	} else if _, err := os.Stat("config.yaml"); err == nil {
+		raw, err := os.ReadFile("config.yaml")
+		if err != nil {
+			return nil, fmt.Errorf("read config.yaml: %w", err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config.yaml: %w", err)
+		}
+		configDir = "."
+	}
+
+	applyEnvOverrides(cfg)
+	normalize(cfg, configDir)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func applyEnvOverrides(cfg *Config) {
+	if v := firstEnv("KEENABLE_API_KEYS", "KEENABLE_API_KEY"); v != "" {
+		cfg.Providers.Keenable.APIKeys = SplitKeys(v)
+	}
+	if v := firstEnv("TAVILY_API_KEYS", "TAVILY_API_KEY"); v != "" {
+		cfg.Providers.Tavily.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("KEENABLE_BASE_URL")); v != "" {
+		cfg.Providers.Keenable.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TAVILY_BASE_URL")); v != "" {
+		cfg.Providers.Tavily.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("KEENABLE_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Keenable.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TAVILY_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Tavily.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
+		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_PROXY")); v != "" {
+		cfg.Network.Proxy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_TRANSPORT")); v != "" {
+		cfg.Server.Transport = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_ADDR")); v != "" {
+		cfg.Server.Addr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_PATH")); v != "" {
+		cfg.Server.Path = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_BEARER_TOKEN")); v != "" {
+		cfg.Server.BearerToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_STATE_FILE")); v != "" {
+		cfg.Server.StateFile = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_SEARCH_ORDER")); v != "" {
+		cfg.Routing.SearchOrder = SplitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_FETCH_ORDER")); v != "" {
+		cfg.Routing.FetchOrder = SplitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_POLICY")); v != "" {
+		cfg.Routing.Policy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_SEARCH_STRATEGY")); v != "" {
+		cfg.Routing.SearchStrategy = v
+	}
+}
+
+func normalize(cfg *Config, configDir string) {
+	cfg.Server.Transport = strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
+	if cfg.Server.Transport == "" {
+		cfg.Server.Transport = "stdio"
+	}
+	if cfg.Server.Path == "" {
+		cfg.Server.Path = "/mcp"
+	}
+	if !strings.HasPrefix(cfg.Server.Path, "/") {
+		cfg.Server.Path = "/" + cfg.Server.Path
+	}
+	if cfg.Server.RequestTimeout <= 0 {
+		cfg.Server.RequestTimeout = 45 * time.Second
+	}
+	if cfg.Server.ProviderTimeout <= 0 {
+		cfg.Server.ProviderTimeout = 15 * time.Second
+	}
+	sf := strings.TrimSpace(cfg.Server.StateFile)
+	if strings.EqualFold(sf, "off") || strings.EqualFold(sf, "none") {
+		cfg.Server.StateFile = ""
+	} else if sf != "" && !filepath.IsAbs(sf) && configDir != "" && configDir != "." {
+		cfg.Server.StateFile = filepath.Join(configDir, sf)
+	} else {
+		cfg.Server.StateFile = sf
+	}
+
+	if cfg.Network.Proxy == "" {
+		cfg.Network.Proxy = "auto"
+	}
+
+	cfg.Routing.Policy = strings.ToLower(strings.TrimSpace(cfg.Routing.Policy))
+	if cfg.Routing.Policy == "" {
+		cfg.Routing.Policy = "adaptive"
+	}
+	cfg.Routing.SearchStrategy = strings.ToLower(strings.TrimSpace(cfg.Routing.SearchStrategy))
+	if cfg.Routing.SearchStrategy == "" {
+		cfg.Routing.SearchStrategy = "single"
+	}
+	if cfg.Routing.HedgeDelay <= 0 {
+		cfg.Routing.HedgeDelay = 1200 * time.Millisecond
+	}
+	if cfg.Routing.FusionGrace <= 0 {
+		cfg.Routing.FusionGrace = 2500 * time.Millisecond
+	}
+	if cfg.Routing.SearchCacheTTL < 0 {
+		cfg.Routing.SearchCacheTTL = 0
+	}
+	if cfg.Routing.DefaultSearchCount <= 0 {
+		cfg.Routing.DefaultSearchCount = 6
+	}
+	if cfg.Routing.DefaultSearchCount > 20 {
+		cfg.Routing.DefaultSearchCount = 20
+	}
+	cfg.Routing.SearchOrder = normalizeProviderList(cfg.Routing.SearchOrder)
+	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
+
+	if cfg.Fetch.DefaultMaxChars <= 0 {
+		cfg.Fetch.DefaultMaxChars = 15000
+	}
+	if cfg.Fetch.MaxCharsLimit <= 0 {
+		cfg.Fetch.MaxCharsLimit = 100000
+	}
+	if cfg.Fetch.DefaultMaxChars > cfg.Fetch.MaxCharsLimit {
+		cfg.Fetch.DefaultMaxChars = cfg.Fetch.MaxCharsLimit
+	}
+	if cfg.Fetch.CacheTTL <= 0 {
+		cfg.Fetch.CacheTTL = 10 * time.Minute
+	}
+	if cfg.Fetch.CacheMaxEntries <= 0 {
+		cfg.Fetch.CacheMaxEntries = 128
+	}
+
+	if cfg.Providers.QuotaRefreshInterval <= 0 {
+		cfg.Providers.QuotaRefreshInterval = 15 * time.Minute
+	}
+	if cfg.Providers.CooldownMax <= 0 {
+		cfg.Providers.CooldownMax = 60 * time.Minute
+	}
+
+	cfg.Providers.Keenable.APIKeys = dedupeKeys(cfg.Providers.Keenable.APIKeys)
+	cfg.Providers.Keenable.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Keenable.BaseURL), "/")
+	if cfg.Providers.Keenable.BaseURL == "" {
+		cfg.Providers.Keenable.BaseURL = "https://api.keenable.ai"
+	}
+	if cfg.Providers.Keenable.AppTitle == "" {
+		cfg.Providers.Keenable.AppTitle = "web-search-mcp"
+	}
+	cfg.Providers.Keenable.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Keenable.KeyStrategy)
+	cfg.Providers.Keenable.SearchMode = strings.ToLower(strings.TrimSpace(cfg.Providers.Keenable.SearchMode))
+	if cfg.Providers.Keenable.SearchMode == "" {
+		cfg.Providers.Keenable.SearchMode = "pro"
+	}
+
+	cfg.Providers.Tavily.APIKeys = dedupeKeys(cfg.Providers.Tavily.APIKeys)
+	cfg.Providers.Tavily.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Tavily.BaseURL), "/")
+	if cfg.Providers.Tavily.BaseURL == "" {
+		cfg.Providers.Tavily.BaseURL = "https://api.tavily.com"
+	}
+	cfg.Providers.Tavily.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Tavily.KeyStrategy)
+	cfg.Providers.Tavily.SearchDepth = strings.ToLower(strings.TrimSpace(cfg.Providers.Tavily.SearchDepth))
+	if cfg.Providers.Tavily.SearchDepth == "" {
+		cfg.Providers.Tavily.SearchDepth = "auto"
+	}
+	cfg.Providers.Tavily.ExtractDepth = strings.ToLower(strings.TrimSpace(cfg.Providers.Tavily.ExtractDepth))
+	if cfg.Providers.Tavily.ExtractDepth == "" {
+		cfg.Providers.Tavily.ExtractDepth = "basic"
+	}
+}
+
+// Validate verifies enum fields and basic invariants.
+func (c *Config) Validate() error {
+	var errs []error
+	switch c.Server.Transport {
+	case "stdio", "http":
+	default:
+		errs = append(errs, fmt.Errorf("invalid server.transport %q (want stdio or http)", c.Server.Transport))
+	}
+	switch c.Routing.Policy {
+	case "adaptive", "ordered", "round_robin", "fastest", "cheapest":
+	default:
+		errs = append(errs, fmt.Errorf("invalid routing.policy %q (want adaptive, ordered, round_robin, fastest, or cheapest)", c.Routing.Policy))
+	}
+	switch c.Routing.SearchStrategy {
+	case "single", "hedged", "fused", "auto":
+	default:
+		errs = append(errs, fmt.Errorf("invalid routing.search_strategy %q (want single, hedged, fused, or auto)", c.Routing.SearchStrategy))
+	}
+	switch c.Providers.Keenable.SearchMode {
+	case "pro", "realtime":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.keenable.search_mode %q (want pro or realtime)", c.Providers.Keenable.SearchMode))
+	}
+	switch c.Providers.Tavily.SearchDepth {
+	case "auto", "basic", "fast", "ultra-fast", "advanced":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.tavily.search_depth %q", c.Providers.Tavily.SearchDepth))
+	}
+	switch c.Providers.Tavily.ExtractDepth {
+	case "basic", "advanced":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.tavily.extract_depth %q (want basic or advanced)", c.Providers.Tavily.ExtractDepth))
+	}
+	for _, p := range c.Routing.SearchOrder {
+		if p != "keenable" && p != "tavily" {
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q", p))
+		}
+	}
+	for _, p := range c.Routing.FetchOrder {
+		if p != "keenable" && p != "tavily" && p != "local" {
+			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// SplitKeys splits comma/newline/semicolon-separated API keys and trims whitespace.
+func SplitKeys(raw string) []string {
+	f := func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ';'
+	}
+	parts := strings.FieldsFunc(raw, f)
+	return dedupeKeys(parts)
+}
+
+// SplitCSV splits comma-separated names and normalizes lowercase.
+func SplitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	return normalizeProviderList(parts)
+}
+
+// MaskKey returns a safe redacted preview of an API key for logs and status output.
+func MaskKey(key string) string {
+	k := strings.TrimSpace(key)
+	if len(k) == 0 {
+		return "(empty)"
+	}
+	if len(k) <= 8 {
+		return "***"
+	}
+	if len(k) <= 14 {
+		return k[:2] + "…" + k[len(k)-3:]
+	}
+	return k[:5] + "…" + k[len(k)-4:]
+}
+
+func firstEnv(names ...string) string {
+	for _, name := range names {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseBoolEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeKeyStrategy(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ordered", "order":
+		return "ordered"
+	case "round_robin", "round-robin", "turns":
+		return "round_robin"
+	case "least_used", "least-used", "quota":
+		return "least_used"
+	case "smart", "weighted", "":
+		return "smart"
+	default:
+		return "smart"
+	}
+}
+
+func normalizeProviderList(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		v := strings.ToLower(strings.TrimSpace(it))
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func dedupeKeys(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		for _, sub := range strings.Split(it, ",") {
+			v := strings.TrimSpace(sub)
+			if v == "" {
+				continue
+			}
+			if _, ok := seen[v]; ok {
+				continue
+			}
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
+}

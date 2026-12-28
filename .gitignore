@@ -1,0 +1,24 @@
+# Local secrets & runtime config / persisted state
+config.yaml
+config.local.yaml
+state.json
+*.state.json
+.env
+.env.*
+
+# Build outputs
+/bin/
+/dist/
+*.exe
+/web-search-mcp
+/web-search-mcp-*
+
+# Test / coverage artifacts
+coverage.out
+*.test
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

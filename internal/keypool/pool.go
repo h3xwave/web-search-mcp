@@ -1,0 +1,784 @@
+package keypool
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/state"
+)
+
+const (
+	StrategySmart      = "smart"
+	StrategyLeastUsed  = "least_used"
+	StrategyRoundRobin = "round_robin"
+	StrategyOrdered    = "ordered"
+
+	probeLeaseTTL = 60 * time.Second
+	emaAlpha      = 0.25
+)
+
+// QuotaInfo represents live-synced quota/balance telemetry for a single key.
+type QuotaInfo struct {
+	Used         int64
+	Limit        int64
+	QuotaKnown   bool
+	BalanceUSD   float64
+	BalanceKnown bool
+	Plan         string
+	SyncedAt     time.Time
+}
+
+// Candidate represents an API key selected to attempt a request.
+type Candidate struct {
+	Index    int
+	Key      string
+	Masked   string
+	HalfOpen bool // true when this caller holds the exclusive half-open recovery probe lease
+}
+
+// KeyStatus is a strictly redacted health & quota snapshot for observability.
+type KeyStatus struct {
+	Index               int     `json:"index"`
+	Masked              string  `json:"masked"`
+	State               string  `json:"state"` // healthy | half_open | cooling | exhausted
+	CooldownRemainingMs int64   `json:"cooldown_remaining_ms,omitempty"`
+	ConsecutiveFailures int     `json:"consecutive_failures,omitempty"`
+	EMALatencyMs        float64 `json:"ema_latency_ms,omitempty"`
+	Successes           int64   `json:"successes"`
+	Failures            int64   `json:"failures"`
+	LocalCallsMonth     int64   `json:"local_calls_month,omitempty"`
+	QuotaUsed           int64   `json:"quota_used,omitempty"`
+	QuotaLimit          int64   `json:"quota_limit,omitempty"`
+	QuotaRemaining      int64   `json:"quota_remaining,omitempty"`
+	QuotaKnown          bool    `json:"quota_known,omitempty"`
+	BalanceUSD          float64 `json:"balance_usd,omitempty"`
+	BalanceKnown        bool    `json:"balance_known,omitempty"`
+	Plan                string  `json:"plan,omitempty"`
+	QuotaSyncedAt       string  `json:"quota_synced_at,omitempty"`
+	LastError           string  `json:"last_error,omitempty"`
+}
+
+// AllCoolingError indicates that all configured keys are cooling down or exhausted.
+type AllCoolingError struct {
+	Provider        string
+	NextAvailableIn time.Duration
+	AllExhausted    bool
+}
+
+func (e *AllCoolingError) Error() string {
+	if e.AllExhausted {
+		return fmt.Sprintf("%s: all API keys are quota-exhausted", e.Provider)
+	}
+	return fmt.Sprintf("%s: all API keys are cooling down (next available in %s)", e.Provider, e.NextAvailableIn.Round(time.Second))
+}
+
+type slot struct {
+	key                 string
+	hash                string
+	masked              string
+	coolingUntil        time.Time
+	consecutiveFailures int
+	probeInFlight       bool
+	probeExpiresAt      time.Time
+	emaLatencyMs        float64
+	successes           int64
+	failures            int64
+	localCallsMonth     int64
+	monthKey            string
+	lastError           string
+	quotaUsed           int64
+	quotaLimit          int64
+	quotaKnown          bool
+	balanceUSD          float64
+	balanceKnown        bool
+	plan                string
+	quotaSyncedAt       time.Time
+	lastPickedSeq       uint64
+}
+
+// Pool manages multi-key selection, quota-aware balancing, exponential-backoff cooldowns,
+// half-open single-flight recovery probes, and non-secret state persistence.
+type Pool struct {
+	mu          sync.Mutex
+	provider    string
+	strategy    string
+	maxCooldown time.Duration
+	slots       []slot
+	cursor      int
+	pickSeq     uint64
+	now         func() time.Time
+	onChange    func()
+}
+
+// New creates a Pool from API keys with default 60m cooldown ceiling.
+func New(provider string, keys []string, strategy string) *Pool {
+	return NewWithOptions(provider, keys, strategy, 60*time.Minute, time.Now)
+}
+
+// NewWithClock creates a Pool with an injectable clock (for deterministic unit tests).
+func NewWithClock(provider string, keys []string, strategy string, now func() time.Time) *Pool {
+	return NewWithOptions(provider, keys, strategy, 60*time.Minute, now)
+}
+
+// NewWithOptions creates a Pool with custom cooldown ceiling and clock.
+func NewWithOptions(provider string, keys []string, strategy string, maxCooldown time.Duration, now func() time.Time) *Pool {
+	if now == nil {
+		now = time.Now
+	}
+	if maxCooldown <= 0 {
+		maxCooldown = 60 * time.Minute
+	}
+	st := normalizeStrategy(strategy)
+	monthKey := now().UTC().Format("2006-01")
+
+	slots := make([]slot, 0, len(keys))
+	for _, k := range keys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			continue
+		}
+		slots = append(slots, slot{
+			key:      trimmed,
+			hash:     HashKey(provider, trimmed),
+			masked:   config.MaskKey(trimmed),
+			monthKey: monthKey,
+		})
+	}
+	return &Pool{
+		provider:    provider,
+		strategy:    st,
+		maxCooldown: maxCooldown,
+		slots:       slots,
+		now:         now,
+	}
+}
+
+// SetOnChange registers an optional callback invoked after state-mutating operations.
+func (p *Pool) SetOnChange(fn func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onChange = fn
+}
+
+func (p *Pool) notifyChange() {
+	p.mu.Lock()
+	fn := p.onChange
+	p.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// HashKey computes a stable non-reversible key identifier for safe state persistence.
+func HashKey(provider, key string) string {
+	sum := sha256.Sum256([]byte(provider + ":" + strings.TrimSpace(key)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// Len returns the number of keys managed by this pool.
+func (p *Pool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.slots)
+}
+
+// Strategy returns the active key picking strategy.
+func (p *Pool) Strategy() string {
+	return p.strategy
+}
+
+// KeysForSync returns index + raw key for internal quota-sync callers.
+func (p *Pool) KeysForSync() []Candidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]Candidate, len(p.slots))
+	for i := range p.slots {
+		out[i] = Candidate{Index: i, Key: p.slots[i].key, Masked: p.slots[i].masked}
+	}
+	return out
+}
+
+// Headroom returns (healthyKeyCount, totalKeyCount, averageRemainingQuotaRatio in [0,1]).
+// Used by the adaptive/cheapest router to score provider capacity.
+func (p *Pool) Headroom() (healthy int, total int, quotaRatio float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	total = len(p.slots)
+	if total == 0 {
+		return 0, 0, 0
+	}
+	now := p.now()
+	var sumRatio float64
+	for i := range p.slots {
+		s := &p.slots[i]
+		if isExhausted(s) {
+			continue
+		}
+		if !s.coolingUntil.IsZero() && now.Before(s.coolingUntil) {
+			continue
+		}
+		healthy++
+		sumRatio += slotQuotaHeadroom(s)
+	}
+	if healthy == 0 {
+		return 0, total, 0
+	}
+	return healthy, total, sumRatio / float64(healthy)
+}
+
+// PickOrder returns the ordered list of keys to attempt for a single request.
+// Keys in expired cooldown enter half-open state with a single-flight probe lease:
+// only one concurrent caller may probe a half-open key at a time, and callers MUST
+// call RecordSuccess, RecordFailure, or ReleaseAttempt on every candidate tried/unused.
+func (p *Pool) PickOrder() ([]Candidate, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	n := len(p.slots)
+	if n == 0 {
+		return nil, nil
+	}
+
+	now := p.now()
+	curMonth := now.UTC().Format("2006-01")
+	for i := range p.slots {
+		if p.slots[i].monthKey != curMonth {
+			p.slots[i].monthKey = curMonth
+			p.slots[i].localCallsMonth = 0
+		}
+		// Expire stale probe leases so a crashed/canceled caller never locks a slot.
+		if p.slots[i].probeInFlight && !p.slots[i].probeExpiresAt.IsZero() && !now.Before(p.slots[i].probeExpiresAt) {
+			p.slots[i].probeInFlight = false
+			p.slots[i].probeExpiresAt = time.Time{}
+		}
+	}
+
+	type scoredSlot struct {
+		idx      int
+		halfOpen bool
+		score    float64
+	}
+
+	var available []scoredSlot
+	var minWait time.Duration
+	exhaustedCount := 0
+	coolingCount := 0
+
+	for i := 0; i < n; i++ {
+		s := &p.slots[i]
+		if isExhausted(s) {
+			exhaustedCount++
+			continue
+		}
+		if !s.coolingUntil.IsZero() && now.Before(s.coolingUntil) {
+			coolingCount++
+			wait := s.coolingUntil.Sub(now)
+			if minWait == 0 || wait < minWait {
+				minWait = wait
+			}
+			continue
+		}
+		if s.consecutiveFailures > 0 {
+			// Cooldown expired -> half-open probe candidate (single-flight).
+			if s.probeInFlight {
+				coolingCount++
+				wait := time.Second
+				if !s.probeExpiresAt.IsZero() && s.probeExpiresAt.After(now) {
+					wait = s.probeExpiresAt.Sub(now)
+				}
+				if minWait == 0 || wait < minWait {
+					minWait = wait
+				}
+				continue
+			}
+			available = append(available, scoredSlot{
+				idx:      i,
+				halfOpen: true,
+				score:    p.scoreSlotLocked(s, true),
+			})
+			continue
+		}
+		available = append(available, scoredSlot{
+			idx:      i,
+			halfOpen: false,
+			score:    p.scoreSlotLocked(s, false),
+		})
+	}
+
+	if len(available) == 0 {
+		return nil, &AllCoolingError{
+			Provider:        p.provider,
+			NextAvailableIn: minWait,
+			AllExhausted:    exhaustedCount == n && coolingCount == 0,
+		}
+	}
+
+	switch p.strategy {
+	case StrategyRoundRobin:
+		start := p.cursor % n
+		sort.SliceStable(available, func(i, j int) bool {
+			// Prefer fully healthy keys before half-open probes unless none exist.
+			if available[i].halfOpen != available[j].halfOpen {
+				return !available[i].halfOpen
+			}
+			di := (available[i].idx - start + n) % n
+			dj := (available[j].idx - start + n) % n
+			return di < dj
+		})
+		p.cursor = (available[0].idx + 1) % n
+
+	case StrategyOrdered:
+		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].halfOpen != available[j].halfOpen {
+				return !available[i].halfOpen
+			}
+			return available[i].idx < available[j].idx
+		})
+
+	case StrategyLeastUsed:
+		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].halfOpen != available[j].halfOpen {
+				return !available[i].halfOpen
+			}
+			si, sj := &p.slots[available[i].idx], &p.slots[available[j].idx]
+			hi, hj := slotQuotaHeadroom(si), slotQuotaHeadroom(sj)
+			if math.Abs(hi-hj) > 1e-6 {
+				return hi > hj
+			}
+			if si.localCallsMonth != sj.localCallsMonth {
+				return si.localCallsMonth < sj.localCallsMonth
+			}
+			return si.lastPickedSeq < sj.lastPickedSeq
+		})
+
+	default: // StrategySmart
+		sort.SliceStable(available, func(i, j int) bool {
+			if math.Abs(available[i].score-available[j].score) > 1e-6 {
+				return available[i].score > available[j].score
+			}
+			si, sj := &p.slots[available[i].idx], &p.slots[available[j].idx]
+			return si.lastPickedSeq < sj.lastPickedSeq
+		})
+	}
+
+	p.pickSeq++
+	p.slots[available[0].idx].lastPickedSeq = p.pickSeq
+
+	out := make([]Candidate, len(available))
+	for i, av := range available {
+		s := &p.slots[av.idx]
+		if av.halfOpen {
+			s.probeInFlight = true
+			s.probeExpiresAt = now.Add(probeLeaseTTL)
+		}
+		out[i] = Candidate{
+			Index:    av.idx,
+			Key:      s.key,
+			Masked:   s.masked,
+			HalfOpen: av.halfOpen,
+		}
+	}
+	return out, nil
+}
+
+// ReleaseUnused releases any half-open probe leases for candidates that were not attempted
+// (for example, because an earlier candidate succeeded or ctx was canceled).
+func (p *Pool) ReleaseUnused(candidates []Candidate, fromIdx int) {
+	if fromIdx >= len(candidates) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := fromIdx; i < len(candidates); i++ {
+		c := candidates[i]
+		if !c.HalfOpen || c.Index < 0 || c.Index >= len(p.slots) {
+			continue
+		}
+		p.slots[c.Index].probeInFlight = false
+		p.slots[c.Index].probeExpiresAt = time.Time{}
+	}
+}
+
+// CancelAttempt releases a half-open lease when a call fails due to caller cancellation
+// (not an upstream key problem).
+func (p *Pool) CancelAttempt(index int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.slots) {
+		return
+	}
+	p.slots[index].probeInFlight = false
+	p.slots[index].probeExpiresAt = time.Time{}
+}
+
+// RecordSuccess marks a key healthy, resets its failure streak, updates EMA latency,
+// and advances local usage tracking.
+func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.slots) {
+		p.mu.Unlock()
+		return
+	}
+	s := &p.slots[index]
+	s.successes++
+	s.localCallsMonth++
+	s.consecutiveFailures = 0
+	s.coolingUntil = time.Time{}
+	s.probeInFlight = false
+	s.probeExpiresAt = time.Time{}
+	s.lastError = ""
+	if s.quotaKnown {
+		s.quotaUsed++
+	}
+	if elapsed > 0 {
+		ms := float64(elapsed.Milliseconds())
+		if ms < 1 {
+			ms = 1
+		}
+		if s.emaLatencyMs <= 0 {
+			s.emaLatencyMs = ms
+		} else {
+			s.emaLatencyMs = emaAlpha*ms + (1-emaAlpha)*s.emaLatencyMs
+		}
+	}
+	p.mu.Unlock()
+	p.notifyChange()
+}
+
+// RecordFailure records a failure, releases any half-open lease, and applies
+// exponential-backoff cooldown with deterministic jitter for retryable key/upstream errors.
+// Returns true if another key should be tried.
+func (p *Pool) RecordFailure(index int, statusCode int, retryAfter time.Duration, reason string) bool {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.slots) {
+		p.mu.Unlock()
+		return false
+	}
+
+	s := &p.slots[index]
+	s.failures++
+	s.probeInFlight = false
+	s.probeExpiresAt = time.Time{}
+	s.lastError = sanitizeErr(reason, s.key)
+
+	base, retryable := BaseCooldownForStatus(statusCode, retryAfter)
+	if !retryable {
+		// 400 Bad Request / invalid URL is a request issue, not a key issue.
+		p.mu.Unlock()
+		p.notifyChange()
+		return false
+	}
+
+	s.consecutiveFailures++
+	cooldown := computeBackoff(base, s.consecutiveFailures, p.maxCooldown, s.hash, retryAfter > 0)
+	if cooldown > 0 {
+		s.coolingUntil = p.now().Add(cooldown)
+	}
+	p.mu.Unlock()
+	p.notifyChange()
+	return true
+}
+
+// UpdateQuota stores live-synced quota/balance metrics for a single key slot.
+func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.slots) {
+		p.mu.Unlock()
+		return
+	}
+	s := &p.slots[index]
+	if q.QuotaKnown {
+		s.quotaKnown = true
+		s.quotaUsed = q.Used
+		s.quotaLimit = q.Limit
+	}
+	if q.BalanceKnown {
+		s.balanceKnown = true
+		s.balanceUSD = q.BalanceUSD
+	}
+	if q.Plan != "" {
+		s.plan = q.Plan
+	}
+	if !q.SyncedAt.IsZero() {
+		s.quotaSyncedAt = q.SyncedAt
+	} else {
+		s.quotaSyncedAt = p.now()
+	}
+	p.mu.Unlock()
+	p.notifyChange()
+}
+
+// Snapshot returns a strictly redacted view of all keys in the pool.
+func (p *Pool) Snapshot() []KeyStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := p.now()
+	out := make([]KeyStatus, len(p.slots))
+	for i := range p.slots {
+		s := &p.slots[i]
+		st := KeyStatus{
+			Index:               i,
+			Masked:              s.masked,
+			State:               "healthy",
+			ConsecutiveFailures: s.consecutiveFailures,
+			EMALatencyMs:        math.Round(s.emaLatencyMs*10) / 10,
+			Successes:           s.successes,
+			Failures:            s.failures,
+			LocalCallsMonth:     s.localCallsMonth,
+			QuotaUsed:           s.quotaUsed,
+			QuotaLimit:          s.quotaLimit,
+			QuotaKnown:          s.quotaKnown,
+			BalanceUSD:          math.Round(s.balanceUSD*10000) / 10000,
+			BalanceKnown:        s.balanceKnown,
+			Plan:                s.plan,
+			LastError:           s.lastError,
+		}
+		if s.quotaKnown && s.quotaLimit > 0 {
+			rem := s.quotaLimit - s.quotaUsed
+			if rem < 0 {
+				rem = 0
+			}
+			st.QuotaRemaining = rem
+		}
+		if !s.quotaSyncedAt.IsZero() {
+			st.QuotaSyncedAt = s.quotaSyncedAt.UTC().Format(time.RFC3339)
+		}
+		switch {
+		case isExhausted(s):
+			st.State = "exhausted"
+		case !s.coolingUntil.IsZero() && now.Before(s.coolingUntil):
+			st.State = "cooling"
+			st.CooldownRemainingMs = s.coolingUntil.Sub(now).Milliseconds()
+		case s.consecutiveFailures > 0:
+			st.State = "half_open"
+		}
+		out[i] = st
+	}
+	return out
+}
+
+// ExportState produces a non-secret map keyed by SHA-256 hash for disk persistence.
+func (p *Pool) ExportState() map[string]state.KeySnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	out := make(map[string]state.KeySnapshot, len(p.slots))
+	for i := range p.slots {
+		s := &p.slots[i]
+		out[s.hash] = state.KeySnapshot{
+			Masked:              s.masked,
+			CoolingUntil:        s.coolingUntil,
+			ConsecutiveFailures: s.consecutiveFailures,
+			EMALatencyMs:        s.emaLatencyMs,
+			Successes:           s.successes,
+			Failures:            s.failures,
+			LocalCallsMonth:     s.localCallsMonth,
+			MonthKey:            s.monthKey,
+			LastError:           s.lastError,
+			QuotaUsed:           s.quotaUsed,
+			QuotaLimit:          s.quotaLimit,
+			QuotaKnown:          s.quotaKnown,
+			BalanceUSD:          s.balanceUSD,
+			BalanceKnown:        s.balanceKnown,
+			Plan:                s.plan,
+			QuotaSyncedAt:       s.quotaSyncedAt,
+		}
+	}
+	return out
+}
+
+// ImportState restores non-secret state for matching key hashes after a restart.
+func (p *Pool) ImportState(saved map[string]state.KeySnapshot) {
+	if len(saved) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	curMonth := p.now().UTC().Format("2006-01")
+	for i := range p.slots {
+		s := &p.slots[i]
+		snap, ok := saved[s.hash]
+		if !ok {
+			continue
+		}
+		s.coolingUntil = snap.CoolingUntil
+		s.consecutiveFailures = snap.ConsecutiveFailures
+		s.emaLatencyMs = snap.EMALatencyMs
+		s.successes = snap.Successes
+		s.failures = snap.Failures
+		if snap.MonthKey == curMonth {
+			s.localCallsMonth = snap.LocalCallsMonth
+			s.monthKey = snap.MonthKey
+		}
+		s.lastError = snap.LastError
+		s.quotaUsed = snap.QuotaUsed
+		s.quotaLimit = snap.QuotaLimit
+		s.quotaKnown = snap.QuotaKnown
+		s.balanceUSD = snap.BalanceUSD
+		s.balanceKnown = snap.BalanceKnown
+		s.plan = snap.Plan
+		s.quotaSyncedAt = snap.QuotaSyncedAt
+	}
+}
+
+func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool) float64 {
+	// 1. Quota / usage headroom (55%): heavily favors keys with abundant remaining credits.
+	quotaScore := slotQuotaHeadroom(s)
+
+	// 2. Latency score (25%): 0..1 where lower EMA latency scores higher (neutral 0.7 if unseen).
+	latencyScore := 0.7
+	if s.emaLatencyMs > 0 {
+		latencyScore = 1.0 / (1.0 + s.emaLatencyMs/2000.0)
+	}
+
+	// 3. Reliability score (20%): Laplace-smoothed success rate.
+	relScore := float64(s.successes+2) / float64(s.successes+s.failures+2)
+
+	total := 0.55*quotaScore + 0.25*latencyScore + 0.20*relScore
+	if halfOpen {
+		// Deprioritize half-open recovery probes behind fully healthy keys so probes
+		// naturally run once healthy headroom is low or on failover, while still recovering promptly.
+		total *= 0.65
+	}
+	return total
+}
+
+func slotQuotaHeadroom(s *slot) float64 {
+	if s.quotaKnown && s.quotaLimit > 0 {
+		rem := float64(s.quotaLimit-s.quotaUsed) / float64(s.quotaLimit)
+		if rem < 0 {
+			return 0
+		}
+		if rem > 1 {
+			return 1
+		}
+		return rem
+	}
+	if s.balanceKnown {
+		if s.balanceUSD <= 0 {
+			return 0
+		}
+		// Saturating curve approaching 1.0 as available USD grows.
+		return s.balanceUSD / (s.balanceUSD + 2.0)
+	}
+	// When no live quota has been synced yet, prefer keys with fewer local calls this month.
+	return 1.0 / (1.0 + float64(s.localCallsMonth)/50.0)
+}
+
+func isExhausted(s *slot) bool {
+	if s.quotaKnown && s.quotaLimit > 0 && s.quotaUsed >= s.quotaLimit {
+		return true
+	}
+	if s.balanceKnown && s.balanceUSD <= 0 {
+		return true
+	}
+	return false
+}
+
+// BaseCooldownForStatus maps upstream HTTP status codes to base cooldown duration and
+// whether rotating to another key should be attempted.
+func BaseCooldownForStatus(statusCode int, retryAfter time.Duration) (cooldown time.Duration, retryable bool) {
+	switch {
+	case statusCode == http.StatusTooManyRequests: // 429
+		d := retryAfter
+		if d <= 0 {
+			d = 60 * time.Second
+		}
+		if d < 15*time.Second {
+			d = 15 * time.Second
+		}
+		if d > 10*time.Minute {
+			d = 10 * time.Minute
+		}
+		return d, true
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden: // 401, 403
+		return 10 * time.Minute, true
+	case statusCode == http.StatusPaymentRequired || statusCode == 432 || statusCode == 433: // 402, Tavily 432/433
+		return 60 * time.Minute, true
+	case statusCode == 434 || statusCode >= 500 || statusCode == 0: // Flex capacity / 5xx / transport error
+		return 30 * time.Second, true
+	default:
+		return 0, false
+	}
+}
+
+func computeBackoff(base time.Duration, streak int, maxCooldown time.Duration, keyHash string, explicitRetryAfter bool) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	d := base
+	if !explicitRetryAfter && streak > 1 {
+		shift := streak - 1
+		if shift > 4 {
+			shift = 4
+		}
+		d = base * time.Duration(1<<shift)
+	}
+	if maxCooldown > 0 && d > maxCooldown {
+		d = maxCooldown
+	}
+	// Deterministic small jitter (±10%) derived from keyHash + streak to avoid thundering herd
+	// while remaining reproducible in unit tests.
+	if len(keyHash) >= 2 {
+		seed := int(keyHash[0]) + int(keyHash[1])*3 + streak*17
+		pct := float64((seed%21)-10) / 100.0 // [-0.10, +0.10]
+		d = time.Duration(float64(d) * (1.0 + pct))
+	}
+	if maxCooldown > 0 && d > maxCooldown {
+		d = maxCooldown
+	}
+	return d
+}
+
+// ParseRetryAfter parses an HTTP Retry-After header (seconds or HTTP-date).
+func ParseRetryAfter(header string, now time.Time) time.Duration {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func normalizeStrategy(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case StrategyOrdered, "order":
+		return StrategyOrdered
+	case StrategyRoundRobin, "round-robin", "turns":
+		return StrategyRoundRobin
+	case StrategyLeastUsed, "least-used", "quota":
+		return StrategyLeastUsed
+	default:
+		return StrategySmart
+	}
+}
+
+func sanitizeErr(reason, key string) string {
+	r := strings.TrimSpace(reason)
+	if key != "" {
+		r = strings.ReplaceAll(r, key, "***")
+	}
+	if len(r) > 200 {
+		r = r[:200] + "..."
+	}
+	return r
+}

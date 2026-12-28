@@ -1,0 +1,87 @@
+# Copy this file to config.yaml and fill in your API keys (config.yaml & state.json are gitignored).
+# You can also leave api_keys empty and pass comma-separated keys via environment variables:
+#   KEENABLE_API_KEY="keen_key1,keen_key2"
+#   TAVILY_API_KEY="tvly-key1,tvly-key2,tvly-key3"
+
+server:
+  transport: stdio             # stdio | http
+  addr: 127.0.0.1:3430         # listen address when transport=http
+  path: /mcp                   # Streamable HTTP endpoint path
+  bearer_token: ""             # optional Bearer token for HTTP mode (recommended if exposed beyond localhost)
+  request_timeout: 45s         # overall ceiling per MCP tool call
+  provider_timeout: 15s        # per-provider HTTP attempt timeout
+  # Persistent state file storing hashed key telemetry, cooldowns, quota snapshots & 24h rolling stats.
+  # Never writes raw API keys. Set to "off" to keep state in memory only.
+  state_file: state.json
+
+network:
+  # auto: checks HTTPS_PROXY/HTTP_PROXY -> Windows system proxy (e.g. Clash Verge) -> direct
+  # direct: never use a proxy
+  # http://127.0.0.1:7897: explicit proxy URL
+  proxy: auto
+
+routing:
+  search_order:
+    - keenable
+    - tavily
+  fetch_order:
+    - keenable
+    - tavily
+    - local
+  # Provider selection policy:
+  #   adaptive (default): ranks by 24h rolling success rate + P50/P90 latency + remaining key/quota headroom
+  #   ordered: strict search_order / fetch_order
+  #   round_robin: alternates primary provider across requests
+  #   fastest: ranks by lowest rolling latency
+  #   cheapest: prefers higher remaining free/budget headroom first
+  policy: adaptive
+  # Search retrieval strategy:
+  #   single (default): lowest quota cost, sequential failover
+  #   hedged: starts primary; launches secondary if primary is slower than adaptive P90 (or hedge_delay), first wins
+  #   fused: queries top 2 providers in parallel (up to fusion_grace after 1st answer) and merges via weighted RRF
+  #   auto: uses hedged for fresh/news queries and single otherwise
+  search_strategy: single
+  adaptive_hedge: true         # dynamically derive hedge trigger from primary's rolling P90 latency (400ms..3000ms)
+  hedge_delay: 1200ms          # fallback hedge delay before enough P90 samples accumulate
+  fusion_grace: 2500ms         # in fused mode, max wait for 2nd provider after 1st answers
+  search_cache_ttl: 2m         # short TTL cache for identical search queries (bypassable via no_cache=true)
+  query_hints: true            # parse bilingual (CN/EN) site:, -site:, and recency hints automatically
+  default_search_count: 6      # 1..20
+
+fetch:
+  default_max_chars: 15000     # default chunk size for web_fetch
+  max_chars_limit: 100000      # hard cap per web_fetch call
+  cache_ttl: 10m               # in-memory cache TTL so offset pagination & web_read reuse fetched content
+  cache_max_entries: 128
+  allow_private_urls: false    # keep false to block localhost/LAN/metadata SSRF
+  local_user_agent: "web-search-mcp/0.2 (+https://github.com/h3xwave/web-search-mcp)"
+
+providers:
+  quota_refresh_interval: 15m  # periodic live quota sync (Tavily GET /usage & Keenable GET /v1/billing)
+  cooldown_max: 60m            # cap for exponential backoff cooldown on repeated key failures
+
+  keenable:
+    enabled: true
+    api_keys:
+      # - "keen_your_key_1"
+      # - "keen_your_key_2"
+    # Key selection strategy:
+    #   smart (default): composite score of remaining quota/balance + EMA latency + error-free streak
+    #   least_used: strictly prefers key with most remaining quota / fewest calls
+    #   round_robin: strict rotation across healthy keys
+    #   ordered: sticks to first healthy key until cooling/exhausted
+    key_strategy: smart
+    base_url: https://api.keenable.ai
+    app_title: web-search-mcp  # sent as X-Keenable-Title
+    search_mode: pro           # pro | realtime
+    allow_public: false        # set true to allow keyless /v1/*/public calls when api_keys is empty
+
+  tavily:
+    enabled: true
+    api_keys:
+      # - "tvly-your-key-1"
+      # - "tvly-your-key-2"
+    key_strategy: smart        # smart | least_used | round_robin | ordered
+    base_url: https://api.tavily.com
+    search_depth: auto         # auto | basic | fast | ultra-fast | advanced
+    extract_depth: basic       # basic | advanced

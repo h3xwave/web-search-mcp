@@ -1,0 +1,357 @@
+package query
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/h3xwave/web-search-mcp/internal/provider"
+)
+
+const rrfK = 60.0
+
+// Intent classifies the high-level search intent inferred from a query.
+type Intent string
+
+const (
+	IntentGeneral   Intent = "general"
+	IntentFreshNews Intent = "fresh_news"
+	IntentCodeDocs  Intent = "code_docs"
+	IntentAcademic  Intent = "academic"
+)
+
+// Hints holds structured filters and signals parsed from a natural-language search query.
+type Hints struct {
+	CleanQuery     string   `json:"clean_query"`
+	AllowedDomains []string `json:"allowed_domains,omitempty"`
+	BlockedDomains []string `json:"blocked_domains,omitempty"`
+	TimeRange      string   `json:"time_range,omitempty"`
+	RecencyDays    int      `json:"recency_days,omitempty"`
+	FreshHint      bool     `json:"fresh_hint,omitempty"`
+	Intent         Intent   `json:"intent"`
+}
+
+var (
+	siteOpRe = regexp.MustCompile(`(?i)(^|\s)(-?)site:([^\s"']+)`)
+	yearRe   = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
+)
+
+// ParseHints extracts explicit site:/-site: operators, bilingual (CN+EN) recency hints,
+// and high-level search intent without mutating or destroying the core search terms.
+func ParseHints(raw string, now time.Time) Hints {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	trimmed := strings.TrimSpace(raw)
+	h := Hints{
+		CleanQuery: trimmed,
+		Intent:     IntentGeneral,
+	}
+	if trimmed == "" {
+		return h
+	}
+
+	// 1. Extract site: and -site: operators.
+	var allowed, blocked []string
+	cleaned := siteOpRe.ReplaceAllStringFunc(trimmed, func(match string) string {
+		sub := siteOpRe.FindStringSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		neg := sub[2] == "-"
+		host := cleanHostToken(sub[3])
+		if host == "" {
+			return match
+		}
+		if neg {
+			blocked = append(blocked, host)
+		} else {
+			allowed = append(allowed, host)
+		}
+		return sub[1]
+	})
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if cleaned != "" {
+		h.CleanQuery = cleaned
+		h.AllowedDomains = dedupeStrings(allowed)
+		h.BlockedDomains = dedupeStrings(blocked)
+	}
+
+	lower := strings.ToLower(h.CleanQuery)
+
+	// 2. Bilingual recency hints (explicit time windows vs soft freshness).
+	switch {
+	case containsAny(lower, "today", "past 24 hours", "last 24 hours", "今天", "今日", "24小时内", "今天最新"):
+		h.TimeRange = "day"
+		h.RecencyDays = 1
+		h.FreshHint = true
+	case containsAny(lower, "this week", "past week", "last week", "last 7 days", "最近一周", "近一周", "本周", "这周", "最近7天"):
+		h.TimeRange = "week"
+		h.RecencyDays = 7
+		h.FreshHint = true
+	case containsAny(lower, "this month", "past month", "last 30 days", "最近一个月", "近一个月", "本月", "最近30天"):
+		h.TimeRange = "month"
+		h.RecencyDays = 30
+		h.FreshHint = true
+	case containsAny(lower, "latest", "breaking", "release notes", "changelog", "最新", "近期", "刚发布", "新版本", "动态"):
+		h.FreshHint = true
+	}
+
+	if !h.FreshHint {
+		curYear := fmt.Sprintf("%d", now.Year())
+		if m := yearRe.FindString(lower); m == curYear {
+			h.FreshHint = true
+		}
+	}
+
+	// 3. Intent classification.
+	switch {
+	case containsAny(lower, "arxiv", "paper", "preprint", "doi", "benchmark", "论文", "综述", "学术") ||
+		hasDomainSuffix(h.AllowedDomains, "arxiv.org", "scholar.google.com", "semanticscholar.org", "ieee.org", "acm.org"):
+		h.Intent = IntentAcademic
+	case containsAny(lower, "github", "golang", "rust", "python", "typescript", "api reference", "sdk", "rfc", "kubectl", "docker", "postgres", "sqlite", "error", "exception", "文档", "源码", "报错", "接口") ||
+		hasDomainSuffix(h.AllowedDomains, "github.com", "pkg.go.dev", "docs.rs", "docs.python.org", "developer.mozilla.org"):
+		h.Intent = IntentCodeDocs
+	case h.FreshHint || containsAny(lower, "news", "price", "stock", "weather", "新闻", "行情", "股价", "发布"):
+		h.Intent = IntentFreshNews
+	default:
+		h.Intent = IntentGeneral
+	}
+
+	return h
+}
+
+// CanonicalizeURL produces a normalized deduplication key for a URL, stripping
+// fragments, tracking query parameters, default ports, scheme differences, and trailing slashes.
+func CanonicalizeURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(s)
+	}
+
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	port := u.Port()
+	if port == "80" || port == "443" {
+		port = ""
+	}
+	if port != "" {
+		host = host + ":" + port
+	}
+
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if len(path) > 1 {
+		path = strings.TrimRight(path, "/")
+	}
+
+	// Strip common tracking query params and sort remaining keys deterministically.
+	var qStr string
+	if u.RawQuery != "" {
+		vals := u.Query()
+		filtered := url.Values{}
+		for k, vs := range vals {
+			lk := strings.ToLower(k)
+			if isTrackingParam(lk) {
+				continue
+			}
+			sort.Strings(vs)
+			filtered[k] = vs
+		}
+		if len(filtered) > 0 {
+			qStr = "?" + filtered.Encode()
+		}
+	}
+
+	return "https://" + host + path + qStr
+}
+
+// FuseRRF merges results from multiple SearchResponses using Weighted Reciprocal Rank Fusion
+// with canonical URL deduplication and a multi-source consensus bonus.
+func FuseRRF(query string, responses []*provider.SearchResponse, weights map[string]float64, limit int, elapsed time.Duration) *provider.SearchResponse {
+	type agg struct {
+		canonical string
+		best      provider.SearchResult
+		score     float64
+		sources   []string
+		seenSrc   map[string]struct{}
+		bestRank  int
+	}
+
+	byURL := make(map[string]*agg)
+	var fusedProviders []string
+	seenProv := make(map[string]struct{})
+
+	for _, resp := range responses {
+		if resp == nil {
+			continue
+		}
+		if _, ok := seenProv[resp.Provider]; !ok {
+			seenProv[resp.Provider] = struct{}{}
+			fusedProviders = append(fusedProviders, resp.Provider)
+		}
+		w := 1.0
+		if weights != nil {
+			if custom, ok := weights[resp.Provider]; ok && custom > 0 {
+				w = custom
+			}
+		}
+
+		seenInThisResp := make(map[string]struct{})
+		for rank, hit := range resp.Results {
+			canon := CanonicalizeURL(hit.URL)
+			if canon == "" {
+				continue
+			}
+			// Guard against duplicate URLs within the same provider response.
+			if _, dup := seenInThisResp[canon]; dup {
+				continue
+			}
+			seenInThisResp[canon] = struct{}{}
+
+			contrib := w / (rrfK + float64(rank+1))
+			cur, exists := byURL[canon]
+			if !exists {
+				cur = &agg{
+					canonical: canon,
+					best:      hit,
+					seenSrc:   make(map[string]struct{}),
+					bestRank:  rank,
+				}
+				byURL[canon] = cur
+			}
+			cur.score += contrib
+			if rank < cur.bestRank {
+				cur.bestRank = rank
+			}
+			if _, has := cur.seenSrc[resp.Provider]; !has {
+				cur.seenSrc[resp.Provider] = struct{}{}
+				cur.sources = append(cur.sources, resp.Provider)
+			}
+
+			// Enrich metadata: keep richer snippet, non-empty title & publish date.
+			if cur.best.Title == "" && hit.Title != "" {
+				cur.best.Title = hit.Title
+			}
+			if len([]rune(hit.Snippet)) > len([]rune(cur.best.Snippet)) {
+				cur.best.Snippet = hit.Snippet
+			}
+			if cur.best.PublishedAt == "" && hit.PublishedAt != "" {
+				cur.best.PublishedAt = hit.PublishedAt
+			}
+		}
+	}
+
+	merged := make([]*agg, 0, len(byURL))
+	for _, a := range byURL {
+		// Multi-source consensus bonus: reward pages independently surfaced by multiple engines.
+		if len(a.sources) > 1 {
+			a.score += 0.005 * float64(len(a.sources)-1)
+		}
+		sort.Strings(a.sources)
+		a.best.Sources = a.sources
+		a.best.RRFScore = a.score
+		merged = append(merged, a)
+	}
+
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].score != merged[j].score {
+			return merged[i].score > merged[j].score
+		}
+		if len(merged[i].sources) != len(merged[j].sources) {
+			return len(merged[i].sources) > len(merged[j].sources)
+		}
+		return merged[i].bestRank < merged[j].bestRank
+	})
+
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+
+	results := make([]provider.SearchResult, len(merged))
+	for i, m := range merged {
+		results[i] = m.best
+	}
+
+	label := strings.Join(fusedProviders, "+")
+	if label == "" {
+		label = "fused"
+	} else if len(fusedProviders) > 1 {
+		label = "fused(" + label + ")"
+	}
+
+	return &provider.SearchResponse{
+		Provider:       label,
+		FusedProviders: fusedProviders,
+		Query:          query,
+		Results:        results,
+		Elapsed:        elapsed,
+	}
+}
+
+func cleanHostToken(tok string) string {
+	t := strings.TrimSpace(tok)
+	t = strings.TrimRight(t, ".,;!?)]")
+	t = strings.TrimPrefix(t, "https://")
+	t = strings.TrimPrefix(t, "http://")
+	t = strings.TrimRight(t, "/")
+	return strings.ToLower(t)
+}
+
+func isTrackingParam(k string) bool {
+	if strings.HasPrefix(k, "utm_") || strings.HasPrefix(k, "mc_") || strings.HasPrefix(k, "ga_") {
+		return true
+	}
+	switch k {
+	case "fbclid", "gclid", "dclid", "msclkid", "yclid", "spm", "ref", "ref_src", "source", "igshid", "si", "ved", "ei":
+		return true
+	default:
+		return false
+	}
+}
+
+func containsAny(haystack string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(haystack, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDomainSuffix(domains []string, suffixes ...string) bool {
+	for _, d := range domains {
+		ld := strings.ToLower(d)
+		for _, s := range suffixes {
+			if ld == s || strings.HasSuffix(ld, "."+s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if _, ok := seen[it]; ok {
+			continue
+		}
+		seen[it] = struct{}{}
+		out = append(out, it)
+	}
+	return out
+}

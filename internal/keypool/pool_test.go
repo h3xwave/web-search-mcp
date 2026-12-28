@@ -1,0 +1,146 @@
+package keypool
+
+import (
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestSmartStrategyPrefersHigherRemainingQuotaAndSkipsExhausted(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("tavily", []string{
+		"tvly-heavy-used-1111", // 680/1000
+		"tvly-fresh-key-2222",  // 41/1000
+		"tvly-exhausted-3333",  // 1000/1000
+	}, StrategySmart, func() time.Time { return now })
+
+	pool.UpdateQuota(0, QuotaInfo{Used: 680, Limit: 1000, QuotaKnown: true, Plan: "Researcher", SyncedAt: now})
+	pool.UpdateQuota(1, QuotaInfo{Used: 41, Limit: 1000, QuotaKnown: true, Plan: "Researcher", SyncedAt: now})
+	pool.UpdateQuota(2, QuotaInfo{Used: 1000, Limit: 1000, QuotaKnown: true, Plan: "Researcher", SyncedAt: now})
+
+	order, err := pool.PickOrder()
+	if err != nil {
+		t.Fatalf("PickOrder error: %v", err)
+	}
+	// Exhausted key #2 must be excluded pre-flight; key #1 (95.9% remaining) must beat key #0 (32% remaining).
+	if len(order) != 2 {
+		t.Fatalf("expected 2 non-exhausted keys, got %d", len(order))
+	}
+	if order[0].Index != 1 {
+		t.Fatalf("expected smart strategy to pick freshest key #1 first, got #%d", order[0].Index)
+	}
+	snap := pool.Snapshot()
+	if snap[2].State != "exhausted" {
+		t.Errorf("expected key #2 state=exhausted, got %s", snap[2].State)
+	}
+}
+
+func TestHalfOpenSingleFlightProbeAndExponentialBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("tavily", []string{"tvly-probe-1111aaaa"}, StrategyRoundRobin, func() time.Time { return now })
+
+	// 1st failure (500): base 30s (+-10% jitter -> 27s..33s).
+	if !pool.RecordFailure(0, http.StatusInternalServerError, 0, "upstream 500") {
+		t.Fatalf("expected 500 to be retryable")
+	}
+	snap1 := pool.Snapshot()[0]
+	if snap1.State != "cooling" || snap1.ConsecutiveFailures != 1 {
+		t.Fatalf("expected cooling streak=1, got %+v", snap1)
+	}
+	firstCD := time.Duration(snap1.CooldownRemainingMs) * time.Millisecond
+
+	// Advance past cooldown -> key enters half_open.
+	now = now.Add(40 * time.Second)
+	if st := pool.Snapshot()[0].State; st != "half_open" {
+		t.Fatalf("expected half_open after cooldown expiry, got %s", st)
+	}
+
+	// 1st concurrent caller acquires exclusive half-open probe lease.
+	c1, err := pool.PickOrder()
+	if err != nil || len(c1) != 1 || !c1[0].HalfOpen {
+		t.Fatalf("expected 1st caller to get half-open probe lease, got %+v err=%v", c1, err)
+	}
+
+	// 2nd concurrent caller must NOT stampede the same half-open key while probe is in flight.
+	_, err2 := pool.PickOrder()
+	var coolingErr *AllCoolingError
+	if !errors.As(err2, &coolingErr) {
+		t.Fatalf("expected 2nd concurrent caller to see AllCoolingError while probe in flight, got %v", err2)
+	}
+
+	// Probe fails -> escalates to streak=2 (2x backoff ~60s).
+	pool.RecordFailure(0, http.StatusInternalServerError, 0, "still 500")
+	snap2 := pool.Snapshot()[0]
+	secondCD := time.Duration(snap2.CooldownRemainingMs) * time.Millisecond
+	if snap2.ConsecutiveFailures != 2 || secondCD <= firstCD {
+		t.Fatalf("expected escalated exponential backoff (streak=%d, first=%s, second=%s)", snap2.ConsecutiveFailures, firstCD, secondCD)
+	}
+
+	// Advance past escalated cooldown -> probe succeeds -> streak resets to 0 & state=healthy.
+	now = now.Add(2 * time.Minute)
+	c3, err := pool.PickOrder()
+	if err != nil || len(c3) != 1 {
+		t.Fatalf("expected recovery probe, got %v", err)
+	}
+	pool.RecordSuccess(0, 420*time.Millisecond)
+	snap3 := pool.Snapshot()[0]
+	if snap3.State != "healthy" || snap3.ConsecutiveFailures != 0 || snap3.EMALatencyMs <= 0 {
+		t.Fatalf("expected recovered healthy key with EMA latency, got %+v", snap3)
+	}
+}
+
+func TestRoundRobinExportImportPersistence(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	keys := []string{"keen-key-1111aaaa", "keen-key-2222bbbb"}
+	p1 := NewWithClock("keenable", keys, StrategyRoundRobin, func() time.Time { return now })
+
+	p1.RecordSuccess(0, 500*time.Millisecond)
+	p1.RecordFailure(1, http.StatusTooManyRequests, 120*time.Second, "429 keen-key-2222bbbb")
+	p1.UpdateQuota(0, QuotaInfo{BalanceUSD: 9.5, BalanceKnown: true, SyncedAt: now})
+
+	exported := p1.ExportState()
+	// Verify raw keys are NEVER present in exported map keys or values.
+	for hash, snap := range exported {
+		if hash == keys[0] || hash == keys[1] {
+			t.Fatalf("raw key leaked as map key")
+		}
+		if snap.LastError == "429 keen-key-2222bbbb" {
+			t.Fatalf("raw key leaked in LastError")
+		}
+	}
+
+	// Simulate restart: restore into fresh pool instance.
+	p2 := NewWithClock("keenable", keys, StrategyRoundRobin, func() time.Time { return now })
+	p2.ImportState(exported)
+
+	snaps := p2.Snapshot()
+	if snaps[0].Successes != 1 || !snaps[0].BalanceKnown || snaps[0].BalanceUSD != 9.5 {
+		t.Errorf("expected restored slot 0 metrics, got %+v", snaps[0])
+	}
+	if snaps[1].State != "cooling" || snaps[1].ConsecutiveFailures != 1 {
+		t.Errorf("expected restored cooling state on slot 1, got %+v", snaps[1])
+	}
+}
+
+func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("keenable", []string{"keen-key-1111aaaa", "keen-key-2222bbbb"}, StrategyOrdered, func() time.Time { return now })
+
+	for i := 0; i < 3; i++ {
+		order, err := pool.PickOrder()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if order[0].Index != 0 {
+			t.Fatalf("ordered mode should keep picking index 0, got %d", order[0].Index)
+		}
+	}
+
+	if retryable := pool.RecordFailure(0, http.StatusBadRequest, 0, "invalid query"); retryable {
+		t.Fatalf("expected HTTP 400 to be non-retryable")
+	}
+	if snap := pool.Snapshot(); snap[0].State != "healthy" {
+		t.Fatalf("HTTP 400 should keep key healthy, got %s", snap[0].State)
+	}
+}
