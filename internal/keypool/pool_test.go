@@ -149,7 +149,7 @@ func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
 func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
 	pool := NewWithOptions("test", []string{"key-a", "key-b", "key-c"}, "smart", time.Minute, time.Now)
 	const total = 32
-	const wantFailures = total / 3
+	const wantFailures = (total + 2) / 3
 	const wantSuccesses = total - wantFailures
 	var wg sync.WaitGroup
 	for i := 0; i < total; i++ {
