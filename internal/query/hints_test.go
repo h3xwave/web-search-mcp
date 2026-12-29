@@ -86,3 +86,77 @@ func TestCanonicalizeURLAndFuseRRF(t *testing.T) {
 		t.Errorf("expected merged richest metadata, got %+v", top)
 	}
 }
+
+func TestFuseRRFCollapsesSyndicatedTitleMirrors(t *testing.T) {
+	r1 := &provider.SearchResponse{
+		Provider: "zhihu_global",
+		Results: []provider.SearchResult{
+			{
+				Title:   "Go语言context.WithTimeout踩坑总结与源码分析 - 掘金",
+				URL:     "https://juejin.cn/post/123456",
+				Snippet: "短摘要",
+			},
+			{
+				Title:   "Understanding Go Context Cancellation and Timeouts - Dev.to",
+				URL:     "https://dev.to/alice/go-context-timeouts",
+				Snippet: "Original English article.",
+			},
+			{
+				Title:   "Home",
+				URL:     "https://site-a.example/",
+				Snippet: "Site A home",
+			},
+		},
+	}
+	r2 := &provider.SearchResponse{
+		Provider: "keenable",
+		Results: []provider.SearchResult{
+			{
+				Title:       "Go语言context.WithTimeout踩坑总结与源码分析_CSDN博客",
+				URL:         "https://blog.csdn.net/repost/article/details/999",
+				Snippet:     "这是一段更完整的中文镜像摘要，用于验证折叠时保留更丰富摘要。",
+				PublishedAt: "2026-12-18",
+			},
+			{
+				Title:   "Understanding Go Context Cancellation and Timeouts | Medium",
+				URL:     "https://medium.com/@repost/go-context-timeouts",
+				Snippet: "Mirror",
+			},
+			{
+				Title:   "Go语言context.WithCancel原理与实战教程",
+				URL:     "https://zhuanlan.zhihu.com/p/8888",
+				Snippet: "Different Chinese article on a related topic.",
+			},
+			{
+				Title:   "Home",
+				URL:     "https://site-b.example/",
+				Snippet: "Site B home should NOT collapse because title is too short",
+			},
+		},
+	}
+
+	fused := FuseRRF("go context", []*provider.SearchResponse{r1, r2}, map[string]float64{"zhihu_global": 1.1, "keenable": 1.0}, 10, 200*time.Millisecond)
+	if len(fused.Results) != 5 {
+		t.Fatalf("expected 5 results after collapsing 2 mirrors (keeping 2 short Homes + 1 distinct CN article), got %d: %+v", len(fused.Results), fused.Results)
+	}
+
+	// Canonical CN winner keeps Juejin URL, enriches snippet & PublishedAt from folded CSDN mirror.
+	if fused.Results[0].URL != "https://juejin.cn/post/123456" {
+		t.Fatalf("expected higher-ranked juejin canonical URL, got %+v", fused.Results[0])
+	}
+	if fused.Results[0].PublishedAt != "2026-12-18" || !containsAny(fused.Results[0].Snippet, "更完整的中文镜像摘要") {
+		t.Errorf("expected folded mirror metadata enrichment, got %+v", fused.Results[0])
+	}
+
+	// Ensure neither mirror URL survived, while distinct CN article & both short "Home" pages remain.
+	seen := make(map[string]bool)
+	for _, res := range fused.Results {
+		seen[res.URL] = true
+	}
+	if seen["https://blog.csdn.net/repost/article/details/999"] || seen["https://medium.com/@repost/go-context-timeouts"] {
+		t.Fatalf("syndicated mirror URLs should have been collapsed: %+v", fused.Results)
+	}
+	if !seen["https://zhuanlan.zhihu.com/p/8888"] || !seen["https://site-a.example/"] || !seen["https://site-b.example/"] {
+		t.Fatalf("distinct article or short generic titles were falsely collapsed: %+v", fused.Results)
+	}
+}

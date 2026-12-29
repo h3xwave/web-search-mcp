@@ -183,19 +183,19 @@ func CanonicalizeURL(raw string) string {
 	return "https://" + host + path + qStr
 }
 
-// FuseRRF merges results from multiple SearchResponses using Weighted Reciprocal Rank Fusion
-// with canonical URL deduplication and a multi-source consensus bonus.
-func FuseRRF(query string, responses []*provider.SearchResponse, weights map[string]float64, limit int, elapsed time.Duration) *provider.SearchResponse {
-	type agg struct {
-		canonical string
-		best      provider.SearchResult
-		score     float64
-		sources   []string
-		seenSrc   map[string]struct{}
-		bestRank  int
-	}
+type rrfAgg struct {
+	canonical string
+	best      provider.SearchResult
+	score     float64
+	sources   []string
+	seenSrc   map[string]struct{}
+	bestRank  int
+}
 
-	byURL := make(map[string]*agg)
+// FuseRRF merges results from multiple SearchResponses using Weighted Reciprocal Rank Fusion
+// with canonical URL deduplication, bilingual title-similarity mirror folding, and a multi-source consensus bonus.
+func FuseRRF(query string, responses []*provider.SearchResponse, weights map[string]float64, limit int, elapsed time.Duration) *provider.SearchResponse {
+	byURL := make(map[string]*rrfAgg)
 	var fusedProviders []string
 	seenProv := make(map[string]struct{})
 
@@ -229,7 +229,7 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 			contrib := w / (rrfK + float64(rank+1))
 			cur, exists := byURL[canon]
 			if !exists {
-				cur = &agg{
+				cur = &rrfAgg{
 					canonical: canon,
 					best:      hit,
 					seenSrc:   make(map[string]struct{}),
@@ -259,7 +259,7 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 		}
 	}
 
-	merged := make([]*agg, 0, len(byURL))
+	merged := make([]*rrfAgg, 0, len(byURL))
 	for _, a := range byURL {
 		// Multi-source consensus bonus: reward pages independently surfaced by multiple engines.
 		if len(a.sources) > 1 {
@@ -280,6 +280,8 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 		}
 		return merged[i].bestRank < merged[j].bestRank
 	})
+
+	merged = collapseSimilarTitles(merged)
 
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
@@ -304,6 +306,134 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 		Results:        results,
 		Elapsed:        elapsed,
 	}
+}
+
+const (
+	titleDedupMinTokens = 4
+	titleDedupThreshold = 0.85
+)
+
+// collapseSimilarTitles folds distinct-URL syndicated mirrors (e.g. CSDN/Juejin/Medium reposts)
+// whose normalized bilingual title token-set Jaccard similarity reaches titleDedupThreshold.
+// The higher-ranked representative is kept intact, with empty metadata optionally filled from the mirror.
+func collapseSimilarTitles(items []*rrfAgg) []*rrfAgg {
+	if len(items) <= 1 {
+		return items
+	}
+	type keptEntry struct {
+		agg    *rrfAgg
+		tokens map[string]struct{}
+	}
+	kept := make([]keptEntry, 0, len(items))
+	out := make([]*rrfAgg, 0, len(items))
+
+	for _, item := range items {
+		toks := titleTokens(item.best.Title)
+		if len(toks) >= titleDedupMinTokens {
+			var match *rrfAgg
+			for _, k := range kept {
+				if len(k.tokens) >= titleDedupMinTokens && jaccardSimilarity(k.tokens, toks) >= titleDedupThreshold {
+					match = k.agg
+					break
+				}
+			}
+			if match != nil {
+				if match.best.PublishedAt == "" && item.best.PublishedAt != "" {
+					match.best.PublishedAt = item.best.PublishedAt
+				}
+				if len([]rune(item.best.Snippet)) > len([]rune(match.best.Snippet)) {
+					match.best.Snippet = item.best.Snippet
+				}
+				continue
+			}
+		}
+		kept = append(kept, keptEntry{agg: item, tokens: toks})
+		out = append(out, item)
+	}
+	return out
+}
+
+func stripTitleSiteSuffix(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, sep := range []string{" - ", " | ", " — ", " – ", " :: "} {
+		if idx := strings.LastIndex(s, sep); idx > 0 {
+			prefix := strings.TrimSpace(s[:idx])
+			if len([]rune(prefix)) >= 6 {
+				s = prefix
+				break
+			}
+		}
+	}
+	if idx := strings.LastIndexByte(s, '_'); idx > 0 {
+		prefix := strings.TrimSpace(s[:idx])
+		suffix := strings.ToLower(strings.TrimSpace(s[idx+1:]))
+		if len([]rune(prefix)) >= 6 && len([]rune(suffix)) <= 16 &&
+			containsAny(suffix, "csdn", "博客", "知乎", "掘金", "社区", "blog", "cnblogs", "jianshu", "51cto", "oschina", "segmentfault") {
+			s = prefix
+		}
+	}
+	return s
+}
+
+func titleTokens(raw string) map[string]struct{} {
+	s := strings.ToLower(stripTitleSiteSuffix(raw))
+	if s == "" {
+		return nil
+	}
+	tokens := make(map[string]struct{})
+	var word []rune
+	var hanRun []rune
+
+	flushWord := func() {
+		if len(word) > 0 {
+			tokens[string(word)] = struct{}{}
+			word = word[:0]
+		}
+	}
+	flushHan := func() {
+		if len(hanRun) == 1 {
+			tokens[string(hanRun)] = struct{}{}
+		} else if len(hanRun) > 1 {
+			for i := 0; i < len(hanRun)-1; i++ {
+				tokens[string(hanRun[i:i+2])] = struct{}{}
+			}
+		}
+		hanRun = hanRun[:0]
+	}
+
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			flushHan()
+			word = append(word, r)
+		case unicode.Is(unicode.Han, r):
+			flushWord()
+			hanRun = append(hanRun, r)
+		default:
+			flushWord()
+			flushHan()
+		}
+	}
+	flushWord()
+	flushHan()
+	return tokens
+}
+
+func jaccardSimilarity(a, b map[string]struct{}) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
 }
 
 func cleanHostToken(tok string) string {
