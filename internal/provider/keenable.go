@@ -144,7 +144,7 @@ type keenableBillingResp struct {
 func (k *Keenable) fetchBilling(ctx context.Context, apiKey string) (keypool.QuotaInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.cfg.BaseURL+"/v1/billing", nil)
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewRequestError("keenable", "create billing request", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Keenable-Title", k.cfg.AppTitle)
@@ -153,23 +153,19 @@ func (k *Keenable) fetchBilling(ctx context.Context, apiKey string) (keypool.Quo
 
 	resp, err := k.client.Do(req)
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewTransportError("keenable", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewTransportError("keenable", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return keypool.QuotaInfo{}, &APIError{
-			Provider:   "keenable",
-			StatusCode: resp.StatusCode,
-			Message:    extractErrorMessage(raw, resp.Status),
-		}
+		return keypool.QuotaInfo{}, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
 	var parsed keenableBillingResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewAPIError("keenable", 0, 0, "decode billing response: "+err.Error(), err)
 	}
 	if parsed.Account == nil {
 		return keypool.QuotaInfo{SyncedAt: time.Now()}, nil
@@ -344,7 +340,7 @@ func (k *Keenable) doSearch(ctx context.Context, endpoint, apiKey, keyHint strin
 	}
 	var parsed keenableSearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("keenable decode search response: %w", err)
+		return nil, NewAPIError("keenable", 0, 0, "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
@@ -377,10 +373,10 @@ func (k *Keenable) doFetch(ctx context.Context, endpoint, apiKey, keyHint, targe
 	}
 	var parsed keenableFetchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("keenable decode fetch response: %w", err)
+		return nil, NewAPIError("keenable", 0, 0, "decode fetch response: "+err.Error(), err)
 	}
 	if len(parsed.Results) == 0 {
-		return nil, &APIError{Provider: "keenable", StatusCode: http.StatusBadRequest, Message: "empty results array"}
+		return nil, NewAPIError("keenable", http.StatusBadRequest, 0, "empty results array")
 	}
 	item := parsed.Results[0]
 	if item.Error != nil {
@@ -388,11 +384,11 @@ func (k *Keenable) doFetch(ctx context.Context, endpoint, apiKey, keyHint, targe
 		if item.Error.Code != "" {
 			msg = item.Error.Code + ": " + msg
 		}
-		return nil, &APIError{Provider: "keenable", StatusCode: http.StatusBadRequest, Message: msg}
+		return nil, NewAPIError("keenable", http.StatusBadRequest, 0, msg)
 	}
 	content := strings.TrimSpace(item.Content)
 	if content == "" {
-		return nil, &APIError{Provider: "keenable", StatusCode: http.StatusBadRequest, Message: "fetched page returned empty content"}
+		return nil, NewAPIError("keenable", http.StatusBadRequest, 0, "fetched page returned empty content")
 	}
 	title := strings.TrimSpace(item.Title)
 	if title == "" {
@@ -415,11 +411,11 @@ func (k *Keenable) doFetch(ctx context.Context, endpoint, apiKey, keyHint, targe
 func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payload any) ([]byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("keenable marshal body: %w", err)
+		return nil, NewRequestError("keenable", "marshal request body", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return nil, err
+		return nil, NewRequestError("keenable", "create request", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -430,23 +426,18 @@ func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payloa
 
 	resp, err := k.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, NewTransportError("keenable", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, NewTransportError("keenable", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
 	}
-	return nil, &APIError{
-		Provider:   "keenable",
-		StatusCode: resp.StatusCode,
-		RetryAfter: keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-		Message:    extractErrorMessage(raw, resp.Status),
-	}
+	return nil, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 }
 
 func buildKeenableSearchBody(req SearchRequest, defaultMode string) keenableSearchBody {

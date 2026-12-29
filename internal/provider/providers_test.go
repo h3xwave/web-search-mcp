@@ -3,11 +3,14 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 )
@@ -231,5 +234,212 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	}
 	if rawResp.Title != "Raw README" || !strings.Contains(rawResp.Content, "Direct markdown content") {
 		t.Errorf("unexpected raw markdown response: %+v", rawResp)
+	}
+}
+
+func TestAPIErrorCarriesScopeAndRetryMetadata(t *testing.T) {
+	rateLimited := NewAPIError("keenable", http.StatusTooManyRequests, 20*time.Second, "rate limited")
+	if rateLimited.EffectiveScope() != ErrorScopeProvider || !rateLimited.IsRetryable() {
+		t.Fatalf("expected retryable provider error, got %+v", rateLimited)
+	}
+	if rateLimited.StatusCode != http.StatusTooManyRequests || rateLimited.RetryAfter != 20*time.Second {
+		t.Fatalf("expected status/retry-after metadata, got %+v", rateLimited)
+	}
+
+	requestErr := NewRequestError("local", "invalid URL")
+	if requestErr.EffectiveScope() != ErrorScopeRequest || requestErr.IsRetryable() {
+		t.Fatalf("expected non-retryable request error, got %+v", requestErr)
+	}
+
+	transportCause := errors.New("connection reset")
+	transportErr := NewTransportError("tavily", transportCause)
+	if transportErr.EffectiveScope() != ErrorScopeTransport || !transportErr.IsRetryable() {
+		t.Fatalf("expected retryable transport error, got %+v", transportErr)
+	}
+	if !errors.Is(transportErr, transportCause) {
+		t.Fatalf("expected transport cause to be unwrap-able")
+	}
+}
+
+func TestAPIErrorStatusMatrixAndRetryAfter(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		retryable bool
+		scope     ErrorScope
+	}{
+		{name: "bad_request", status: http.StatusBadRequest, retryable: false, scope: ErrorScopeRequest},
+		{name: "not_found", status: http.StatusNotFound, retryable: false, scope: ErrorScopeTarget},
+		{name: "gone", status: http.StatusGone, retryable: false, scope: ErrorScopeTarget},
+		{name: "method_not_allowed", status: http.StatusMethodNotAllowed, retryable: true, scope: ErrorScopeProvider},
+		{name: "request_timeout", status: http.StatusRequestTimeout, retryable: true, scope: ErrorScopeProvider},
+		{name: "conflict", status: http.StatusConflict, retryable: true, scope: ErrorScopeProvider},
+		{name: "precondition_failed", status: http.StatusPreconditionFailed, retryable: true, scope: ErrorScopeProvider},
+		{name: "payload_too_large", status: http.StatusRequestEntityTooLarge, retryable: true, scope: ErrorScopeProvider},
+		{name: "range_not_satisfiable", status: http.StatusRequestedRangeNotSatisfiable, retryable: true, scope: ErrorScopeProvider},
+		{name: "too_early", status: http.StatusTooEarly, retryable: true, scope: ErrorScopeProvider},
+		{name: "upgrade_required", status: http.StatusUpgradeRequired, retryable: true, scope: ErrorScopeProvider},
+		{name: "precondition_required", status: http.StatusPreconditionRequired, retryable: true, scope: ErrorScopeProvider},
+		{name: "header_too_large", status: http.StatusRequestHeaderFieldsTooLarge, retryable: true, scope: ErrorScopeProvider},
+		{name: "unsupported_media", status: http.StatusUnsupportedMediaType, retryable: false, scope: ErrorScopeRequest},
+		{name: "unprocessable", status: http.StatusUnprocessableEntity, retryable: false, scope: ErrorScopeRequest},
+		{name: "rate_limited", status: http.StatusTooManyRequests, retryable: true, scope: ErrorScopeProvider},
+		{name: "server_error", status: http.StatusInternalServerError, retryable: true, scope: ErrorScopeProvider},
+		{name: "gateway_error", status: http.StatusBadGateway, retryable: true, scope: ErrorScopeProvider},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewAPIError("keenable", tc.status, 0, tc.name)
+			if err.IsRetryable() != tc.retryable {
+				t.Fatalf("status %d retryable=%v, want %v", tc.status, err.IsRetryable(), tc.retryable)
+			}
+			if IsProviderFault(err) != tc.retryable {
+				t.Fatalf("status %d provider fault=%v, want %v", tc.status, IsProviderFault(err), tc.retryable)
+			}
+			if err.EffectiveScope() != tc.scope {
+				t.Fatalf("status %d scope=%q, want %q", tc.status, err.EffectiveScope(), tc.scope)
+			}
+		})
+	}
+
+	err := NewAPIError("tavily", http.StatusTooManyRequests, 17*time.Second, "retry later")
+	if err.RetryAfter != 17*time.Second || !err.IsRetryable() {
+		t.Fatalf("Retry-After metadata was not preserved: %+v", err)
+	}
+}
+
+func TestAPIErrorExplicitFalseAndCauseSemantics(t *testing.T) {
+	cause := &url.Error{Op: "parse", URL: "://bad", Err: errors.New("invalid URL")}
+	err := NewRequestError("local", "create request", cause)
+	if err.IsRetryable() {
+		t.Fatalf("explicit request retryable=false was inferred as true: %+v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("request cause was not preserved")
+	}
+	var parsed *url.Error
+	if !errors.As(err, &parsed) {
+		t.Fatalf("request cause was not discoverable with errors.As: %v", err)
+	}
+
+	nilTransport := NewTransportError("keenable", nil)
+	if nilTransport == nil || nilTransport.Message == "" || !nilTransport.IsRetryable() {
+		t.Fatalf("nil transport cause should be safe and retryable: %+v", nilTransport)
+	}
+}
+
+func TestProviderRequestAndDecodeErrorPaths(t *testing.T) {
+	invalidBaseURL := "://invalid-url"
+	k := NewKeenable(config.KeenableConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: invalidBaseURL}, http.DefaultClient)
+	if _, err := k.fetchBilling(context.Background(), "key"); !assertTypedScope(t, err, ErrorScopeRequest) {
+		t.Fatalf("Keenable billing request should return typed request error: %v", err)
+	}
+	tv := NewTavily(config.TavilyConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: invalidBaseURL}, http.DefaultClient)
+	if _, err := tv.fetchUsage(context.Background(), "key"); !assertTypedScope(t, err, ErrorScopeRequest) {
+		t.Fatalf("Tavily usage request should return typed request error: %v", err)
+	}
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, http.DefaultClient)
+	if _, err := lf.Fetch(context.Background(), FetchRequest{URL: invalidBaseURL}); !assertTypedScope(t, err, ErrorScopeRequest) {
+		t.Fatalf("local request should return typed request error: %v", err)
+	}
+
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{not-json"))
+	}))
+	defer badJSON.Close()
+	k = NewKeenable(config.KeenableConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: badJSON.URL}, badJSON.Client())
+	if _, err := k.fetchBilling(context.Background(), "key"); !assertTypedScope(t, err, ErrorScopeProvider) {
+		t.Fatalf("Keenable billing decode should return typed provider error: %v", err)
+	}
+	tv = NewTavily(config.TavilyConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: badJSON.URL}, badJSON.Client())
+	if _, err := tv.fetchUsage(context.Background(), "key"); !assertTypedScope(t, err, ErrorScopeProvider) {
+		t.Fatalf("Tavily usage decode should return typed provider error: %v", err)
+	}
+}
+
+func TestQuotaSyncErrorPathsReturnTypedErrors(t *testing.T) {
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{broken"))
+	}))
+	defer badJSON.Close()
+
+	k := NewKeenable(config.KeenableConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: badJSON.URL}, badJSON.Client())
+	if err := k.SyncQuota(context.Background()); err == nil || !assertTypedScope(t, err, ErrorScopeProvider) {
+		t.Fatalf("Keenable quota sync should return typed decode error: %v", err)
+	}
+	tv := NewTavily(config.TavilyConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: badJSON.URL}, badJSON.Client())
+	if err := tv.SyncQuota(context.Background()); err == nil || !assertTypedScope(t, err, ErrorScopeProvider) {
+		t.Fatalf("Tavily quota sync should return typed decode error: %v", err)
+	}
+}
+
+func assertTypedScope(t *testing.T, err error, want ErrorScope) bool {
+	t.Helper()
+	if err == nil {
+		t.Errorf("expected typed APIError with scope %q, got nil", want)
+		return false
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Errorf("expected APIError, got %T: %v", err, err)
+		return false
+	}
+	if apiErr.EffectiveScope() != want {
+		t.Errorf("got scope %q, want %q", apiErr.EffectiveScope(), want)
+		return false
+	}
+	return true
+}
+
+func TestProviderHTTPResponsesExposeRetryAfterAndFaultMetadata(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	k := NewKeenable(config.KeenableConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: srv.URL}, srv.Client())
+	if _, err := k.Search(context.Background(), SearchRequest{Query: "q"}); !assertHTTPMetadata(t, err, "keenable") {
+		t.Fatalf("unexpected Keenable error: %v", err)
+	}
+	tv := NewTavily(config.TavilyConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: srv.URL}, srv.Client())
+	if _, err := tv.Search(context.Background(), SearchRequest{Query: "q"}); !assertHTTPMetadata(t, err, "tavily") {
+		t.Fatalf("unexpected Tavily error: %v", err)
+	}
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, srv.Client())
+	if _, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/target"}); !assertHTTPMetadata(t, err, "local") {
+		t.Fatalf("unexpected local error: %v", err)
+	}
+}
+
+func assertHTTPMetadata(t *testing.T, err error, providerName string) bool {
+	t.Helper()
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Errorf("%s error is not APIError: %T %v", providerName, err, err)
+		return false
+	}
+	if apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("%s status=%d, want %d", providerName, apiErr.StatusCode, http.StatusTooManyRequests)
+		return false
+	}
+	if apiErr.EffectiveScope() != ErrorScopeProvider || !apiErr.IsRetryable() || !IsProviderFault(apiErr) {
+		t.Errorf("%s metadata inconsistent: %+v scope=%q retryable=%v fault=%v", providerName, apiErr, apiErr.EffectiveScope(), apiErr.IsRetryable(), IsProviderFault(apiErr))
+		return false
+	}
+	if apiErr.RetryAfter < 16*time.Second || apiErr.RetryAfter > 18*time.Second {
+		t.Errorf("%s Retry-After=%s, want ~17s", providerName, apiErr.RetryAfter)
+		return false
+	}
+	return true
+}
+
+func TestNilAPIErrorReceiverIsSafe(t *testing.T) {
+	var err *APIError
+	if err.Error() != "<nil provider error>" || err.EffectiveScope() != ErrorScopeProvider || err.IsRetryable() || err.Unwrap() != nil {
+		t.Fatalf("nil APIError receiver was not safe")
 	}
 }
