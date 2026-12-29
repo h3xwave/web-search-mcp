@@ -569,7 +569,6 @@ func TestZhihuSyncQuotaHonorsContextCancellation(t *testing.T) {
 	}
 }
 
-
 func TestZhihuSyncQuotaTreatsMissingAPIIDAsUnknown(t *testing.T) {
 	cases := []struct {
 		name    string
