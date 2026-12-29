@@ -137,7 +137,7 @@ type tavilyUsageResp struct {
 func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.cfg.BaseURL+"/usage", nil)
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewRequestError("tavily", "create usage request", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -152,11 +152,7 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 		return keypool.QuotaInfo{}, NewTransportError("tavily", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return keypool.QuotaInfo{}, &APIError{
-			Provider:   "tavily",
-			StatusCode: resp.StatusCode,
-			Message:    extractErrorMessage(raw, resp.Status),
-		}
+		return keypool.QuotaInfo{}, NewAPIError("tavily", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
 	var parsed tavilyUsageResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -417,12 +413,7 @@ func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
 	}
-	return nil, &APIError{
-		Provider:   "tavily",
-		StatusCode: resp.StatusCode,
-		RetryAfter: keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-		Message:    extractErrorMessage(raw, resp.Status),
-	}
+	return nil, NewAPIError("tavily", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 }
 
 func buildTavilySearchBody(req SearchRequest, defaultDepth string) tavilySearchBody {
