@@ -66,7 +66,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
 	if err != nil {
-		return nil, err
+		return nil, NewRequestError("local", "create request: "+err.Error())
 	}
 	ua := l.cfg.LocalUserAgent
 	if ua == "" {
@@ -77,7 +77,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	resp, err := l.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("local fetch %s: %w", req.URL, err)
+		return nil, NewTransportError("local", fmt.Errorf("local fetch %s: %w", req.URL, err))
 	}
 	defer resp.Body.Close()
 
@@ -91,7 +91,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalFetchBytes))
 	if err != nil {
-		return nil, fmt.Errorf("local fetch read body: %w", err)
+		return nil, NewTransportError("local", fmt.Errorf("local fetch read body: %w", err))
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
