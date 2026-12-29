@@ -607,7 +607,6 @@ func TestZhihuSyncQuotaTreatsMissingAPIIDAsUnknown(t *testing.T) {
 	}
 }
 
-
 func TestZhihuSyncQuotaClearsPreviouslyKnownQuotaWhenAPIIDDisappears(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
