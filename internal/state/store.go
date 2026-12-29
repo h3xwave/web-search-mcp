@@ -20,8 +20,8 @@ const (
 
 var (
 	ErrUnsupportedVersion = errors.New("unsupported state file version")
-	ErrCorrupt             = errors.New("corrupt state file")
-	ErrLockTimeout         = errors.New("state file lock timeout")
+	ErrCorrupt            = errors.New("corrupt state file")
+	ErrLockTimeout        = errors.New("state file lock timeout")
 )
 
 // KeySnapshot holds persisted non-secret telemetry for a single API key (keyed by SHA-256 hash).
