@@ -371,6 +371,7 @@ func TestSearchContextSizeTruncatesLocalSnippetBudget(t *testing.T) {
 	cfg.Server.StateFile = ""
 	cfg.Routing.SearchCacheTTL = 0
 	cfg.Routing.QueryHints = false
+	cfg.Routing.SearchOrder = []string{"stub"}
 	stub := &stubProvider{
 		name:       "stub",
 		configured: true,
