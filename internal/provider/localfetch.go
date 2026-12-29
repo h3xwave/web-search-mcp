@@ -29,7 +29,10 @@ type LocalFetcher struct {
 	enabled bool
 }
 
-var _ Fetcher = (*LocalFetcher)(nil)
+var (
+	_ Fetcher          = (*LocalFetcher)(nil)
+	_ FallbackProvider = (*LocalFetcher)(nil)
+)
 
 // NewLocalFetcher builds a local fallback fetcher.
 func NewLocalFetcher(fetchCfg config.FetchConfig, proxyMode string, timeout time.Duration) *LocalFetcher {
@@ -52,6 +55,7 @@ func NewLocalFetcherWithClient(fetchCfg config.FetchConfig, client *http.Client)
 
 func (l *LocalFetcher) Name() string     { return "local" }
 func (l *LocalFetcher) Configured() bool { return l.enabled }
+func (l *LocalFetcher) IsFallback() bool { return true }
 
 func (l *LocalFetcher) Status() ProviderStatus {
 	return ProviderStatus{

@@ -32,16 +32,19 @@ type Duck struct {
 	client *http.Client
 }
 
-var _ Searcher = (*Duck)(nil)
+var (
+	_ Searcher         = (*Duck)(nil)
+	_ FallbackProvider = (*Duck)(nil)
+)
 
 // NewDuck constructs the keyless DuckDuckGo search provider.
 func NewDuck(cfg config.DuckConfig, client *http.Client) *Duck {
 	return &Duck{cfg: cfg, client: client}
 }
 
-func (d *Duck) Name() string { return duckProviderName }
-
+func (d *Duck) Name() string     { return duckProviderName }
 func (d *Duck) Configured() bool { return d.cfg.Enabled }
+func (d *Duck) IsFallback() bool { return true }
 
 func (d *Duck) Status() ProviderStatus {
 	return ProviderStatus{

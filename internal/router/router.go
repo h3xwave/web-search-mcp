@@ -822,17 +822,57 @@ func (r *Router) rankSearchers(base []provider.Searcher) []provider.Searcher {
 		orderIdx[p.Name()] = i
 	}
 
-	out := append([]provider.Searcher(nil), base...)
+	// Keep keyless fallback searchers (e.g. DuckDuckGo) behind healthy primary API
+	// providers unless the user explicitly placed a fallback first or chose ordered policy.
+	if r.cfg.Routing.Policy == "ordered" || isFallbackProvider(base[0]) {
+		return r.sortSearchersOrdered(base, orderIdx)
+	}
+
+	var activePrimary, fallbacks, degradedPrimary []provider.Searcher
+	for _, p := range base {
+		if isFallbackProvider(p) {
+			fallbacks = append(fallbacks, p)
+			continue
+		}
+		if r.searchStats.IsCircuitOpen(p.Name()) || !r.hasHealthyCapacity(p) {
+			degradedPrimary = append(degradedPrimary, p)
+			continue
+		}
+		activePrimary = append(activePrimary, p)
+	}
+	if len(fallbacks) == 0 {
+		return r.rankSearcherGroup(base, orderIdx)
+	}
+
+	out := make([]provider.Searcher, 0, len(base))
+	out = append(out, r.rankSearcherGroup(activePrimary, orderIdx)...)
+	out = append(out, r.rankSearcherGroup(fallbacks, orderIdx)...)
+	out = append(out, r.rankSearcherGroup(degradedPrimary, orderIdx)...)
+	return out
+}
+
+func (r *Router) sortSearchersOrdered(group []provider.Searcher, orderIdx map[string]int) []provider.Searcher {
+	out := append([]provider.Searcher(nil), group...)
+	sort.SliceStable(out, func(i, j int) bool {
+		oi := r.searchStats.IsCircuitOpen(out[i].Name())
+		oj := r.searchStats.IsCircuitOpen(out[j].Name())
+		if oi != oj {
+			return !oi
+		}
+		return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+	})
+	return out
+}
+
+func (r *Router) rankSearcherGroup(group []provider.Searcher, orderIdx map[string]int) []provider.Searcher {
+	if len(group) <= 1 {
+		return append([]provider.Searcher(nil), group...)
+	}
+
+	out := append([]provider.Searcher(nil), group...)
 	switch r.cfg.Routing.Policy {
 	case "ordered":
-		sort.SliceStable(out, func(i, j int) bool {
-			oi := r.searchStats.IsCircuitOpen(out[i].Name())
-			oj := r.searchStats.IsCircuitOpen(out[j].Name())
-			if oi != oj {
-				return !oi
-			}
-			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
-		})
+		return r.sortSearchersOrdered(out, orderIdx)
 
 	case "round_robin":
 		shift := int((r.rrSearch.Add(1) - 1) % uint64(len(out)))
@@ -889,15 +929,15 @@ func (r *Router) rankFetchers(base []provider.Fetcher) []provider.Fetcher {
 	if len(base) <= 1 {
 		return base
 	}
-	// Separate API extractors from "local" fallback unless user explicitly put "local" first.
-	if base[0].Name() == "local" || r.cfg.Routing.Policy == "ordered" {
+	// Separate API extractors from fallback fetchers (e.g. local) unless explicitly ordered first.
+	if isFallbackProvider(base[0]) || r.cfg.Routing.Policy == "ordered" {
 		return base
 	}
 
 	var apis []provider.Fetcher
 	var local []provider.Fetcher
 	for _, f := range base {
-		if f.Name() == "local" {
+		if isFallbackProvider(f) {
 			local = append(local, f)
 		} else {
 			apis = append(apis, f)
@@ -969,9 +1009,22 @@ func (r *Router) providerHeadroom(p provider.Provider) (int, int, float64) {
 		return pa.Headroom()
 	}
 	if p.Configured() {
+		if isFallbackProvider(p) {
+			return 1, 1, 0.2
+		}
 		return 1, 1, 0.8
 	}
 	return 0, 0, 0
+}
+
+func (r *Router) hasHealthyCapacity(p provider.Provider) bool {
+	healthy, total, _ := r.providerHeadroom(p)
+	return total == 0 || healthy > 0
+}
+
+func isFallbackProvider(p provider.Provider) bool {
+	fb, ok := p.(provider.FallbackProvider)
+	return ok && fb.IsFallback()
 }
 
 func (r *Router) allProviders() []provider.Provider {

@@ -6,7 +6,7 @@
 
 - [x] Go 质量门禁：gofmt、go vet、go test -race。
 - [x] CLI 错误路径收敛到单一 `run() error` 出口。
-- [ ] 配置与 MCP 客户端安装文档。
+- [x] 配置与 MCP 客户端安装文档。
   - [x] stdio 配置（Windows、Linux、macOS）。
   - [x] Streamable HTTP、Bearer Token、反向代理边界。
   - [x] API Key、代理、状态文件和 `--check` 说明。
@@ -16,13 +16,13 @@
 
 ## P1：稳定性与可维护性
 
-- [ ] 将 Router 拆为 SearchCoordinator、FetchCoordinator、ProviderRegistry、Cache、Telemetry 和 StateStore。
+- [x] 将 Router 拆为 SearchCoordinator、FetchCoordinator、ProviderRegistry、Cache、Telemetry 和 StateStore。
 - [x] 用 Provider Registry 和 capability metadata 替代 provider 名称硬编码。
 - [x] 统一 typed provider error：retryable、scope、status、retry-after。
-- [ ] 状态文件增加版本校验、损坏文件备份和跨进程锁。
-- [ ] 缓存增加字节上限和总内存预算。
-- [ ] 为代理、redirect、SSRF、keypool 并发和状态恢复补集成测试。
-- [ ] 增加 request ID、deadline 和脱敏 provider attempt trace。
+- [x] 状态文件增加版本校验、损坏文件备份和跨进程锁。
+- [x] 缓存增加字节上限和总内存预算。
+- [x] 为代理、redirect、SSRF、keypool 并发和状态恢复补集成测试。
+- [x] 增加 request ID、deadline 和脱敏 provider attempt trace。
 
 ## P2：产品扩展
 
@@ -35,9 +35,9 @@
 ## 当前完成度（以代码、测试和 CI 证据为准）
 
 - P0：6/6 项已完成（文档、六平台构建、Tag Release 工作流、无真实 Key 的 HTTP MCP smoke）。
-- P1：2/7 项已完成（Provider Registry、统一 typed provider error）；Router 协调器拆分仍未完成。
+- P1：7/7 项已完成（Coordinator 边界、Provider Registry、typed provider error、状态文件恢复与跨进程锁、共享缓存字节预算、网络/keypool 集成测试、request ID 与脱敏 trace）。
 - P2：0/5 项已完成。
-- 总计：8/18 项完成，10 项仍待实现。Tag Release 工作流已具备，实际发布仍需维护者创建 `v*` tag。
+- 总计：13/18 项完成，5 项仍待实现。Tag Release 工作流已具备，实际发布仍需维护者创建 `v*` tag。
 
 ## 当前执行顺序
 

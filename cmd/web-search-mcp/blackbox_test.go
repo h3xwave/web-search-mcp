@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,11 @@ func TestBlackBoxHTTPServerWithMockProvider(t *testing.T) {
 	addr := freeTCPAddress(t)
 	configPath := writeBlackBoxConfig(t, addr, mockProvider.URL)
 
-	binaryPath := filepath.Join(t.TempDir(), "web-search-mcp-smoke")
+	binaryName := "web-search-mcp-smoke"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binaryPath := filepath.Join(t.TempDir(), binaryName)
 	buildCtx, cancelBuild := context.WithTimeout(context.Background(), blackBoxBuildTimeout)
 	build := exec.CommandContext(buildCtx, "go", "build", "-o", binaryPath, ".")
 	buildOutput, err := build.CombinedOutput()

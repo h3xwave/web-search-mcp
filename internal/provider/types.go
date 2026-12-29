@@ -180,6 +180,13 @@ type QuotaSyncer interface {
 	SyncQuota(ctx context.Context) error
 }
 
+// FallbackProvider is optionally implemented by keyless/best-effort fallback backends
+// (such as DuckDuckGo HTML scraping or local HTML fetching) so routers keep healthy
+// keyed API providers ahead of them unless explicitly ordered first.
+type FallbackProvider interface {
+	IsFallback() bool
+}
+
 // ErrorScope identifies which boundary produced a provider failure.
 type ErrorScope string
 
