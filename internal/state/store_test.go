@@ -182,3 +182,25 @@ func TestStoreConcurrentWritersMergeDisjointKeys(t *testing.T) {
 		t.Fatalf("second writer snapshot lost: %+v", loaded.Keys)
 	}
 }
+
+
+func TestStoreRebuildsAfterCorruptLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(path)
+	if _, err := store.Load(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected corrupt load error, got %v", err)
+	}
+	if err := store.Save(&File{}); err != nil {
+		t.Fatalf("store should rebuild after backing up corrupt state: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("reloaded rebuilt state: %v", err)
+	}
+	if loaded.Version != currentVersion {
+		t.Fatalf("rebuilt state version = %d, want %d", loaded.Version, currentVersion)
+	}
+}

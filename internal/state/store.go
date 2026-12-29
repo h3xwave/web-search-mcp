@@ -121,25 +121,21 @@ func (s *Store) loadLocked() (*File, error) {
 		}
 		return f, err
 	}
-	if err := json.Unmarshal(raw, f); err != nil {
-		s.blocked = true
-		backup, backupErr := s.backupCorrupt(raw)
-		if backupErr != nil {
-			return emptyFile(), fmt.Errorf("%w: %v; backup failed: %w", ErrCorrupt, err, backupErr)
-		}
-		return emptyFile(), fmt.Errorf("%w: %v (backup=%s)", ErrCorrupt, err, backup)
+	f, decodeErr := decodeFile(raw)
+	if decodeErr == nil {
+		return f, nil
 	}
-	if f.Version != currentVersion {
-		s.blocked = true
-		backup, backupErr := s.backupCorrupt(raw)
-		if backupErr != nil {
-			return emptyFile(), fmt.Errorf("%w: %d; backup failed: %w", ErrUnsupportedVersion, f.Version, backupErr)
-		}
-		return emptyFile(), fmt.Errorf("%w: %d (expected %d, backup=%s)", ErrUnsupportedVersion, f.Version, currentVersion, backup)
+	kind := ErrCorrupt
+	if errors.Is(decodeErr, ErrUnsupportedVersion) {
+		kind = ErrUnsupportedVersion
 	}
-	ensureMaps(f)
-	return f, nil
+	backup, backupErr := s.backupCorrupt(raw)
+	if backupErr != nil {
+		return emptyFile(), fmt.Errorf("%w: %v; backup failed: %w", kind, decodeErr, backupErr)
+	}
+	return emptyFile(), fmt.Errorf("%w: %v (backup=%s)", kind, decodeErr, backup)
 }
+
 
 // Save atomically persists f to disk. A valid existing state is merged under the
 // same lock to prevent concurrent processes from losing disjoint key snapshots.
@@ -210,14 +206,25 @@ func (s *Store) readCurrentLocked() (*File, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeFile(raw)
+}
+
+func decodeFile(raw []byte) (*File, error) {
+	var envelope struct {
+		Version *int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	if envelope.Version == nil {
+		return nil, fmt.Errorf("%w: missing version", ErrUnsupportedVersion)
+	}
 	f := emptyFile()
 	if err := json.Unmarshal(raw, f); err != nil {
-		s.blocked = true
 		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	if f.Version != currentVersion {
-		s.blocked = true
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedVersion, f.Version)
+		return nil, fmt.Errorf("%w: %d (expected %d)", ErrUnsupportedVersion, f.Version, currentVersion)
 	}
 	ensureMaps(f)
 	return f, nil
