@@ -73,9 +73,9 @@ type webSearchInput struct {
 
 
 type imageSearchInput struct {
-	Query string `json:"query" jsonschema:"Image search query"`
-	Count int `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
-	Region string `json:"region,omitempty" jsonschema:"DuckDuckGo region, e.g. us-en"`
+	Query      string `json:"query" jsonschema:"Image search query"`
+	Count      int    `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
+	Region     string `json:"region,omitempty" jsonschema:"DuckDuckGo region, e.g. us-en"`
 	SafeSearch string `json:"safe_search,omitempty" jsonschema:"off, moderate, or strict"`
 }
 
@@ -252,10 +252,20 @@ func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, 
 	ctx, _ = requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
-	results, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{Query: in.Query, Count: in.Count, Region: in.Region, SafeSearch: in.SafeSearch})
-	if err != nil { return errorResult(err.Error()), nil, nil }
+
+	results, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{
+		Query:      in.Query,
+		Count:      in.Count,
+		Region:     in.Region,
+		SafeSearch: in.SafeSearch,
+	})
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	raw, err := json.MarshalIndent(results, "", "  ")
-	if err != nil { return errorResult(err.Error()), nil, nil }
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	return textResult(string(raw)), nil, nil
 }
 
