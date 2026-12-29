@@ -1,0 +1,48 @@
+# Web Search MCP 任务清单
+
+本清单按“先可用发布，再内部演进，最后扩展能力”的顺序维护。每项完成后应有代码、测试或文档证据，不以 README 声明代替验收。
+
+## P0：可用发布
+
+- [x] Go 质量门禁：gofmt、go vet、go test -race。
+- [x] CLI 错误路径收敛到单一 `run() error` 出口。
+- [ ] 配置与 MCP 客户端安装文档。
+  - [ ] stdio 配置（Windows、Linux、macOS）。
+  - [ ] Streamable HTTP、Bearer Token、反向代理边界。
+  - [ ] API Key、代理、状态文件和 `--check` 说明。
+- [ ] 跨平台构建矩阵：Windows/Linux/macOS，amd64/arm64。
+- [ ] Tag Release：归档文件、SHA-256 校验和、版本号和升级说明。
+- [ ] 无真实 API Key 的 MCP 协议 smoke test，以及 Keenable/Tavily HTTP contract fixture。
+
+## P1：稳定性与可维护性
+
+- [ ] 将 Router 拆为 SearchCoordinator、FetchCoordinator、ProviderRegistry、Cache、Telemetry 和 StateStore。
+- [ ] 用 Provider Registry 和 capability metadata 替代 provider 名称硬编码。
+- [ ] 统一 typed provider error：retryable、scope、status、retry-after。
+- [ ] 状态文件增加版本校验、损坏文件备份和跨进程锁。
+- [ ] 缓存增加字节上限和总内存预算。
+- [ ] 为代理、redirect、SSRF、keypool 并发和状态恢复补集成测试。
+- [ ] 增加 request ID、deadline 和脱敏 provider attempt trace。
+
+## P2：产品扩展
+
+- [ ] 增加至少一个稳定的 keyless provider，并明确配额/隐私边界。
+- [ ] 可选浏览器渲染，用于 JavaScript 页面。
+- [ ] DSH bundle/UI 适配层，与 standalone MCP 核心解耦。
+- [ ] vertical search、research pack 和可复现 20/30-query benchmark。
+- [ ] 发布兼容矩阵、性能基线和故障记录。
+
+## 当前执行顺序
+
+1. P0 配置文档与跨平台 Release workflow。
+2. P0 MCP/provider smoke 与发布验收。
+3. P1 Router 拆分和 typed errors。
+4. P1 状态、缓存、代理/SSRF 稳定性。
+5. P2 产品扩展。
+
+## 约束
+
+- 不把 API Key 写入仓库、日志、状态文件或 benchmark 原始输出。
+- HTTP 非本机监听必须启用 Bearer Token，并在部署层配置 TLS/反向代理。
+- 不用 keyless 服务的单次成功证明长期可用性。
+- standalone MCP 与 DSH 集成保持独立，避免在核心 Router 中引入宿主专属依赖。

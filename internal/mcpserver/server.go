@@ -17,10 +17,10 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/router"
 )
 
-const (
-	ServerName    = "web-search-mcp"
-	ServerVersion = "0.2.0"
-)
+const ServerName = "web-search-mcp"
+
+// ServerVersion is set from the release tag via -ldflags and remains the development fallback.
+var ServerVersion = "0.2.0"
 
 // Server wraps the official MCP Go SDK server and exposes both stdio and Streamable HTTP transports.
 type Server struct {
