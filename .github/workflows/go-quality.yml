@@ -25,10 +25,10 @@ jobs:
       - name: Check formatting
         shell: bash
         run: |
-          files="$(gofmt -l .)"
-          if [[ -n "$files" ]]; then
+          diff="$(gofmt -d .)"
+          if [[ -n "$diff" ]]; then
             echo "The following Go files are not gofmt-formatted:"
-            echo "$files"
+            echo "$diff"
             exit 1
           fi
 
