@@ -168,6 +168,10 @@ func NewAPIClient(proxyMode string, timeout time.Duration) *http.Client {
 // NewSafeFetchClient creates an SSRF-guarded HTTP client for local HTML fallback fetching.
 // When dialing directly (no proxy), DNS resolution and public-IP pinning happen inside DialContext.
 func NewSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bool) *http.Client {
+	return newSafeFetchClient(proxyMode, timeout, allowPrivate, nil)
+}
+
+func newSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bool, dialOverride func(context.Context, string, string) (net.Conn, error)) *http.Client {
 	proxyFn := ProxyFunc(proxyMode)
 	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 
@@ -183,6 +187,9 @@ func NewSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bo
 
 	if !allowPrivate {
 		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if dialOverride != nil {
+				return dialOverride(ctx, network, address)
+			}
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
 				return nil, err
