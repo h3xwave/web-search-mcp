@@ -27,7 +27,7 @@
   - `hedged`：默认启用 **Adaptive P90 动态竞速**（按主引擎 24h P90 延迟动态计算触发阈值，夹紧在 `400ms..3000ms`），主源慢于 P90 才拉起备源，先回胜出并立即取消慢请求。
   - `fused`：双引擎并行扇出 + **`fusion_grace` 宽限窗**（主源返回后最多等 2.5s，防慢源拖死）+ **URL 规范化去重**（去 `utm_*`/`fbclid`/`spm`/`#fragment`/`www.`）+ **加权 RRF（`k=60`）+ 多源共识加权**（两家同时命中自动加分并标注 `[keenable+tavily]`）。
   - `auto`：自动识别查询意图，时效/新闻类走 `hedged`，普通查询走 `single`。
-- **中英文查询 Hints 解析**：自动识别 `site:` / `-site:`、中英文时间词（`今天`/`最近一周`/`this week`/`latest` 等）与意图类型（`code_docs` / `fresh_news` / `academic` / `general`），显式工具参数永远优先。
+- **中英文意图感知路由 + 可选决策模型（`routing.decision_router`）**：自动识别 `site:` / `-site:`、中英文时间词（`今天`/`最近一周`/`this week`/`latest` 等）、语言（`zh`/`en`/`mixed`）与意图类型（`code_docs` / `fresh_news` / `academic` / `general`），在 `adaptive` 策略下自动按语种/意图加权；并可选接入外置决策模型（支持 System One `/v1/systemone` 如 `drex-latest`，以及 OpenAI 兼容 `/v1/chat/completions` JSON 改写），带硬超时静默回退本地规则与决策缓存，显式工具参数永远优先。
 - **Singleflight 并发合并 + 双层缓存**：同一时刻并发发出相同 `web_search` 或 `web_fetch` 请求时自动合并为 1 次上游调用；`web_search` 默认 2m 短缓存（可 `no_cache=true` 绕过），`web_fetch` 默认 10m 缓存（`offset` 分页与 `web_read` 零重复扣费）。
 
 ### 3. 5 个 MCP 工具与双传输

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/h3xwave/web-search-mcp/internal/provider"
 )
@@ -31,6 +32,8 @@ type Hints struct {
 	TimeRange      string   `json:"time_range,omitempty"`
 	RecencyDays    int      `json:"recency_days,omitempty"`
 	FreshHint      bool     `json:"fresh_hint,omitempty"`
+	Language       string   `json:"language,omitempty"`       // "zh", "en", "mixed", or ""
+	CommunityHint  bool     `json:"community_hint,omitempty"` // CN opinion/review/experience discussion cues
 	Intent         Intent   `json:"intent"`
 }
 
@@ -81,6 +84,11 @@ func ParseHints(raw string, now time.Time) Hints {
 	}
 
 	lower := strings.ToLower(h.CleanQuery)
+	h.Language = detectLanguage(h.CleanQuery)
+	h.CommunityHint = containsAny(lower,
+		"怎么样", "好用吗", "值不值得", "值得买", "对比", "评测", "实测",
+		"避坑", "体验", "推荐", "怎么选", "看法", "评价", "知乎", "为什么",
+	)
 
 	// 2. Bilingual recency hints (explicit time windows vs soft freshness).
 	switch {
@@ -338,6 +346,35 @@ func hasDomainSuffix(domains []string, suffixes ...string) bool {
 		}
 	}
 	return false
+}
+
+func detectLanguage(s string) string {
+	var han, latin int
+	for _, r := range s {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			han++
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			latin++
+		}
+	}
+	if han == 0 && latin == 0 {
+		return ""
+	}
+	if han == 0 {
+		return "en"
+	}
+	if latin == 0 {
+		return "zh"
+	}
+	ratio := float64(han) / float64(han+latin)
+	if han >= 2 && latin >= 3 && ratio < 0.70 {
+		return "mixed"
+	}
+	if ratio >= 0.20 || han >= 4 {
+		return "zh"
+	}
+	return "en"
 }
 
 func dedupeStrings(items []string) []string {

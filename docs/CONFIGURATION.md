@@ -65,6 +65,8 @@ providers:
 - `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`zhihu_global`、`exa`、`you`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
+- `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
+- `decision_router`：可选外置决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。
 
 ### fetch
 
@@ -135,6 +137,12 @@ WEB_SEARCH_MCP_SEARCH_ORDER
 WEB_SEARCH_MCP_FETCH_ORDER
 WEB_SEARCH_MCP_POLICY
 WEB_SEARCH_MCP_SEARCH_STRATEGY
+WEB_SEARCH_MCP_DECISION_ENABLED
+WEB_SEARCH_MCP_DECISION_PROTOCOL
+WEB_SEARCH_MCP_DECISION_BASE_URL
+WEB_SEARCH_MCP_DECISION_API_KEY
+WEB_SEARCH_MCP_DECISION_MODEL
+WEB_SEARCH_MCP_DECISION_TIMEOUT
 ```
 
 多个 Key 可以使用逗号、换行或分号分隔。

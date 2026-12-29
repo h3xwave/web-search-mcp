@@ -35,17 +35,33 @@ type NetworkConfig struct {
 }
 
 type RoutingConfig struct {
-	SearchOrder        []string      `yaml:"search_order"`
-	FetchOrder         []string      `yaml:"fetch_order"`
-	Policy             string        `yaml:"policy"`
-	SearchStrategy     string        `yaml:"search_strategy"`
-	AdaptiveHedge      bool          `yaml:"adaptive_hedge"`
-	HedgeDelay         time.Duration `yaml:"hedge_delay"`
-	FusionGrace        time.Duration `yaml:"fusion_grace"`
-	SearchCacheTTL     time.Duration `yaml:"search_cache_ttl"`
-	CacheMaxBytes      int64         `yaml:"cache_max_bytes"`
-	QueryHints         bool          `yaml:"query_hints"`
-	DefaultSearchCount int           `yaml:"default_search_count"`
+	SearchOrder        []string             `yaml:"search_order"`
+	FetchOrder         []string             `yaml:"fetch_order"`
+	Policy             string               `yaml:"policy"`
+	SearchStrategy     string               `yaml:"search_strategy"`
+	AdaptiveHedge      bool                 `yaml:"adaptive_hedge"`
+	HedgeDelay         time.Duration        `yaml:"hedge_delay"`
+	FusionGrace        time.Duration        `yaml:"fusion_grace"`
+	SearchCacheTTL     time.Duration        `yaml:"search_cache_ttl"`
+	CacheMaxBytes      int64                `yaml:"cache_max_bytes"`
+	QueryHints         bool                 `yaml:"query_hints"`
+	DefaultSearchCount int                  `yaml:"default_search_count"`
+	DecisionRouter     DecisionRouterConfig `yaml:"decision_router"`
+}
+
+// DecisionRouterConfig configures an optional external decision model (System One
+// /v1/systemone or OpenAI-compatible /v1/chat/completions) that classifies queries
+// across healthy search providers and silently falls back to local rules on timeout/error.
+type DecisionRouterConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	Protocol      string        `yaml:"protocol"`       // systemone (default) | openai
+	BaseURL       string        `yaml:"base_url"`       // e.g. http://127.0.0.1:3000
+	APIKey        string        `yaml:"api_key"`        // optional Bearer token (never logged/exported)
+	Model         string        `yaml:"model"`          // e.g. drex-latest
+	Timeout       time.Duration `yaml:"timeout"`        // hard ceiling before silent fallback to rules
+	CacheTTL      time.Duration `yaml:"cache_ttl"`      // decision cache TTL (0 disables decision cache)
+	MinConfidence float64       `yaml:"min_confidence"` // minimum confidence to override rule ranking (0..1)
+	AllowStrategy bool          `yaml:"allow_strategy"` // allow upgrading single -> fused/hedged when strategy unset/auto
 }
 
 type FetchConfig struct {
@@ -164,6 +180,14 @@ func Default() *Config {
 			CacheMaxBytes:      32 << 20,
 			QueryHints:         true,
 			DefaultSearchCount: 6,
+			DecisionRouter: DecisionRouterConfig{
+				Enabled:       false,
+				Protocol:      "systemone",
+				Timeout:       1500 * time.Millisecond,
+				CacheTTL:      10 * time.Minute,
+				MinConfidence: 0.55,
+				AllowStrategy: true,
+			},
 		},
 		Fetch: FetchConfig{
 			DefaultMaxChars:  15000,
@@ -350,6 +374,26 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_SEARCH_STRATEGY")); v != "" {
 		cfg.Routing.SearchStrategy = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_ENABLED")); v != "" {
+		cfg.Routing.DecisionRouter.Enabled = parseBoolEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_PROTOCOL")); v != "" {
+		cfg.Routing.DecisionRouter.Protocol = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_BASE_URL")); v != "" {
+		cfg.Routing.DecisionRouter.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_API_KEY")); v != "" {
+		cfg.Routing.DecisionRouter.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_MODEL")); v != "" {
+		cfg.Routing.DecisionRouter.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Routing.DecisionRouter.Timeout = d
+		}
+	}
 }
 
 func normalize(cfg *Config, configDir string) {
@@ -410,6 +454,27 @@ func normalize(cfg *Config, configDir string) {
 	}
 	cfg.Routing.SearchOrder = normalizeProviderList(cfg.Routing.SearchOrder)
 	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
+
+	dr := &cfg.Routing.DecisionRouter
+	dr.Protocol = strings.ToLower(strings.TrimSpace(dr.Protocol))
+	if dr.Protocol == "" || dr.Protocol == "typesafe" {
+		dr.Protocol = "systemone"
+	}
+	dr.BaseURL = strings.TrimRight(strings.TrimSpace(dr.BaseURL), "/")
+	dr.APIKey = strings.TrimSpace(dr.APIKey)
+	dr.Model = strings.TrimSpace(dr.Model)
+	if dr.Timeout <= 0 {
+		dr.Timeout = 1500 * time.Millisecond
+	}
+	if dr.CacheTTL < 0 {
+		dr.CacheTTL = 0
+	}
+	if dr.MinConfidence <= 0 {
+		dr.MinConfidence = 0.55
+	}
+	if dr.MinConfidence > 1 {
+		dr.MinConfidence = 1
+	}
 
 	if cfg.Fetch.DefaultMaxChars <= 0 {
 		cfg.Fetch.DefaultMaxChars = 15000
@@ -530,6 +595,19 @@ func (c *Config) Validate() error {
 	case "single", "hedged", "fused", "auto":
 	default:
 		errs = append(errs, fmt.Errorf("invalid routing.search_strategy %q (want single, hedged, fused, or auto)", c.Routing.SearchStrategy))
+	}
+	switch c.Routing.DecisionRouter.Protocol {
+	case "systemone", "openai":
+	default:
+		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone or openai)", c.Routing.DecisionRouter.Protocol))
+	}
+	if c.Routing.DecisionRouter.Enabled {
+		if c.Routing.DecisionRouter.BaseURL == "" {
+			errs = append(errs, errors.New("routing.decision_router.base_url is required when decision_router is enabled"))
+		}
+		if c.Routing.DecisionRouter.Model == "" {
+			errs = append(errs, errors.New("routing.decision_router.model is required when decision_router is enabled"))
+		}
 	}
 	switch c.Providers.Keenable.SearchMode {
 	case "pro", "realtime":

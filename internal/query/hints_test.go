@@ -33,8 +33,18 @@ func TestParseHintsBilingual(t *testing.T) {
 	}
 
 	h3 := ParseHints("arxiv quantization paper 2026", now)
-	if h3.Intent != IntentAcademic || !h3.FreshHint {
-		t.Errorf("expected academic + fresh hint, got %+v", h3)
+	if h3.Intent != IntentAcademic || !h3.FreshHint || h3.Language != "en" {
+		t.Errorf("expected academic + fresh + en hint, got %+v", h3)
+	}
+
+	h4 := ParseHints("小米 SU7 Ultra 赛道实测怎么样", now)
+	if h4.Language != "mixed" || !h4.CommunityHint {
+		t.Errorf("expected mixed language + CommunityHint, got %+v", h4)
+	}
+
+	h5 := ParseHints("北京今天天气预报", now)
+	if h5.Language != "zh" || h5.CommunityHint {
+		t.Errorf("expected zh language without CommunityHint, got %+v", h5)
 	}
 }
 

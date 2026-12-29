@@ -32,6 +32,7 @@ type Router struct {
 
 	searchCoordinator *SearchCoordinator
 	fetchCoordinator  *FetchCoordinator
+	decisionRouter    *DecisionRouter
 
 	searchStats *stats.Tracker
 	fetchStats  *stats.Tracker
@@ -111,6 +112,7 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 
 	r.searchCoordinator = &SearchCoordinator{router: r}
 	r.fetchCoordinator = &FetchCoordinator{router: r}
+	r.decisionRouter = newDecisionRouter(cfg.Routing.DecisionRouter, cfg.Network.Proxy, now)
 
 	r.loadState()
 
@@ -266,6 +268,7 @@ type StatusReport struct {
 	CacheBytes     int64                     `json:"cache_bytes"`
 	CacheBudget    int64                     `json:"cache_budget_bytes"`
 	CoalescedHits  int64                     `json:"singleflight_coalesced_hits"`
+	DecisionRouter *DecisionRouterStatus     `json:"decision_router,omitempty"`
 	SearchStats24h map[string]stats.Summary  `json:"search_stats_24h"`
 	FetchStats24h  map[string]stats.Summary  `json:"fetch_stats_24h"`
 	Providers      []provider.ProviderStatus `json:"providers"`
@@ -307,6 +310,7 @@ func (r *Router) Status() StatusReport {
 		CacheBytes:     cacheBytes,
 		CacheBudget:    r.cfg.Routing.CacheMaxBytes,
 		CoalescedHits:  r.coalescedCount.Load(),
+		DecisionRouter: r.decisionRouter.Status(),
 		SearchStats24h: r.searchStats.AllSummaries(searchNames),
 		FetchStats24h:  r.fetchStats.AllSummaries(fetchNames),
 		Providers:      list,
@@ -385,9 +389,39 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 	ranAsLeader := false
 	val, err, shared := r.searchSF.Do(cacheKey, func() (any, error) {
 		ranAsLeader = true
-		chain, err := r.resolveSearchChain(req.Provider)
+		chain, err := r.resolveSearchChainWithHints(req.Provider, hints)
 		if err != nil {
 			return nil, err
+		}
+
+		effectiveReq := req
+		effectiveStrategy := strategy
+		var decTrace *provider.DecisionTrace
+
+		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
+			candProviders, candNames := r.decisionCandidates(chain)
+			dec, tr := r.decisionRouter.Decide(ctx, effectiveReq, hints, candNames)
+			decTrace = tr
+			if dec != nil {
+				chain = r.applyDecisionToChain(chain, candProviders, dec)
+				if dec.Fresh && !hints.FreshHint {
+					hints.FreshHint = true
+					if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
+						effectiveStrategy = "hedged"
+					}
+				}
+				if dec.TimeRange != "" && effectiveReq.RecencyDays <= 0 && strings.TrimSpace(effectiveReq.TimeRange) == "" {
+					effectiveReq.TimeRange = dec.TimeRange
+					effectiveReq.RecencyDays = timeRangeToDays(dec.TimeRange)
+				}
+				if dec.Strategy == "fused" && r.cfg.Routing.DecisionRouter.AllowStrategy &&
+					(req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && len(chain) >= 2 {
+					effectiveStrategy = "fused"
+				}
+				if dec.RewrittenQuery != "" {
+					effectiveReq.Query = dec.RewrittenQuery
+				}
+			}
 		}
 
 		names := make([]string, len(chain))
@@ -399,20 +433,22 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			RequestID:      req.RequestID,
 			DeadlineUnixMs: deadlineUnixMs(ctx),
 			Policy:         r.cfg.Routing.Policy,
-			Strategy:       strategy,
+			Strategy:       effectiveStrategy,
 			Intent:         string(hints.Intent),
+			Language:       hints.Language,
 			CandidateOrder: names,
 			HintsApplied:   strings.Join(hintsSummary, " "),
+			Decision:       decTrace,
 		}
 
 		var resp *provider.SearchResponse
 		switch {
-		case strategy == "fused" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
-			resp, err = r.searchFused(ctx, req, chain, trace)
-		case strategy == "hedged" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
-			resp, err = r.searchHedged(ctx, req, chain, trace)
+		case effectiveStrategy == "fused" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
+			resp, err = r.searchFused(ctx, effectiveReq, chain, trace)
+		case effectiveStrategy == "hedged" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
+			resp, err = r.searchHedged(ctx, effectiveReq, chain, trace)
 		default:
-			resp, err = r.searchSequential(ctx, req, chain, trace)
+			resp, err = r.searchSequential(ctx, effectiveReq, chain, trace)
 		}
 		if err != nil {
 			return nil, err
@@ -774,6 +810,10 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 }
 
 func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, error) {
+	return r.resolveSearchChainWithHints(requested, query.Hints{})
+}
+
+func (r *Router) resolveSearchChainWithHints(requested string, hints query.Hints) ([]provider.Searcher, error) {
 	reqName := strings.ToLower(strings.TrimSpace(requested))
 	if reqName != "" && reqName != "auto" {
 		p, ok := r.registry.Searcher(reqName)
@@ -790,7 +830,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 	if len(base) == 0 {
 		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, ZHIHU_ACCESS_SECRET, or enable duck in config.yaml or environment)")
 	}
-	return r.rankSearchers(base), nil
+	return r.rankSearchersWithHints(base, hints), nil
 }
 
 func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error) {
@@ -814,6 +854,10 @@ func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error)
 }
 
 func (r *Router) rankSearchers(base []provider.Searcher) []provider.Searcher {
+	return r.rankSearchersWithHints(base, query.Hints{})
+}
+
+func (r *Router) rankSearchersWithHints(base []provider.Searcher, hints query.Hints) []provider.Searcher {
 	if len(base) <= 1 {
 		return base
 	}
@@ -841,13 +885,13 @@ func (r *Router) rankSearchers(base []provider.Searcher) []provider.Searcher {
 		activePrimary = append(activePrimary, p)
 	}
 	if len(fallbacks) == 0 {
-		return r.rankSearcherGroup(base, orderIdx)
+		return r.rankSearcherGroupWithHints(base, orderIdx, hints)
 	}
 
 	out := make([]provider.Searcher, 0, len(base))
-	out = append(out, r.rankSearcherGroup(activePrimary, orderIdx)...)
-	out = append(out, r.rankSearcherGroup(fallbacks, orderIdx)...)
-	out = append(out, r.rankSearcherGroup(degradedPrimary, orderIdx)...)
+	out = append(out, r.rankSearcherGroupWithHints(activePrimary, orderIdx, hints)...)
+	out = append(out, r.rankSearcherGroupWithHints(fallbacks, orderIdx, hints)...)
+	out = append(out, r.rankSearcherGroupWithHints(degradedPrimary, orderIdx, hints)...)
 	return out
 }
 
@@ -865,6 +909,10 @@ func (r *Router) sortSearchersOrdered(group []provider.Searcher, orderIdx map[st
 }
 
 func (r *Router) rankSearcherGroup(group []provider.Searcher, orderIdx map[string]int) []provider.Searcher {
+	return r.rankSearcherGroupWithHints(group, orderIdx, query.Hints{})
+}
+
+func (r *Router) rankSearcherGroupWithHints(group []provider.Searcher, orderIdx map[string]int, hints query.Hints) []provider.Searcher {
 	if len(group) <= 1 {
 		return append([]provider.Searcher(nil), group...)
 	}
@@ -914,8 +962,8 @@ func (r *Router) rankSearcherGroup(group []provider.Searcher, orderIdx map[strin
 		sort.SliceStable(out, func(i, j int) bool {
 			_, _, ri := r.providerHeadroom(out[i])
 			_, _, rj := r.providerHeadroom(out[j])
-			si := r.searchStats.AdaptiveScore(out[i].Name(), ri)
-			sj := r.searchStats.AdaptiveScore(out[j].Name(), rj)
+			si := r.searchStats.AdaptiveScore(out[i].Name(), ri) + intentAffinityBonus(out[i].Name(), hints)
+			sj := r.searchStats.AdaptiveScore(out[j].Name(), rj) + intentAffinityBonus(out[j].Name(), hints)
 			if math.Abs(si-sj) > 1e-4 {
 				return si > sj
 			}
@@ -923,6 +971,129 @@ func (r *Router) rankSearcherGroup(group []provider.Searcher, orderIdx map[strin
 		})
 	}
 	return out
+}
+
+// intentAffinityBonus applies a modest CN/EN language and intent boost in adaptive mode
+// without overriding circuit breakers, exhausted pools, or explicit provider selection.
+func intentAffinityBonus(providerName string, hints query.Hints) float64 {
+	if hints.Language == "" && hints.Intent == "" {
+		return 0
+	}
+	isChinese := hints.Language == "zh" || (hints.Language == "mixed" && hints.Intent != query.IntentCodeDocs && hints.Intent != query.IntentAcademic)
+	if isChinese {
+		switch providerName {
+		case "zhihu":
+			if hints.CommunityHint {
+				return 0.16
+			}
+			return 0.04
+		case "zhihu_global":
+			return 0.12
+		default:
+			return 0
+		}
+	}
+	if hints.Language == "en" || hints.Intent == query.IntentCodeDocs || hints.Intent == query.IntentAcademic {
+		switch providerName {
+		case "keenable", "tavily", "exa":
+			return 0.08
+		case "zhihu_global", "zhihu":
+			return -0.08
+		}
+	}
+	return 0
+}
+
+// decisionCandidates returns healthy primary searchers eligible for decision-model routing,
+// including configured Zhihu site search so the decision model can opt into it on community queries.
+func (r *Router) decisionCandidates(ruleChain []provider.Searcher) (map[string]provider.Searcher, []string) {
+	byName := make(map[string]provider.Searcher, len(ruleChain)+1)
+	var names []string
+	add := func(p provider.Searcher) {
+		if p == nil || !p.Configured() || isFallbackProvider(p) {
+			return
+		}
+		if r.searchStats.IsCircuitOpen(p.Name()) || !r.hasHealthyCapacity(p) {
+			return
+		}
+		if _, exists := byName[p.Name()]; exists {
+			return
+		}
+		byName[p.Name()] = p
+		names = append(names, p.Name())
+	}
+	for _, p := range ruleChain {
+		add(p)
+	}
+	if zh, ok := r.registry.Searcher("zhihu"); ok {
+		add(zh)
+	}
+	return byName, names
+}
+
+func (r *Router) applyDecisionToChain(ruleChain []provider.Searcher, candProviders map[string]provider.Searcher, dec *DecisionResult) []provider.Searcher {
+	if dec == nil || dec.Provider == "" {
+		return ruleChain
+	}
+	inRule := make(map[string]int, len(ruleChain))
+	for i, p := range ruleChain {
+		inRule[p.Name()] = i
+	}
+
+	var ranked []provider.Searcher
+	seen := make(map[string]struct{}, len(ruleChain)+1)
+	for name, p := range candProviders {
+		_, wasInRule := inRule[name]
+		// Only pull non-search_order providers (like zhihu site search) into the execution chain
+		// when the decision model actively selected them or gave them meaningful probability.
+		if !wasInRule && name != dec.Provider && dec.Probabilities[name] < 0.20 {
+			continue
+		}
+		ranked = append(ranked, p)
+		seen[name] = struct{}{}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		ni, nj := ranked[i].Name(), ranked[j].Name()
+		if (ni == dec.Provider) != (nj == dec.Provider) {
+			return ni == dec.Provider
+		}
+		pi, pj := dec.Probabilities[ni], dec.Probabilities[nj]
+		if math.Abs(pi-pj) > 1e-6 {
+			return pi > pj
+		}
+		idxI, okI := inRule[ni]
+		if !okI {
+			idxI = len(ruleChain)
+		}
+		idxJ, okJ := inRule[nj]
+		if !okJ {
+			idxJ = len(ruleChain)
+		}
+		return idxI < idxJ
+	})
+
+	for _, p := range ruleChain {
+		if _, ok := seen[p.Name()]; ok {
+			continue
+		}
+		ranked = append(ranked, p)
+	}
+	return ranked
+}
+
+func timeRangeToDays(tr string) int {
+	switch tr {
+	case "day":
+		return 1
+	case "week":
+		return 7
+	case "month":
+		return 30
+	case "year":
+		return 365
+	default:
+		return 0
+	}
 }
 
 func (r *Router) rankFetchers(base []provider.Fetcher) []provider.Fetcher {

@@ -132,7 +132,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_search",
-		Description: "Search the web with adaptive routing, smart quota-aware multi-key pooling, bilingual query hints, single/hedged/fused (RRF) strategies, and singleflight coalescing.",
+		Description: "Search the web with bilingual (CN/EN) intent-aware adaptive routing (optional decision model), smart quota-aware multi-key pooling, single/hedged/fused (RRF) strategies, and singleflight coalescing. Leave provider empty/auto for automatic routing, or pick explicitly (e.g. zhihu for Chinese community reviews/opinions, zhihu_global for Chinese web, keenable/tavily for English/global docs & research).",
 		Annotations: readOnlyOpen,
 	}, s.handleWebSearch)
 

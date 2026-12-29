@@ -61,6 +61,21 @@ type AttemptTrace struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// DecisionTrace records optional decision-model routing details for explain diagnostics.
+type DecisionTrace struct {
+	Protocol      string             `json:"protocol,omitempty"`
+	Model         string             `json:"model,omitempty"`
+	Provider      string             `json:"provider,omitempty"`
+	Confidence    float64            `json:"confidence,omitempty"`
+	Probabilities map[string]float64 `json:"probabilities,omitempty"`
+	Strategy      string             `json:"strategy,omitempty"`
+	Rewritten     string             `json:"rewritten_query,omitempty"`
+	Fresh         bool               `json:"fresh,omitempty"`
+	ElapsedMs     int64              `json:"elapsed_ms,omitempty"`
+	Cached        bool               `json:"cached,omitempty"`
+	Fallback      string             `json:"fallback,omitempty"`
+}
+
 // RoutingTrace explains why a specific provider/strategy ran for a search call.
 type RoutingTrace struct {
 	RequestID      string         `json:"request_id,omitempty"`
@@ -68,9 +83,11 @@ type RoutingTrace struct {
 	Policy         string         `json:"policy"`
 	Strategy       string         `json:"strategy"`
 	Intent         string         `json:"intent,omitempty"`
+	Language       string         `json:"language,omitempty"`
 	HedgeDelayMs   int64          `json:"hedge_delay_ms,omitempty"`
 	CandidateOrder []string       `json:"candidate_order,omitempty"`
 	HintsApplied   string         `json:"hints_applied,omitempty"`
+	Decision       *DecisionTrace `json:"decision,omitempty"`
 	Cached         bool           `json:"cached,omitempty"`
 	Coalesced      bool           `json:"coalesced,omitempty"`
 	Attempts       []AttemptTrace `json:"attempts,omitempty"`
