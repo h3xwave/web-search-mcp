@@ -349,7 +349,7 @@ func (s *Store) withFileLock(fn func() error) error {
 		token := newLockToken()
 		lock, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
-			_, _ = fmt.Fprintf(lock, "token=%s\\npid=%d\\n", token, os.Getpid())
+			_, _ = fmt.Fprintf(lock, "token=%s\npid=%d\n", token, os.Getpid())
 			_ = lock.Close()
 			lease := &fileLock{path: lockPath, token: token, stop: make(chan struct{}), done: make(chan struct{})}
 			go lease.heartbeat()
