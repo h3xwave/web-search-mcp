@@ -170,7 +170,6 @@ func TestSoftQuotaAtLimitDoesNotExhaustKey(t *testing.T) {
 	}
 }
 
-
 func TestKnownZeroQuotaHasZeroHeadroomAndRanksBelowAvailableKey(t *testing.T) {
 	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
 	pool := NewWithClock("zhihu", []string{"zhihu-zero-1111", "zhihu-fresh-2222"}, StrategySmart, func() time.Time { return now })
