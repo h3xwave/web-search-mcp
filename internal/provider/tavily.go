@@ -156,7 +156,7 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 	}
 	var parsed tavilyUsageResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return keypool.QuotaInfo{}, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode usage response: " + err.Error(), Cause: err}
+		return keypool.QuotaInfo{}, NewAPIError("tavily", 0, 0, "decode usage response: "+err.Error(), err)
 	}
 
 	used := parsed.Account.PlanUsage
@@ -326,7 +326,7 @@ func (t *Tavily) doSearch(ctx context.Context, apiKey, keyHint string, body tavi
 	}
 	var parsed tavilySearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode search response: " + err.Error(), Cause: err}
+		return nil, NewAPIError("tavily", 0, 0, "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
@@ -355,19 +355,19 @@ func (t *Tavily) doExtract(ctx context.Context, apiKey, keyHint, targetURL strin
 	}
 	var parsed tavilyExtractResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode extract response: " + err.Error(), Cause: err}
+		return nil, NewAPIError("tavily", 0, 0, "decode extract response: "+err.Error(), err)
 	}
 	if len(parsed.Results) == 0 {
 		msg := "no extracted content returned"
 		if len(parsed.FailedResults) > 0 && parsed.FailedResults[0].Error != "" {
 			msg = parsed.FailedResults[0].Error
 		}
-		return nil, &APIError{Provider: "tavily", StatusCode: http.StatusBadRequest, Message: msg}
+		return nil, NewAPIError("tavily", http.StatusBadRequest, 0, msg)
 	}
 	item := parsed.Results[0]
 	content := strings.TrimSpace(item.RawContent)
 	if content == "" {
-		return nil, &APIError{Provider: "tavily", StatusCode: http.StatusBadRequest, Message: "extracted content was empty"}
+		return nil, NewAPIError("tavily", http.StatusBadRequest, 0, "extracted content was empty")
 	}
 	title := strings.TrimSpace(item.Title)
 	if title == "" {
@@ -390,11 +390,11 @@ func (t *Tavily) doExtract(ctx context.Context, apiKey, keyHint, targetURL strin
 func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload any) ([]byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return nil, NewRequestError("tavily", "marshal request body: "+err.Error())
+		return nil, NewRequestError("tavily", "marshal request body", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return nil, NewRequestError("tavily", "create request: "+err.Error())
+		return nil, NewRequestError("tavily", "create request", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
