@@ -504,3 +504,69 @@ func TestZhihuSearchRejectsMissingData(t *testing.T) {
 		})
 	}
 }
+
+
+func TestZhihuSearchHonorsContextCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	z := NewZhihu(config.ZhihuConfig{
+		Enabled:      true,
+		AccessSecret: "zhihu-secret-123456",
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
+	}, srv.Client(), time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := z.Search(ctx, SearchRequest{Query: "q", Count: 1})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context deadline, got %T: %v", err, err)
+	}
+}
+
+func TestZhihuSearchRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, zhihuMaxResponseBytes+1))
+	}))
+	defer srv.Close()
+
+	z := NewZhihu(config.ZhihuConfig{
+		Enabled:      true,
+		AccessSecret: "zhihu-secret-123456",
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
+	}, srv.Client(), time.Hour)
+
+	_, err := z.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", err, err)
+	}
+	if apiErr.StatusCode != http.StatusBadGateway || !strings.Contains(apiErr.Message, "maximum size") {
+		t.Fatalf("unexpected oversized response error: %+v", apiErr)
+	}
+}
+
+func TestZhihuSyncQuotaHonorsContextCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	z := NewZhihu(config.ZhihuConfig{
+		Enabled:      true,
+		AccessSecret: "zhihu-secret-123456",
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
+	}, srv.Client(), time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := z.SyncQuota(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected quota context deadline, got %T: %v", err, err)
+	}
+}

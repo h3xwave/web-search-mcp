@@ -344,7 +344,7 @@ func zhihuItemTimestamp(item zhihuSearchItem) int64 {
 }
 
 func zhihuGlobalDomainFilterUnsupported(req SearchRequest) bool {
-	for _, domain := range append(append([]string{}, req.AllowedDomains...), req.BlockedDomains...) {
+	for _, domain := range req.AllowedDomains {
 		d := strings.ToLower(strings.TrimSpace(domain))
 		d = strings.TrimPrefix(d, "https://")
 		d = strings.TrimPrefix(d, "http://")
@@ -521,9 +521,16 @@ func (z *Zhihu) getJSON(ctx context.Context, path string, params url.Values, acc
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, zhihuMaxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, zhihuMaxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > zhihuMaxResponseBytes {
+		return nil, &APIError{
+			Provider:   z.Name(),
+			StatusCode: http.StatusBadGateway,
+			Message:    "response exceeds maximum size",
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{
