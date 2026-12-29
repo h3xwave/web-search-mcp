@@ -167,12 +167,17 @@ type APIError struct {
 }
 
 // NewAPIError constructs a typed upstream API error with status-derived retry policy.
-func NewAPIError(provider string, statusCode int, retryAfter time.Duration, message string) *APIError {
+func NewAPIError(provider string, statusCode int, retryAfter time.Duration, message string, causes ...error) *APIError {
+	var cause error
+	if len(causes) > 0 {
+		cause = causes[0]
+	}
 	err := &APIError{
 		Provider:   provider,
 		StatusCode: statusCode,
 		RetryAfter: retryAfter,
 		Message:    message,
+		Cause:      cause,
 	}
 	err.Scope = err.EffectiveScope()
 	err.Retryable = err.isRetryableByStatus()
@@ -221,27 +226,7 @@ func (e *APIError) EffectiveScope() ErrorScope {
 	switch e.StatusCode {
 	case http.StatusNotFound, http.StatusGone:
 		return ErrorScopeTarget
-	case http.StatusBadRequest:
-		return ErrorScopeRequest
-	case http.StatusMethodNotAllowed:
-		return ErrorScopeRequest
-	case http.StatusConflict:
-		return ErrorScopeRequest
-	case http.StatusPreconditionFailed:
-		return ErrorScopeRequest
-	case http.StatusRequestEntityTooLarge:
-		return ErrorScopeRequest
-	case http.StatusRequestedRangeNotSatisfiable:
-		return ErrorScopeRequest
-	case http.StatusUnprocessableEntity:
-		return ErrorScopeRequest
-	case http.StatusUnsupportedMediaType:
-		return ErrorScopeRequest
-	case http.StatusUpgradeRequired:
-		return ErrorScopeRequest
-	case http.StatusPreconditionRequired:
-		return ErrorScopeRequest
-	case http.StatusRequestHeaderFieldsTooLarge:
+	case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return ErrorScopeRequest
 	default:
 		return ErrorScopeProvider
@@ -250,54 +235,45 @@ func (e *APIError) EffectiveScope() ErrorScope {
 
 // isRetryableByStatus is the backwards-compatible HTTP status policy.
 func (e *APIError) isRetryableByStatus() bool {
-	switch {
-	case e.StatusCode == 0:
-		return true
-	case e.StatusCode == http.StatusUnauthorized:
-		return true
-	case e.StatusCode == http.StatusForbidden:
-		return true
-	case e.StatusCode == http.StatusPaymentRequired:
-		return true
-	case e.StatusCode == http.StatusRequestTimeout:
-		return true
-	case e.StatusCode == http.StatusConflict:
-		return true
-	case e.StatusCode == http.StatusTooEarly:
-		return true
-	case e.StatusCode == http.StatusTooManyRequests:
-		return true
-	case e.StatusCode == 432 || e.StatusCode == 433 || e.StatusCode == 434:
-		return true
-	case e.StatusCode >= 500:
-		return true
-	default:
+	switch e.StatusCode {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return false
+	default:
+		return true
 	}
 }
 
 // IsRetryable reports whether the provider or transport should be retried.
 func (e *APIError) IsRetryable() bool {
+	if e == nil {
+		return false
+	}
 	if e.retryableSet {
 		return e.Retryable
 	}
 	if e.Retryable {
 		return true
 	}
-	if e.Scope == ErrorScopeRequest || e.Scope == ErrorScopeTarget {
-		return false
-	}
 	return e.isRetryableByStatus()
 }
 
 func (e *APIError) Error() string {
+	if e == nil {
+		return "<nil provider error>"
+	}
 	if e.StatusCode > 0 {
 		return fmt.Sprintf("%s HTTP %d: %s", e.Provider, e.StatusCode, e.Message)
 	}
 	return fmt.Sprintf("%s: %s", e.Provider, e.Message)
 }
 
-func (e *APIError) Unwrap() error { return e.Cause }
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
 // IsProviderFault reports whether an error indicates an upstream provider/key/infrastructure
 // failure (rate limit, auth, quota, 5xx, timeout, network error) rather than a page-level or
