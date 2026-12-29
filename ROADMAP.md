@@ -34,10 +34,10 @@
 
 ## 当前完成度（以代码、测试和 CI 证据为准）
 
-- P0：6/6 项已完成（文档、六平台构建、Tag Release 工作流、无真实 Key 的 HTTP MCP smoke）。
+- P0：6/6 项已完成（文档、六平台构建、`v0.3.0` Tag Release 实测发布、无真实 Key 的 HTTP MCP smoke）。
 - P1：7/7 项已完成（Coordinator 边界、Provider Registry、typed provider error、状态文件恢复与跨进程锁、共享缓存字节预算、网络/keypool 集成测试、request ID 与脱敏 trace）。
-- P2：0/5 项已完成。
-- 总计：13/18 项完成，5 项仍待实现。Tag Release 工作流已具备，实际发布仍需维护者创建 `v*` tag。
+- P2：0/5 项已完成（已内置 `exa`/`you`/`zhihu`/`zhihu_global`/`duck` 与按活跃路由链自动故障转移的 `image_search`，但 `duck` 属非官方易限流接口，暂不计入稳定的 keyless provider）。
+- 总计：13/18 项完成，5 项仍待实现。
 
 ## 当前执行顺序
 
