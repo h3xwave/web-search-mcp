@@ -47,8 +47,15 @@ func TestBlackBoxHTTPServerWithMockProvider(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	binaryPath := filepath.Join(t.TempDir(), "web-search-mcp-smoke")
+	build := exec.Command("go", "build", "-o", binaryPath, ".")
+	buildOutput, err := build.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build server: %v\\n%s", err, buildOutput)
+	}
+
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "go", "run", ".", "--config", configPath)
+	cmd := exec.CommandContext(ctx, binaryPath, "--config", configPath)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
