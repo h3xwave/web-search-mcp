@@ -322,3 +322,45 @@ func TestRouterPage404DoesNotTripCircuitAndSingleflightCountsSaved(t *testing.T)
 		t.Fatalf("expected exactly 4 coalesced follower hits (5-1), got %d", got)
 	}
 }
+
+func TestRouterSharedCacheByteBudgetEvictsOldest(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.CacheMaxBytes = 700
+	cfg.Routing.SearchCacheTTL = time.Minute
+	cfg.Fetch.CacheTTL = time.Minute
+	p := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			return &provider.SearchResponse{
+				Provider: "keenable",
+				Query:    req.Query,
+				Results: []provider.SearchResult{{
+					Title:   "Budget result",
+					URL:     "https://example.com/" + req.Query,
+					Snippet: strings.Repeat("x", 250),
+				}},
+			}, nil
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{p}, []provider.Fetcher{p})
+	for _, query := range []string{"one", "two", "three"} {
+		if _, err := r.Search(context.Background(), provider.SearchRequest{Query: query}); err != nil {
+			t.Fatalf("search %q failed: %v", query, err)
+		}
+	}
+	status := r.Status()
+	if status.CacheBytes > cfg.Routing.CacheMaxBytes {
+		t.Fatalf("cache exceeded shared byte budget: %d > %d", status.CacheBytes, cfg.Routing.CacheMaxBytes)
+	}
+	if status.SearchCache == 0 {
+		t.Fatalf("expected at least one cache entry after eviction")
+	}
+	if _, err := r.Search(context.Background(), provider.SearchRequest{Query: "three"}); err != nil {
+		t.Fatalf("cached search failed: %v", err)
+	}
+	status = r.Status()
+	if status.CacheBytes > cfg.Routing.CacheMaxBytes {
+		t.Fatalf("cache exceeded budget after hit: %d > %d", status.CacheBytes, cfg.Routing.CacheMaxBytes)
+	}
+}
