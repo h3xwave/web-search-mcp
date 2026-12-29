@@ -15,6 +15,7 @@ import (
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/keypool"
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
 )
 
@@ -82,11 +83,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
-			Provider:   "local",
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("HTTP %d for %s", resp.StatusCode, req.URL),
-		}
+		return nil, NewAPIError("local", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), fmt.Sprintf("HTTP %d for %s", resp.StatusCode, req.URL))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalFetchBytes))
@@ -106,7 +103,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 	case isPlainTextMedia(mediaType):
 		text := strings.TrimSpace(string(body))
 		if text == "" {
-			return nil, &APIError{Provider: "local", StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("empty content for %s", finalURL)}
+			return nil, NewRequestError("local", fmt.Sprintf("empty content for %s", finalURL))
 		}
 		return &FetchResponse{
 			Provider: "local",
@@ -122,7 +119,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 			return nil, err
 		}
 		if strings.TrimSpace(md) == "" {
-			return nil, &APIError{Provider: "local", StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("extracted empty markdown for %s", finalURL)}
+			return nil, NewRequestError("local", fmt.Sprintf("extracted empty markdown for %s", finalURL))
 		}
 		return &FetchResponse{
 			Provider: "local",
@@ -133,7 +130,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 		}, nil
 
 	default:
-		return nil, &APIError{Provider: "local", StatusCode: http.StatusUnsupportedMediaType, Message: fmt.Sprintf("unsupported content-type %q for %s", mediaType, finalURL)}
+		return nil, NewRequestError("local", fmt.Sprintf("unsupported content-type %q for %s", mediaType, finalURL))
 	}
 }
 
