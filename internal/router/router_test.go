@@ -365,3 +365,29 @@ func TestRouterSharedCacheByteBudgetEvictsOldest(t *testing.T) {
 		t.Fatalf("cache exceeded budget after hit: %d > %d", status.CacheBytes, cfg.Routing.CacheMaxBytes)
 	}
 }
+
+
+func TestSearchContextSizeTruncatesLocalSnippetBudget(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.QueryHints = false
+	stub := &stubProvider{
+		name:       "stub",
+		configured: true,
+		searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			return &provider.SearchResponse{Provider: "stub", Query: req.Query, Results: []provider.SearchResult{{Title: "long", URL: "https://example.test", Snippet: strings.Repeat("x", 2000)}}}, nil
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{stub}, nil)
+	resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "q", ContextSize: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len([]rune(resp.Results[0].Snippet)); got != 601 {
+		t.Fatalf("snippet rune length = %d, want 601 including ellipsis", got)
+	}
+	if !strings.HasSuffix(resp.Results[0].Snippet, "…") {
+		t.Fatalf("snippet was not truncated: %q", resp.Results[0].Snippet)
+	}
+}

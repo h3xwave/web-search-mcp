@@ -69,6 +69,7 @@ type webSearchInput struct {
 	Mode           string   `json:"mode,omitempty" jsonschema:"Optional Keenable mode override: pro or realtime"`
 	NoCache        bool     `json:"no_cache,omitempty" jsonschema:"Bypass the short-TTL search result cache and fetch live results"`
 	Explain        bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
+	SearchContextSize string `json:"search_context_size,omitempty" jsonschema:"Local output context budget: low, medium, or high"`
 }
 
 type webFetchInput struct {
@@ -224,6 +225,7 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 		Mode:           in.Mode,
 		NoCache:        in.NoCache,
 		Explain:        in.Explain,
+		ContextSize:    in.SearchContextSize,
 	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
