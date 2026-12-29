@@ -360,3 +360,140 @@ func TestDecisionRouterConfigValidation(t *testing.T) {
 		t.Fatalf("valid decision_router config rejected: %v", err)
 	}
 }
+
+func TestApplyDecisionToChainDeterministicOnTie(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	r := NewWithProviders(cfg, nil, nil)
+
+	ruleChain := []provider.Searcher{
+		&stubProvider{name: "keenable", configured: true},
+		&stubProvider{name: "tavily", configured: true},
+	}
+	extraA := &stubProvider{name: "alpha", configured: true}
+	extraB := &stubProvider{name: "beta", configured: true}
+	candProviders := map[string]provider.Searcher{
+		"keenable": ruleChain[0],
+		"tavily":   ruleChain[1],
+		"alpha":    extraA,
+		"beta":     extraB,
+	}
+	candNames := []string{"keenable", "tavily", "alpha", "beta"}
+	dec := &DecisionResult{
+		Provider: "keenable",
+		Probabilities: map[string]float64{
+			"keenable": 0.50,
+			"alpha":    0.25,
+			"beta":     0.25,
+			"tavily":   0.25,
+		},
+	}
+
+	want := []string{"keenable", "tavily", "alpha", "beta"}
+	for iter := 0; iter < 50; iter++ {
+		gotChain := r.applyDecisionToChain(ruleChain, candProviders, candNames, dec)
+		if len(gotChain) != len(want) {
+			t.Fatalf("iter %d len=%d want=%d", iter, len(gotChain), len(want))
+		}
+		for i, name := range want {
+			if gotChain[i].Name() != name {
+				t.Fatalf("iter %d non-deterministic tie order at %d: got %q, want %q", iter, i, gotChain[i].Name(), name)
+			}
+		}
+	}
+}
+
+func TestDecisionRouterValidatesBoundsEnumsAndRewriteSafety(t *testing.T) {
+	var respPayload atomic.Value
+	decSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(respPayload.Load().(string)))
+	}))
+	defer decSrv.Close()
+
+	var seenQuery string
+	k := &stubProvider{name: "keenable", configured: true, searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		seenQuery = req.Query
+		return &provider.SearchResponse{Provider: "keenable", Query: req.Query, Results: []provider.SearchResult{{Title: "K", URL: "https://k.example"}}}, nil
+	}}
+	tv := &stubProvider{name: "tavily", configured: true, searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		seenQuery = req.Query
+		return &provider.SearchResponse{Provider: "tavily", Query: req.Query, Results: []provider.SearchResult{{Title: "T", URL: "https://t.example"}}}, nil
+	}}
+
+	newOpenAIRouter := func() *Router {
+		cfg := config.Default()
+		cfg.Server.StateFile = ""
+		cfg.Routing.SearchCacheTTL = 0
+		cfg.Routing.Policy = "adaptive"
+		cfg.Routing.SearchOrder = []string{"keenable", "tavily"}
+		cfg.Routing.DecisionRouter = config.DecisionRouterConfig{
+			Enabled:       true,
+			Protocol:      "openai",
+			BaseURL:       decSrv.URL,
+			Model:         "test-model",
+			Timeout:       2 * time.Second,
+			CacheTTL:      0,
+			MinConfidence: 0.55,
+			AllowStrategy: true,
+		}
+		return NewWithProviders(cfg, []provider.Searcher{k, tv}, nil)
+	}
+	wrapChat := func(inner string) string {
+		b, _ := json.Marshal(map[string]any{
+			"model":   "test-model",
+			"choices": []map[string]any{{"message": map[string]any{"content": inner}}},
+		})
+		return string(b)
+	}
+
+	r := newOpenAIRouter()
+
+	// 1. Out-of-range confidence (-0.2, 1.5) and explicit 0 must fall back, never bypass MinConfidence.
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantHint string
+	}{
+		{"negative confidence", `{"provider":"tavily","confidence":-0.2}`, "invalid_confidence"},
+		{"gt1 confidence", `{"provider":"tavily","confidence":1.5}`, "invalid_confidence"},
+		{"explicit zero confidence", `{"provider":"tavily","confidence":0}`, "low_confidence"},
+		{"invalid strategy enum", `{"provider":"tavily","confidence":0.9,"strategy":"parallel"}`, "invalid_strategy"},
+		{"invalid time_range enum", `{"provider":"tavily","confidence":0.9,"time_range":"decade"}`, "invalid_time_range"},
+	} {
+		respPayload.Store(wrapChat(tc.body))
+		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "golang validation " + tc.name, Explain: true})
+		if err != nil {
+			t.Fatalf("%s: unexpected search error: %v", tc.name, err)
+		}
+		if resp.Provider != "keenable" || resp.Trace == nil || resp.Trace.Decision == nil || resp.Trace.Decision.Fallback == "" {
+			t.Fatalf("%s: expected fallback to keenable, got provider=%q trace=%+v", tc.name, resp.Provider, resp.Trace)
+		}
+	}
+
+	// 2. Bad rewritten_query (control chars, too short, site: filter injection) must be dropped without clobbering original query.
+	for _, badRewrite := range []string{
+		"a",
+		"golang\ninjected header",
+		"site:evil.example golang",
+		"-site:go.dev golang",
+	} {
+		payload, _ := json.Marshal(map[string]any{
+			"provider":        "tavily",
+			"confidence":      0.92,
+			"strategy":        "single",
+			"rewritten_query": badRewrite,
+		})
+		respPayload.Store(wrapChat(string(payload)))
+		orig := "golang context cancel"
+		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: orig, Explain: true})
+		if err != nil {
+			t.Fatalf("badRewrite %q failed: %v", badRewrite, err)
+		}
+		if resp.Provider != "tavily" || seenQuery != orig {
+			t.Fatalf("badRewrite %q should keep orig query %q, got provider=%q seenQuery=%q", badRewrite, orig, resp.Provider, seenQuery)
+		}
+		if resp.Trace != nil && resp.Trace.Decision != nil && resp.Trace.Decision.Rewritten != "" {
+			t.Fatalf("badRewrite %q leaked into DecisionTrace: %q", badRewrite, resp.Trace.Decision.Rewritten)
+		}
+	}
+}

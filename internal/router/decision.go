@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
@@ -41,6 +42,7 @@ type DecisionRouterStatus struct {
 type DecisionResult struct {
 	Provider       string
 	Confidence     float64
+	HasConfidence  bool
 	Probabilities  map[string]float64
 	Strategy       string // "", "single", or "fused"
 	RewrittenQuery string
@@ -227,13 +229,21 @@ func (d *DecisionRouter) Decide(
 		baseTrace.Fallback = "invalid_provider"
 		return nil, baseTrace
 	}
-	if res.Confidence > 0 && res.Confidence < d.cfg.MinConfidence {
-		d.fallbacks.Add(1)
-		if d.cfg.CacheTTL > 0 {
-			d.putCache(cacheKey, decisionCacheEntry{fallback: "low_confidence", expiresAt: d.now().Add(d.cfg.CacheTTL)})
+	if res.HasConfidence {
+		if !isValidUnitFloat(res.Confidence) {
+			d.fallbacks.Add(1)
+			baseTrace.ElapsedMs = elapsedMs
+			baseTrace.Fallback = "invalid_confidence"
+			return nil, baseTrace
 		}
-		trace := d.buildTrace(res, "low_confidence", elapsedMs, false)
-		return nil, trace
+		if res.Confidence < d.cfg.MinConfidence {
+			d.fallbacks.Add(1)
+			if d.cfg.CacheTTL > 0 {
+				d.putCache(cacheKey, decisionCacheEntry{fallback: "low_confidence", expiresAt: d.now().Add(d.cfg.CacheTTL)})
+			}
+			trace := d.buildTrace(res, "low_confidence", elapsedMs, false)
+			return nil, trace
+		}
 	}
 
 	d.applied.Add(1)
@@ -272,7 +282,7 @@ func (d *DecisionRouter) buildTrace(res *DecisionResult, fallback string, elapse
 
 type systemOneAnswer struct {
 	Choice        string             `json:"choice"`
-	Confidence    float64            `json:"confidence"`
+	Confidence    *float64           `json:"confidence"`
 	Probabilities map[string]float64 `json:"probabilities"`
 	Noul          float64            `json:"noul"`
 }
@@ -340,22 +350,27 @@ func (d *DecisionRouter) decideSystemOne(ctx context.Context, queryText string, 
 		return nil, errors.New("systemone response missing provider choice")
 	}
 
+	prov := strings.ToLower(strings.TrimSpace(provAns.Choice))
+	cleanProbs := sanitizeProbabilities(provAns.Probabilities)
 	res := &DecisionResult{
-		Provider:      strings.ToLower(strings.TrimSpace(provAns.Choice)),
-		Confidence:    provAns.Confidence,
-		Probabilities: provAns.Probabilities,
+		Provider:      prov,
+		Probabilities: cleanProbs,
 		Model:         strings.TrimSpace(parsed.Model),
 	}
-	if res.Confidence == 0 && len(res.Probabilities) > 0 {
-		res.Confidence = res.Probabilities[res.Provider]
+	if provAns.Confidence != nil {
+		res.Confidence = *provAns.Confidence
+		res.HasConfidence = true
+	} else if p, ok := cleanProbs[prov]; ok {
+		res.Confidence = p
+		res.HasConfidence = true
 	}
 	if allowStrategy {
-		if fusedAns, ok := parsed.Answers["use_fused"]; ok && fusedAns.Noul >= 0.70 {
+		if fusedAns, ok := parsed.Answers["use_fused"]; ok && isValidUnitFloat(fusedAns.Noul) && fusedAns.Noul >= 0.70 {
 			res.Strategy = "fused"
 		}
 	}
 	if needFresh {
-		if freshAns, ok := parsed.Answers["is_fresh"]; ok && freshAns.Noul >= 0.75 {
+		if freshAns, ok := parsed.Answers["is_fresh"]; ok && isValidUnitFloat(freshAns.Noul) && freshAns.Noul >= 0.75 {
 			res.Fresh = true
 		}
 	}
@@ -372,12 +387,12 @@ type openAIChatResp struct {
 }
 
 type openAIDecisionJSON struct {
-	Provider       string  `json:"provider"`
-	Confidence     float64 `json:"confidence"`
-	Strategy       string  `json:"strategy"`
-	RewrittenQuery string  `json:"rewritten_query"`
-	TimeRange      string  `json:"time_range"`
-	Fresh          bool    `json:"fresh"`
+	Provider       string   `json:"provider"`
+	Confidence     *float64 `json:"confidence"`
+	Strategy       string   `json:"strategy"`
+	RewrittenQuery string   `json:"rewritten_query"`
+	TimeRange      string   `json:"time_range"`
+	Fresh          bool     `json:"fresh"`
 }
 
 func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
@@ -434,26 +449,76 @@ func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, can
 	}
 
 	prov := strings.ToLower(strings.TrimSpace(dec.Provider))
-	res := &DecisionResult{
-		Provider:   prov,
-		Confidence: dec.Confidence,
-		Model:      strings.TrimSpace(chat.Model),
-		Fresh:      needFresh && dec.Fresh,
+	strat := strings.ToLower(strings.TrimSpace(dec.Strategy))
+	switch strat {
+	case "", "single", "fused":
+	default:
+		return nil, fmt.Errorf("invalid_strategy: %q", strat)
 	}
-	if allowStrategy && strings.EqualFold(strings.TrimSpace(dec.Strategy), "fused") {
+	tr := strings.ToLower(strings.TrimSpace(dec.TimeRange))
+	switch tr {
+	case "", "day", "week", "month", "year":
+	default:
+		return nil, fmt.Errorf("invalid_time_range: %q", tr)
+	}
+
+	res := &DecisionResult{
+		Provider: prov,
+		Model:    strings.TrimSpace(chat.Model),
+		Fresh:    needFresh && dec.Fresh,
+	}
+	if dec.Confidence != nil {
+		res.Confidence = *dec.Confidence
+		res.HasConfidence = true
+	}
+	if allowStrategy && strat == "fused" {
 		res.Strategy = "fused"
 	}
-	if needFresh {
-		switch tr := strings.ToLower(strings.TrimSpace(dec.TimeRange)); tr {
-		case "day", "week", "month", "year":
-			res.TimeRange = tr
-			res.Fresh = true
+	if needFresh && tr != "" {
+		res.TimeRange = tr
+		res.Fresh = true
+	}
+	res.RewrittenQuery = sanitizeRewrittenQuery(queryText, dec.RewrittenQuery)
+	return res, nil
+}
+
+func isValidUnitFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1
+}
+
+func sanitizeProbabilities(in map[string]float64) map[string]float64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(in))
+	for k, v := range in {
+		if isValidUnitFloat(v) {
+			out[strings.ToLower(strings.TrimSpace(k))] = v
 		}
 	}
-	if rq := strings.TrimSpace(dec.RewrittenQuery); rq != "" && rq != strings.TrimSpace(queryText) && len([]rune(rq)) <= 300 {
-		res.RewrittenQuery = rq
+	return out
+}
+
+// sanitizeRewrittenQuery validates a model-proposed query rewrite: enforces length bounds,
+// rejects control characters, and forbids injecting site:/-site: operators that could alter filters.
+func sanitizeRewrittenQuery(orig, raw string) string {
+	rq := strings.TrimSpace(raw)
+	if rq == "" || rq == strings.TrimSpace(orig) {
+		return ""
 	}
-	return res, nil
+	runes := []rune(rq)
+	if len(runes) < 2 || len(runes) > 300 {
+		return ""
+	}
+	for _, r := range runes {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	if strings.Contains(strings.ToLower(rq), "site:") {
+		return ""
+	}
+	return rq
 }
 
 func (d *DecisionRouter) postJSON(ctx context.Context, endpoint string, payload any) ([]byte, error) {

@@ -72,7 +72,7 @@ routing:
   query_hints: true
   # 默认返回结果数（1–20）
   default_search_count: 6
-  # 可选决策模型路由（默认关闭，保持零外部模型依赖；开启后仅在无显式 provider/site: 时调用，超时/异常静默回退到本地规则）
+  # 可选决策模型路由（默认关闭，保持零外部模型依赖；开启后会将未缓存的查询文本发送到 base_url，可能改写查询/补全 time_range/升级 fused 并产生额外模型费用，超时或校验失败静默回退本地规则）
   decision_router:
     enabled: false
     protocol: systemone         # systemone（/v1/systemone，如 drex-latest）| openai（/v1/chat/completions JSON）

@@ -403,7 +403,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			dec, tr := r.decisionRouter.Decide(ctx, effectiveReq, hints, candNames)
 			decTrace = tr
 			if dec != nil {
-				chain = r.applyDecisionToChain(chain, candProviders, dec)
+				chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
 				if dec.Fresh && !hints.FreshHint {
 					hints.FreshHint = true
 					if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
@@ -1031,7 +1031,7 @@ func (r *Router) decisionCandidates(ruleChain []provider.Searcher) (map[string]p
 	return byName, names
 }
 
-func (r *Router) applyDecisionToChain(ruleChain []provider.Searcher, candProviders map[string]provider.Searcher, dec *DecisionResult) []provider.Searcher {
+func (r *Router) applyDecisionToChain(ruleChain []provider.Searcher, candProviders map[string]provider.Searcher, candNames []string, dec *DecisionResult) []provider.Searcher {
 	if dec == nil || dec.Provider == "" {
 		return ruleChain
 	}
@@ -1042,7 +1042,11 @@ func (r *Router) applyDecisionToChain(ruleChain []provider.Searcher, candProvide
 
 	var ranked []provider.Searcher
 	seen := make(map[string]struct{}, len(ruleChain)+1)
-	for name, p := range candProviders {
+	for _, name := range candNames {
+		p, ok := candProviders[name]
+		if !ok {
+			continue
+		}
 		_, wasInRule := inRule[name]
 		// Only pull non-search_order providers (like zhihu site search) into the execution chain
 		// when the decision model actively selected them or gave them meaningful probability.
@@ -1069,7 +1073,10 @@ func (r *Router) applyDecisionToChain(ruleChain []provider.Searcher, candProvide
 		if !okJ {
 			idxJ = len(ruleChain)
 		}
-		return idxI < idxJ
+		if idxI != idxJ {
+			return idxI < idxJ
+		}
+		return ni < nj
 	})
 
 	for _, p := range ruleChain {

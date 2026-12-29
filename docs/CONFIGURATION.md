@@ -66,7 +66,7 @@ providers:
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
-- `decision_router`：可选外置决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。
+- `decision_router`：可选外置决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。**注意**：开启后，未命中缓存且未显式指定 `provider`/`site:` 的查询文本会发送至配置的 `base_url`（不携带搜索引擎 API Key），可能触发 `fused` 策略、补全隐含 `time_range` 或改写查询词（经长度、控制字符与过滤符校验，不破坏原有过滤条件），并产生对应模型调用的额外延迟与费用；保持默认关闭即可完全避免。
 
 ### fetch
 
@@ -241,6 +241,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 - 默认拒绝 localhost、内网、链路本地和 metadata 地址。
 - `allow_private_urls=true` 会放宽本地抓取保护，应只在受控环境使用。
 - 不要把真实查询、Authorization、API Key 或状态文件提交到 benchmark 和 issue。
+- `routing.decision_router` 默认关闭；启用时会把查询文本发送到你配置的外部决策模型端点（可能产生模型费用并受其隐私策略约束），且 `decision_router.api_key` 不会写入状态文件或 `providers_status` 输出。
 
 
 ### `search_context_size`
