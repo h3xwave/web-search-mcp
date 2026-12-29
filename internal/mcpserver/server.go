@@ -211,7 +211,7 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 	defer cancel()
 
 	resp, err := s.router.Search(reqCtx, provider.SearchRequest{
-		RequestID:       id,
+		RequestID:      id,
 		Query:          in.Query,
 		Count:          in.Count,
 		Provider:       in.Provider,
