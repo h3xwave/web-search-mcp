@@ -71,7 +71,6 @@ type webSearchInput struct {
 	Explain        bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
 }
 
-
 type imageSearchInput struct {
 	Query      string `json:"query" jsonschema:"Image search query"`
 	Count      int    `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
