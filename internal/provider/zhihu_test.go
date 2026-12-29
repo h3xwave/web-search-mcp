@@ -590,7 +590,7 @@ func TestZhihuSyncQuotaTreatsMissingAPIIDAsUnknown(t *testing.T) {
 				Enabled:      true,
 				AccessSecret: "zhihu-secret-123456",
 				KeyStrategy:  "ordered",
-				BaseURL:       srv.URL,
+				BaseURL:      srv.URL,
 			}, srv.Client(), time.Hour)
 
 			if err := z.SyncQuota(context.Background()); err != nil {
