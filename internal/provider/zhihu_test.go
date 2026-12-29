@@ -568,3 +568,42 @@ func TestZhihuSyncQuotaHonorsContextCancellation(t *testing.T) {
 		t.Fatalf("expected quota context deadline, got %T: %v", err, err)
 	}
 }
+
+
+func TestZhihuSyncQuotaTreatsMissingAPIIDAsUnknown(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "empty data", payload: `{"Code":0,"Data":[]}`},
+		{name: "data omitted", payload: `{"Code":0}`},
+		{name: "different api id", payload: `{"Code":0,"Data":[{"APIID":"other_api"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer srv.Close()
+
+			z := NewZhihu(config.ZhihuConfig{
+				Enabled:      true,
+				AccessSecret: "zhihu-secret-123456",
+				KeyStrategy:  "ordered",
+				BaseURL:       srv.URL,
+			}, srv.Client(), time.Hour)
+
+			if err := z.SyncQuota(context.Background()); err != nil {
+				t.Fatalf("missing APIID must not fail quota sync: %v", err)
+			}
+			st := z.Status()
+			if len(st.Keys) != 1 || st.Keys[0].QuotaKnown {
+				t.Fatalf("missing APIID must leave quota unknown: %+v", st.Keys)
+			}
+			if st.Keys[0].QuotaSyncedAt == "" {
+				t.Fatalf("missing APIID should record successful sync time: %+v", st.Keys[0])
+			}
+		})
+	}
+}

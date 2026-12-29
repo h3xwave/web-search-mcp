@@ -218,7 +218,10 @@ func (z *Zhihu) fetchQuota(ctx context.Context, accessSecret string) (keypool.Qu
 			SyncedAt: z.now(),
 		}, nil
 	}
-	return keypool.QuotaInfo{}, fmt.Errorf("zhihu quota response has no entry for APIID %q", z.apiID())
+	// A successful quota response may omit an APIID when that API is not
+	// configured for the account. Treat it as an unknown quota, not a provider
+	// sync failure, so status refresh remains usable without stale assumptions.
+	return keypool.QuotaInfo{SyncedAt: z.now()}, nil
 }
 
 type zhihuSearchResponse struct {
