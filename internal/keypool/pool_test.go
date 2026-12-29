@@ -144,3 +144,50 @@ func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
 		t.Fatalf("HTTP 400 should keep key healthy, got %s", snap[0].State)
 	}
 }
+
+func TestSoftQuotaAtLimitDoesNotExhaustKey(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("zhihu", []string{"zhihu-secret-123456"}, StrategyOrdered, func() time.Time { return now })
+
+	pool.UpdateQuota(0, QuotaInfo{Used: 100, Limit: 100, QuotaKnown: true, Soft: true, SyncedAt: now})
+	snap := pool.Snapshot()[0]
+	if snap.State == "exhausted" {
+		t.Fatalf("soft daily-free quota must not hard-exhaust the key: %+v", snap)
+	}
+	if !snap.QuotaKnown || !snap.QuotaSoft || snap.QuotaRemaining != 0 || snap.QuotaLimit != 100 {
+		t.Fatalf("unexpected soft quota snapshot: %+v", snap)
+	}
+	order, err := pool.PickOrder()
+	if err != nil || len(order) != 1 {
+		t.Fatalf("soft-quota key should still be pickable, got %+v err=%v", order, err)
+	}
+
+	// Export/import must preserve soft semantics across restarts.
+	restored := NewWithClock("zhihu", []string{"zhihu-secret-123456"}, StrategyOrdered, func() time.Time { return now })
+	restored.ImportState(pool.ExportState())
+	if got := restored.Snapshot()[0]; !got.QuotaSoft || got.State == "exhausted" {
+		t.Fatalf("soft quota flag lost after import: %+v", got)
+	}
+}
+
+func TestKnownZeroQuotaHasZeroHeadroomAndRanksBelowAvailableKey(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("zhihu", []string{"zhihu-zero-1111", "zhihu-fresh-2222"}, StrategySmart, func() time.Time { return now })
+
+	pool.UpdateQuota(0, QuotaInfo{Used: 0, Limit: 0, QuotaKnown: true, Soft: true, SyncedAt: now})
+	pool.UpdateQuota(1, QuotaInfo{Used: 0, Limit: 100, QuotaKnown: true, Soft: true, SyncedAt: now})
+
+	if got := slotQuotaHeadroom(&pool.slots[0]); got != 0 {
+		t.Fatalf("known zero quota headroom = %v, want 0", got)
+	}
+	if healthy, total, ratio := pool.Headroom(); healthy != 2 || total != 2 || ratio <= 0 || ratio >= 1 {
+		t.Fatalf("unexpected headroom summary: healthy=%d total=%d ratio=%v", healthy, total, ratio)
+	}
+	order, err := pool.PickOrder()
+	if err != nil || len(order) != 2 {
+		t.Fatalf("expected both soft-quota keys to remain pickable, got %+v err=%v", order, err)
+	}
+	if order[0].Index != 1 {
+		t.Fatalf("fresh known-quota key should rank ahead of known-zero quota key, got #%d", order[0].Index)
+	}
+}

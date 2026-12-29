@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。
+- `search_order` / `fetch_order`：provider 顺序。`search_order` 支持 `keenable`、`tavily`、`zhihu_global`（知乎全网搜索）、`zhihu`（知乎站内搜索）；`fetch_order` 支持 `keenable`、`tavily`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 
@@ -84,6 +84,26 @@ Keenable 和 Tavily 都支持：
 
 Key 不应写入 Git。仓库的 `.gitignore` 已忽略本地配置和状态文件；生产环境优先使用环境变量或受限权限的配置文件。
 
+### 知乎开放平台（`zhihu` / `zhihu_global`）
+
+在 <https://developer.zhihu.com/profile> 登录并生成 Access Secret 后配置：
+
+```yaml
+providers:
+  zhihu:
+    enabled: true
+    access_secret: "your_access_secret"   # 单个；多个用 access_secrets 列表（也兼容 api_keys 字段）
+    key_strategy: smart                   # smart | least_used | round_robin | ordered
+    base_url: https://developer.zhihu.com
+    search_db: all                        # 仅 global_search：all | realtime | static
+```
+
+- `zhihu`：调用 `GET /api/v1/content/zhihu_search`，返回知乎站内问题/回答/文章，`Count` 最多 10 条；站内接口不支持域名/时间参数，程序会在本地按 `allowed_domains` / `recency_days` 等过滤。
+- `zhihu_global`：调用 `GET /api/v1/content/global_search`，返回全网结果，`Count` 最多 20 条；支持 `host` / `publish_time` 过滤和 `all` / `realtime` / `static` 索引库。
+- 请求自动携带 `Authorization: Bearer <Access Secret>` 与秒级 `X-Request-Timestamp`，无需手写签名。状态文件和日志不保存明文 Secret。
+- `GET /api/v1/quota?APIIDs=zhihu_search`（或 `global_search`）用于同步当日免费剩余额度；该接口本身不消耗业务额度，每日额度按北京时间 00:00 重置。该额度只代表免费额度：同步后用于状态展示与路由加权，免费额度用完后不会直接禁用 Secret（账号有付费余额时仍可调用；余额不足时 API 返回 `30002`，程序按 402 触发冷却）。
+- 默认 `search_order` 为 `keenable, tavily, zhihu_global`；如果你的 `config.yaml` 显式写了 `search_order`，需要自行把 `zhihu_global` 加进去才会参与自动路由。`zhihu_global` 默认单价 5 元/千次，`zhihu` 站内搜索 20 元/千次，所以站内搜索默认不在自动路由链中；可用工具参数 `provider: "zhihu"` 调用，或把它手动加入 `search_order`（如放在 `zhihu_global` 之后）。免费额度用完后按实际成功调用次数计费，详情以开放平台价格页为准。
+
 ## 2. 环境变量
 
 命令行和环境变量可以覆盖配置文件。常用变量：
@@ -94,6 +114,10 @@ KEENABLE_API_KEY / KEENABLE_API_KEYS
 TAVILY_API_KEY / TAVILY_API_KEYS
 KEENABLE_BASE_URL
 TAVILY_BASE_URL
+ZHIHU_ACCESS_SECRET / ZHIHU_ACCESS_SECRETS
+ZHIHU_BASE_URL
+ZHIHU_KEY_STRATEGY
+ZHIHU_SEARCH_DB
 KEENABLE_KEY_STRATEGY
 TAVILY_KEY_STRATEGY
 KEENABLE_ALLOW_PUBLIC
@@ -193,7 +217,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider、策略、时间范围、域名过滤和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`）、策略、时间范围、域名过滤和 explain。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
 - `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。

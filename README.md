@@ -1,6 +1,6 @@
 # web-search-mcp
 
-轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable + Tavily** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
+轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable + Tavily + 知乎开放平台** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
 
 ## 核心能力
 
@@ -10,9 +10,10 @@
   - `least_used`：严格优先剩余配额最高 / 当月调用最少的 Key。
   - `round_robin`：健康 Key 间严格轮询。
   - `ordered`：按顺序优先第 1 把健康 Key，失败才切下一把。
-- **双厂商实时余额/额度同步**：免费只读接口后台定时刷新，也可按需 `providers_status(refresh_quota=true)` 或 `--check --sync-quota` 立即拉取：
+- **多厂商实时余额/额度同步**：免费只读接口后台定时刷新，也可按需 `providers_status(refresh_quota=true)` 或 `--check --sync-quota` 立即拉取：
   - **Tavily**：每把 Key 并发调 `GET /usage`，解析 `key.usage / key.limit` 与 `account.plan_usage / plan_limit`；**额度耗尽（`used >= limit`）自动标为 `exhausted` 事前跳过**，不再白发请求撞 432。
   - **Keenable**：调 `GET /v1/billing` 获取组织可用美元余额（`account.balance.available.amount`）。
+  - **知乎开放平台**：每把 Access Secret 调 `GET /api/v1/quota?APIIDs=...` 获取当日免费额度（不消耗业务额度），同步 `zhihu_search` / `global_search` 各自的剩余次数，用于状态展示与 `smart` 选 Key 加权；免费额度清零不会直接禁用 Secret（账号仍有付费余额时可继续调用，无余额时 API 返回 `30002` 触发冷却）。Access Secret 在 <https://developer.zhihu.com/profile> 生成。
 - **指数退避 + 确定性抖动 + Half-Open 单飞探活**：
   - 连续失败按状态码基线指数退避（`429` 优先遵循 `Retry-After`，`401/403` 10m 起步，`402/432/433` 60m，`5xx`/超时 30s 起步，`400` 业务错不误杀 Key），加 ±10% 抖动防惊群。
   - 冷却到期后进入 `half_open`，**仅放行 1 个并发探活租约**（防恢复瞬间多并发同时撞崩），成功即清零恢复，失败立即升级退避。
@@ -30,6 +31,7 @@
 
 ### 3. 4 个 MCP 工具与双传输
 - `web_search`：支持 `strategy`（`single`/`hedged`/`fused`/`auto`）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。
+- `web_search` 的 `provider` 可选 `keenable`、`tavily`、`zhihu`（知乎站内搜索，`zhihu_search`，最多 10 条）、`zhihu_global`（知乎全网搜索，`global_search`，最多 20 条，支持域名/时间过滤）。默认 `search_order` 自动加入更便宜的 `zhihu_global`（已有配置显式写了 `search_order` 时需要自己加）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
