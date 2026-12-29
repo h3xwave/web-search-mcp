@@ -32,7 +32,6 @@ type SearchRequest struct {
 
 var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
 
-
 // RedactAttemptError removes URLs and query-bearing targets from optional provider
 // traces while retaining enough text to diagnose routing failures.
 func RedactAttemptError(err error) string {
