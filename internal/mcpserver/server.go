@@ -71,6 +71,14 @@ type webSearchInput struct {
 	Explain        bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
 }
 
+
+type imageSearchInput struct {
+	Query string `json:"query" jsonschema:"Image search query"`
+	Count int `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
+	Region string `json:"region,omitempty" jsonschema:"DuckDuckGo region, e.g. us-en"`
+	SafeSearch string `json:"safe_search,omitempty" jsonschema:"off, moderate, or strict"`
+}
+
 type webFetchInput struct {
 	URL          string   `json:"url" jsonschema:"Public http or https URL to fetch"`
 	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000)"`
@@ -126,6 +134,13 @@ func New(cfg *config.Config, r *router.Router) *Server {
 		Description: "Search the web with adaptive routing, smart quota-aware multi-key pooling, bilingual query hints, single/hedged/fused (RRF) strategies, and singleflight coalescing.",
 		Annotations: readOnlyOpen,
 	}, s.handleWebSearch)
+
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name: "image_search",
+		Description: "Search images with DuckDuckGo and return direct image URLs plus source metadata.",
+		Annotations: readOnlyOpen,
+	}, s.handleImageSearch)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_fetch",
@@ -230,6 +245,18 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 
 	return textResult(formatSearchResponse(resp, in.Explain)), nil, nil
+}
+
+
+func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, in imageSearchInput) (*mcp.CallToolResult, any, error) {
+	ctx, _ = requestID(ctx)
+	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
+	defer cancel()
+	results, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{Query: in.Query, Count: in.Count, Region: in.Region, SafeSearch: in.SafeSearch})
+	if err != nil { return errorResult(err.Error()), nil, nil }
+	raw, err := json.MarshalIndent(results, "", "  ")
+	if err != nil { return errorResult(err.Error()), nil, nil }
+	return textResult(string(raw)), nil, nil
 }
 
 func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFetchInput) (*mcp.CallToolResult, any, error) {
