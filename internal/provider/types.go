@@ -220,6 +220,9 @@ func NewRequestError(provider, message string, causes ...error) *APIError {
 
 // EffectiveScope returns the explicit scope or a conservative status-based default.
 func (e *APIError) EffectiveScope() ErrorScope {
+	if e == nil {
+		return ErrorScopeProvider
+	}
 	if e.Scope != "" {
 		return e.Scope
 	}
