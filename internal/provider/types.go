@@ -140,12 +140,92 @@ type QuotaSyncer interface {
 	SyncQuota(ctx context.Context) error
 }
 
-// APIError captures an upstream HTTP/API failure with status metadata for cooldown decisions.
+// ErrorScope identifies which boundary produced a provider failure.
+type ErrorScope string
+
+const (
+	ErrorScopeProvider  ErrorScope = "provider"
+	ErrorScopeTransport ErrorScope = "transport"
+	ErrorScopeRequest   ErrorScope = "request"
+	ErrorScopeTarget    ErrorScope = "target"
+)
+
+// APIError is the common typed provider failure. Scope and Retryable are explicit
+// when a caller knows the boundary; EffectiveScope and IsRetryable provide safe
+// status-based defaults for legacy constructors.
 type APIError struct {
 	Provider   string
+	Scope      ErrorScope
+	Retryable  bool
 	StatusCode int
 	RetryAfter time.Duration
 	Message    string
+	Cause      error
+}
+
+// NewAPIError constructs a typed upstream API error with status-derived retry policy.
+func NewAPIError(provider string, statusCode int, retryAfter time.Duration, message string) *APIError {
+	err := &APIError{
+		Provider:   provider,
+		StatusCode: statusCode,
+		RetryAfter: retryAfter,
+		Message:    message,
+	}
+	err.Scope = err.EffectiveScope()
+	err.Retryable = err.IsRetryable()
+	return err
+}
+
+// NewTransportError wraps a network/transport failure as a retryable provider error.
+func NewTransportError(provider string, cause error) *APIError {
+	return &APIError{
+		Provider:  provider,
+		Scope:     ErrorScopeTransport,
+		Retryable: true,
+		Message:   cause.Error(),
+		Cause:     cause,
+	}
+}
+
+// NewRequestError marks malformed or unsupported input as a non-retryable request error.
+func NewRequestError(provider, message string) *APIError {
+	return &APIError{Provider: provider, Scope: ErrorScopeRequest, Message: message}
+}
+
+// EffectiveScope returns the explicit scope or a conservative status-based default.
+func (e *APIError) EffectiveScope() ErrorScope {
+	if e.Scope != "" {
+		return e.Scope
+	}
+	switch e.StatusCode {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone,
+		http.StatusUnprocessableEntity, http.StatusUnsupportedMediaType:
+		return ErrorScopeRequest
+	default:
+		return ErrorScopeProvider
+	}
+}
+
+// IsRetryable reports whether the provider or transport should be retried.
+func (e *APIError) IsRetryable() bool {
+	if e.Retryable {
+		return true
+	}
+	if e.Scope != "" {
+		return e.Scope == ErrorScopeProvider || e.Scope == ErrorScopeTransport
+	}
+	switch {
+	case e.StatusCode == 0,
+		e.StatusCode == http.StatusUnauthorized,
+		e.StatusCode == http.StatusForbidden,
+		e.StatusCode == http.StatusPaymentRequired,
+		e.StatusCode == http.StatusTooManyRequests,
+		e.StatusCode == 432 || e.StatusCode == 433 || e.StatusCode == 434,
+		e.StatusCode >= 500:
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *APIError) Error() string {
@@ -154,6 +234,8 @@ func (e *APIError) Error() string {
 	}
 	return fmt.Sprintf("%s: %s", e.Provider, e.Message)
 }
+
+func (e *APIError) Unwrap() error { return e.Cause }
 
 // IsProviderFault reports whether an error indicates an upstream provider/key/infrastructure
 // failure (rate limit, auth, quota, 5xx, timeout, network error) rather than a page-level or
@@ -172,12 +254,7 @@ func IsProviderFault(err error) bool {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity, http.StatusUnsupportedMediaType:
-			return false
-		default:
-			return true
-		}
+		return apiErr.IsRetryable()
 	}
 	return true
 }
