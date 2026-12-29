@@ -136,7 +136,6 @@ func (s *Store) loadLocked() (*File, error) {
 	return emptyFile(), fmt.Errorf("%w: %v (backup=%s)", kind, decodeErr, backup)
 }
 
-
 // Save atomically persists f to disk. A valid existing state is merged under the
 // same lock to prevent concurrent processes from losing disjoint key snapshots.
 func (s *Store) Save(f *File) error {
