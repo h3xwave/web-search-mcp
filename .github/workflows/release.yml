@@ -5,12 +5,62 @@ on:
     tags:
       - "v*"
 
+# Build jobs only need to read the source. The publish job narrows write access below.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify-tag:
+    name: Verify tag is on main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject tags outside main
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/main"; then
+            echo "Release tags must point to a commit reachable from main."
+            exit 1
+          fi
+
+  quality:
+    name: Quality gate
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          files="$(gofmt -l .)"
+          if [[ -n "$files" ]]; then
+            echo "The following Go files are not gofmt-formatted:"
+            echo "$files"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race-enabled tests
+        run: go test -race ./...
+
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: quality
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -68,7 +118,8 @@ jobs:
           name="web-search-mcp-${version}-${{ matrix.os }}-${{ matrix.arch }}"
           mkdir -p dist/stage
           output="dist/stage/web-search-mcp${{ matrix.ext }}"
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${output}" ./cmd/web-search-mcp
+          ldflags="-s -w -X github.com/h3xwave/web-search-mcp/internal/mcpserver.ServerVersion=${version}"
+          CGO_ENABLED=0 go build -trimpath -ldflags="${ldflags}" -o "${output}" ./cmd/web-search-mcp
           if [[ "${{ matrix.goos }}" == "windows" ]]; then
             (cd dist/stage && zip -q "../${name}.zip" "web-search-mcp.exe")
           else
@@ -85,6 +136,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download archives
         uses: actions/download-artifact@v4
