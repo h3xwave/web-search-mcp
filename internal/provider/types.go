@@ -30,7 +30,7 @@ type SearchRequest struct {
 	Explain        bool
 }
 
-var attemptURLPattern = regexp.MustCompile(`https?://[^\\s;,)]+\`)
+var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
 
 
 // RedactAttemptError removes URLs and query-bearing targets from optional provider
