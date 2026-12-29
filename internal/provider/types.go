@@ -161,6 +161,9 @@ type APIError struct {
 	RetryAfter time.Duration
 	Message    string
 	Cause      error
+
+	// retryableSet distinguishes an explicit false from a legacy zero value.
+	retryableSet bool
 }
 
 // NewAPIError constructs a typed upstream API error with status-derived retry policy.
@@ -172,24 +175,42 @@ func NewAPIError(provider string, statusCode int, retryAfter time.Duration, mess
 		Message:    message,
 	}
 	err.Scope = err.EffectiveScope()
-	err.Retryable = err.IsRetryable()
+	err.Retryable = err.isRetryableByStatus()
+	err.retryableSet = true
 	return err
+}
+
+// NewAPIErrorWithPolicy constructs an API error with an explicit scope/retry policy.
+func NewAPIErrorWithPolicy(provider string, scope ErrorScope, retryable bool, statusCode int, retryAfter time.Duration, message string, cause error) *APIError {
+	return &APIError{
+		Provider:     provider,
+		Scope:        scope,
+		Retryable:    retryable,
+		StatusCode:   statusCode,
+		RetryAfter:    retryAfter,
+		Message:      message,
+		Cause:        cause,
+		retryableSet: true,
+	}
 }
 
 // NewTransportError wraps a network/transport failure as a retryable provider error.
 func NewTransportError(provider string, cause error) *APIError {
-	return &APIError{
-		Provider:  provider,
-		Scope:     ErrorScopeTransport,
-		Retryable: true,
-		Message:   cause.Error(),
-		Cause:     cause,
+	message := "transport failure"
+	if cause != nil {
+		message = cause.Error()
 	}
+	return NewAPIErrorWithPolicy(provider, ErrorScopeTransport, true, 0, 0, message, cause)
 }
 
 // NewRequestError marks malformed or unsupported input as a non-retryable request error.
-func NewRequestError(provider, message string) *APIError {
-	return &APIError{Provider: provider, Scope: ErrorScopeRequest, Message: message}
+// The optional cause is retained so callers can use errors.Is/errors.As.
+func NewRequestError(provider, message string, causes ...error) *APIError {
+	var cause error
+	if len(causes) > 0 {
+		cause = causes[0]
+	}
+	return NewAPIErrorWithPolicy(provider, ErrorScopeRequest, false, 0, 0, message, cause)
 }
 
 // EffectiveScope returns the explicit scope or a conservative status-based default.
@@ -198,27 +219,29 @@ func (e *APIError) EffectiveScope() ErrorScope {
 		return e.Scope
 	}
 	switch e.StatusCode {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone,
-		http.StatusUnprocessableEntity, http.StatusUnsupportedMediaType:
+	case http.StatusNotFound, http.StatusGone:
+		return ErrorScopeTarget
+	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusConflict,
+		http.StatusPreconditionFailed, http.StatusRequestEntityTooLarge,
+		http.StatusRequestedRangeNotSatisfiable, http.StatusUnprocessableEntity,
+		http.StatusUnsupportedMediaType, http.StatusUpgradeRequired,
+		http.StatusPreconditionRequired, http.StatusRequestHeaderFieldsTooLarge:
 		return ErrorScopeRequest
 	default:
 		return ErrorScopeProvider
 	}
 }
 
-// IsRetryable reports whether the provider or transport should be retried.
-func (e *APIError) IsRetryable() bool {
-	if e.Retryable {
-		return true
-	}
-	if e.Scope != "" {
-		return e.Scope == ErrorScopeProvider || e.Scope == ErrorScopeTransport
-	}
+// isRetryableByStatus is the backwards-compatible HTTP status policy.
+func (e *APIError) isRetryableByStatus() bool {
 	switch {
 	case e.StatusCode == 0,
 		e.StatusCode == http.StatusUnauthorized,
 		e.StatusCode == http.StatusForbidden,
 		e.StatusCode == http.StatusPaymentRequired,
+		e.StatusCode == http.StatusRequestTimeout,
+		e.StatusCode == http.StatusConflict,
+		e.StatusCode == http.StatusTooEarly,
 		e.StatusCode == http.StatusTooManyRequests,
 		e.StatusCode == 432 || e.StatusCode == 433 || e.StatusCode == 434,
 		e.StatusCode >= 500:
@@ -226,6 +249,20 @@ func (e *APIError) IsRetryable() bool {
 	default:
 		return false
 	}
+}
+
+// IsRetryable reports whether the provider or transport should be retried.
+func (e *APIError) IsRetryable() bool {
+	if e.retryableSet {
+		return e.Retryable
+	}
+	if e.Retryable {
+		return true
+	}
+	if e.Scope == ErrorScopeRequest || e.Scope == ErrorScopeTarget {
+		return false
+	}
+	return e.isRetryableByStatus()
 }
 
 func (e *APIError) Error() string {
