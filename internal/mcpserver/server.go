@@ -149,12 +149,14 @@ func (s *Server) NewHTTPHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"status":  "ok",
 			"name":    ServerName,
 			"version": ServerVersion,
 			"path":    s.cfg.Server.Path,
-		})
+		}); err != nil {
+			return
+		}
 	})
 	return mux
 }
