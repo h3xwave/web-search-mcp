@@ -4,6 +4,8 @@
 # 也可以把 api_keys 留空，改用环境变量注入（多个 Key 用逗号、换行或分号分隔）：
 #   KEENABLE_API_KEY="keen_key1,keen_key2"
 #   TAVILY_API_KEY="tvly-key1,tvly-key2"
+#   EXA_API_KEY="exa-key"
+#   YOU_API_KEY="you-key"        # 也兼容 YDC_API_KEY
 # ============================================================================
 
 server:
@@ -31,10 +33,15 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：
+  #   keenable | tavily | exa | you | duck
+  #   duck 无需 Key；其余 provider 没有对应 Key 时会被自动跳过
   search_order:
     - keenable
     - tavily
+    - exa
+    - you
+    - duck
   # 抓取正文 provider 优先级：keenable | tavily | local（本地正文提取兜底）
   fetch_order:
     - keenable
@@ -115,3 +122,36 @@ providers:
     base_url: https://api.tavily.com
     search_depth: auto          # auto | basic | fast | ultra-fast | advanced
     extract_depth: basic        # basic | advanced
+
+  # Exa 搜索：需要 API Key（https://dashboard.exa.ai/api-keys）
+  exa:
+    enabled: true
+    # API Key 列表；也可以留空并通过 EXA_API_KEY 环境变量注入
+    api_keys:
+      # - "exa-your-key-1"
+    key_strategy: smart         # smart | least_used | round_robin | ordered
+    base_url: https://api.exa.ai
+    # 搜索类型：auto（推荐）| lite（低成本快速）| deep-lite | deep
+    # 也接受旧值：instant | fast | deep-reasoning
+    search_type: auto
+
+  # You.com Web Search：需要 API Key（https://you.com/platform）
+  you:
+    enabled: true
+    # API Key 列表；也可以留空并通过 YOU_API_KEY 或 YDC_API_KEY 环境变量注入
+    api_keys:
+      # - "you-your-key-1"
+    key_strategy: smart         # smart | least_used | round_robin | ordered
+    base_url: https://ydc-index.io
+    country: ""                 # 可选国家/地区代码，如 US、CN、HK；留空由 API 决定
+    language: ""                # 可选语言，如 EN、ZH-HANS、ZH-HANT；留空由 API 决定
+    safe_search: moderate       # off | moderate | strict
+
+  # DuckDuckGo：无需 Key（使用非官方 HTML 搜索接口，可能被限流或返回人机校验）
+  duck:
+    enabled: true
+    base_url: https://html.duckduckgo.com/html/
+    region: ""                  # 可选地区，如 us-en、cn-zh、wt-wt；留空由 DuckDuckGo 决定
+    safe_search: moderate       # off | moderate | strict
+    # 本地抓取请求使用的 User-Agent；留空则使用默认浏览器 UA
+    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"

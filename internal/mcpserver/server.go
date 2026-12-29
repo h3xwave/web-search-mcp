@@ -32,7 +32,7 @@ type Server struct {
 type webSearchInput struct {
 	Query          string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count          int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, or tavily"`
+	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, exa, you, or duck"`
 	Strategy       string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`

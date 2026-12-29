@@ -32,7 +32,7 @@ providers:
     key_strategy: smart
 ```
 
-至少需要配置一个可用的搜索 provider。API Key 可以写在 YAML 中，也可以通过环境变量注入。没有 Key 且没有显式开启 Keenable public 模式时，搜索会返回“没有配置搜索 provider”。
+至少需要配置一个启用的搜索 provider。Keenable、Tavily、Exa、You.com 需要 API Key（可以写在 YAML 中，也可以通过环境变量注入）；DuckDuckGo 不需要 Key（默认启用）。没有任何可用 provider 时，搜索会返回“没有配置搜索 provider”。
 
 ### server
 
@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。
+- `search_order` / `fetch_order`：provider 顺序。`search_order` 支持 `keenable`、`tavily`、`exa`、`you`、`duck`；`fetch_order` 支持 `keenable`、`tavily`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 
@@ -84,6 +84,37 @@ Keenable 和 Tavily 都支持：
 
 Key 不应写入 Git。仓库的 `.gitignore` 已忽略本地配置和状态文件；生产环境优先使用环境变量或受限权限的配置文件。
 
+### Exa / You.com / DuckDuckGo
+
+```yaml
+providers:
+  exa:
+    enabled: true
+    api_keys: ["exa-your-key"]
+    key_strategy: smart
+    base_url: https://api.exa.ai
+    search_type: auto       # auto（推荐）| lite | deep-lite | deep；也兼容旧类型
+  you:
+    enabled: true
+    api_keys: ["you-your-key"]   # 也可用 YDC_API_KEY / YOU_API_KEY
+    key_strategy: smart
+    base_url: https://ydc-index.io
+    country: ""             # 可选，如 US、CN、HK
+    language: ""            # 可选，如 EN、ZH-HANS
+    safe_search: moderate   # off | moderate | strict
+  duck:
+    enabled: true
+    base_url: https://html.duckduckgo.com/html/
+    region: ""              # 可选，如 us-en、cn-zh
+    safe_search: moderate   # off | moderate | strict
+    user_agent: ""          # 留空使用默认浏览器 UA
+```
+
+- `exa`：调用 `POST /search`，使用 `Authorization: Bearer <key>`；支持域名/发布时间过滤并请求 `highlights` 作为摘要。
+- `you`：调用 `POST /v1/search`，使用 `X-API-Key`；支持 `freshness`、`country`、`language`、域名过滤和 `safesearch`。You.com 不允许同时发送 include/exclude 域名，程序会发送 include 列表并在本地过滤 exclude 列表。
+- `duck`：无需 Key，解析 `html.duckduckgo.com/html/` 的无 JS 结果页；这是非官方接口，可能被限流或返回人机校验，生产环境建议配置 `exa`/`you` 等有 Key 的 provider。它支持 `region`、`safe_search` 和 `user_agent`。
+- 三个 provider 都是搜索 provider，不参与 `web_fetch` 抓取链。
+
 ## 2. 环境变量
 
 命令行和环境变量可以覆盖配置文件。常用变量：
@@ -92,10 +123,25 @@ Key 不应写入 Git。仓库的 `.gitignore` 已忽略本地配置和状态文�
 WEB_SEARCH_MCP_CONFIG
 KEENABLE_API_KEY / KEENABLE_API_KEYS
 TAVILY_API_KEY / TAVILY_API_KEYS
+EXA_API_KEY / EXA_API_KEYS
+YOU_API_KEY / YOU_API_KEYS
+YDC_API_KEY / YDC_API_KEYS
 KEENABLE_BASE_URL
 TAVILY_BASE_URL
+EXA_BASE_URL
+YOU_BASE_URL
+DUCK_BASE_URL
 KEENABLE_KEY_STRATEGY
 TAVILY_KEY_STRATEGY
+EXA_KEY_STRATEGY
+YOU_KEY_STRATEGY
+EXA_SEARCH_TYPE
+YOU_COUNTRY
+YOU_LANGUAGE
+YOU_SAFE_SEARCH
+DUCK_REGION
+DUCK_SAFE_SEARCH
+DUCK_USER_AGENT
 KEENABLE_ALLOW_PUBLIC
 WEB_SEARCH_MCP_PROXY
 WEB_SEARCH_MCP_TRANSPORT
@@ -193,7 +239,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider、策略、时间范围、域名过滤和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`exa`、`you`、`duck`）、策略、时间范围、域名过滤和 explain。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
 - `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。

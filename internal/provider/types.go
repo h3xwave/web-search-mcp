@@ -16,7 +16,7 @@ import (
 type SearchRequest struct {
 	Query          string
 	Count          int
-	Provider       string // "", "auto", "keenable", "tavily"
+	Provider       string // "", "auto", "keenable", "tavily", "exa", "you", "duck"
 	Strategy       string // "", "single", "hedged", "fused", "auto"
 	AllowedDomains []string
 	BlockedDomains []string

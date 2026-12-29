@@ -68,11 +68,14 @@ func New(cfg *config.Config) *Router {
 	apiClient := netutil.NewAPIClient(cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 	keenable := provider.NewKeenableWithCooldown(cfg.Providers.Keenable, apiClient, cfg.Providers.CooldownMax)
 	tavily := provider.NewTavilyWithCooldown(cfg.Providers.Tavily, apiClient, cfg.Providers.CooldownMax)
+	exa := provider.NewExa(cfg.Providers.Exa, apiClient, cfg.Providers.CooldownMax)
+	you := provider.NewYou(cfg.Providers.You, apiClient, cfg.Providers.CooldownMax)
+	duck := provider.NewDuck(cfg.Providers.Duck, apiClient)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily},
+		[]provider.Searcher{keenable, tavily, exa, you, duck},
 		[]provider.Fetcher{keenable, tavily, local},
 	)
 }
@@ -745,7 +748,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 
 	base := r.registry.Searchers(r.cfg.Routing.SearchOrder)
 	if len(base) == 0 {
-		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY and/or TAVILY_API_KEY in config.yaml or environment)")
+		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or YOU_API_KEY, or enable duck in config.yaml or environment)")
 	}
 	return r.rankSearchers(base), nil
 }
