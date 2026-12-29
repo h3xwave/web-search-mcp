@@ -106,3 +106,79 @@ func TestStoreRemovesCrossProcessLockAfterSave(t *testing.T) {
 		t.Fatalf("Load after locked Save failed: %+v, %v", loaded, err)
 	}
 }
+
+func TestStoreLeaseHeartbeatPreventsActiveLockSteal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	first := NewStore(path)
+	second := NewStore(path)
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- first.withFileLock(func() error {
+			close(started)
+			time.Sleep(lockStaleAfter + time.Second)
+			return nil
+		})
+	}()
+	<-started
+	if _, err := second.Load(); !errors.Is(err, ErrLockTimeout) {
+		t.Fatalf("expected active heartbeat lock timeout, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("first lock holder failed: %v", err)
+	}
+}
+
+func TestStoreReclaimsStaleLockAfterCrash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store := NewStore(path)
+	if err := store.Save(&File{}); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := path + ".lock"
+	if err := os.WriteFile(lockPath, []byte("token=crashed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * lockStaleAfter)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(); err != nil {
+		t.Fatalf("expected stale lock recovery, got %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("stale lock remained after recovery: %v", err)
+	}
+}
+
+func TestStoreConcurrentWritersMergeDisjointKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	first := NewStore(path)
+	second := NewStore(path)
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		<-start
+		errs <- first.Save(&File{Keys: map[string]map[string]KeySnapshot{"one": {"a": {Masked: "a"}}}})
+	}()
+	go func() {
+		<-start
+		errs <- second.Save(&File{Keys: map[string]map[string]KeySnapshot{"two": {"b": {Masked: "b"}}}})
+	}()
+	close(start)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Save failed: %v", err)
+		}
+	}
+	loaded, err := first.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.Keys["one"]["a"]; !ok {
+		t.Fatalf("first writer snapshot lost: %+v", loaded.Keys)
+	}
+	if _, ok := loaded.Keys["two"]["b"]; !ok {
+		t.Fatalf("second writer snapshot lost: %+v", loaded.Keys)
+	}
+}
