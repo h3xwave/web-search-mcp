@@ -25,6 +25,13 @@ type Tavily struct {
 	client *http.Client
 }
 
+var (
+	_ Searcher    = (*Tavily)(nil)
+	_ Fetcher     = (*Tavily)(nil)
+	_ PoolAware   = (*Tavily)(nil)
+	_ QuotaSyncer = (*Tavily)(nil)
+)
+
 // NewTavily constructs a Tavily provider with its own multi-key rotation pool.
 func NewTavily(cfg config.TavilyConfig, client *http.Client) *Tavily {
 	return NewTavilyWithCooldown(cfg, client, 60*time.Minute)
