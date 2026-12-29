@@ -471,7 +471,6 @@ func TestZhihuGlobalRejectsZhihuHostFilter(t *testing.T) {
 	}
 }
 
-
 func TestZhihuSearchRejectsMissingData(t *testing.T) {
 	payloads := []string{
 		`{}`,
@@ -504,7 +503,6 @@ func TestZhihuSearchRejectsMissingData(t *testing.T) {
 		})
 	}
 }
-
 
 func TestZhihuSearchHonorsContextCancellation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -224,7 +224,7 @@ func (z *Zhihu) fetchQuota(ctx context.Context, accessSecret string) (keypool.Qu
 type zhihuSearchResponse struct {
 	Code    int    `json:"Code"`
 	Message string `json:"Message"`
-	Data    *struct {
+	Data    struct {
 		HasMore      bool              `json:"HasMore"`
 		SearchHashID string            `json:"SearchHashId"`
 		EmptyReason  string            `json:"EmptyReason"`
@@ -304,13 +304,6 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 	if parsed.Code != 0 {
 		return nil, zhihuAPIError(z.Name(), parsed.Code, parsed.Message)
 	}
-	if parsed.Data == nil {
-		return nil, &APIError{
-			Provider:   z.Name(),
-			StatusCode: http.StatusBadGateway,
-			Message:    "search response missing Data",
-		}
-	}
 
 	results := make([]SearchResult, 0, len(parsed.Data.Items))
 	for _, item := range parsed.Data.Items {
@@ -344,7 +337,7 @@ func zhihuItemTimestamp(item zhihuSearchItem) int64 {
 }
 
 func zhihuGlobalDomainFilterUnsupported(req SearchRequest) bool {
-	for _, domain := range req.AllowedDomains {
+	for _, domain := range append(append([]string{}, req.AllowedDomains...), req.BlockedDomains...) {
 		d := strings.ToLower(strings.TrimSpace(domain))
 		d = strings.TrimPrefix(d, "https://")
 		d = strings.TrimPrefix(d, "http://")
@@ -521,16 +514,9 @@ func (z *Zhihu) getJSON(ctx context.Context, path string, params url.Values, acc
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, zhihuMaxResponseBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, zhihuMaxResponseBytes))
 	if err != nil {
 		return nil, err
-	}
-	if len(raw) > zhihuMaxResponseBytes {
-		return nil, &APIError{
-			Provider:   z.Name(),
-			StatusCode: http.StatusBadGateway,
-			Message:    "response exceeds maximum size",
-		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{
