@@ -26,6 +26,9 @@ routing:
     - keenable
     - tavily
     - zhihu_global
+    - exa
+    - you
+    - duck
     # - zhihu              # optional Zhihu in-site search (20 yuan / 1k calls vs 5 for zhihu_global)
   fetch_order:
     - keenable
@@ -100,3 +103,26 @@ providers:
     key_strategy: smart        # smart | least_used | round_robin | ordered
     base_url: https://developer.zhihu.com
     search_db: all             # global_search only: all | realtime | static
+
+  exa:
+    enabled: true
+    api_keys: []
+    key_strategy: smart
+    base_url: https://api.exa.ai
+    search_type: auto
+
+  you:
+    enabled: true
+    api_keys: []
+    key_strategy: smart
+    base_url: https://ydc-index.io
+    country: ""
+    language: ""
+    safe_search: moderate
+
+  duck:
+    enabled: true
+    base_url: https://html.duckduckgo.com/html/
+    region: ""
+    safe_search: moderate
+    user_agent: ""

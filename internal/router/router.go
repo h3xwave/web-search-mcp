@@ -76,11 +76,14 @@ func New(cfg *config.Config) *Router {
 	tavily := provider.NewTavilyWithCooldown(cfg.Providers.Tavily, apiClient, cfg.Providers.CooldownMax)
 	zhihu := provider.NewZhihu(cfg.Providers.Zhihu, apiClient, cfg.Providers.CooldownMax)
 	zhihuGlobal := provider.NewZhihuGlobal(cfg.Providers.Zhihu, apiClient, cfg.Providers.CooldownMax)
+	exa := provider.NewExa(cfg.Providers.Exa, apiClient, cfg.Providers.CooldownMax)
+	you := provider.NewYou(cfg.Providers.You, apiClient, cfg.Providers.CooldownMax)
+	duck := provider.NewDuck(cfg.Providers.Duck, apiClient)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal},
+		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, exa, you, duck},
 		[]provider.Fetcher{keenable, tavily, local},
 	)
 }
@@ -780,7 +783,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 
 	base := r.registry.Searchers(r.cfg.Routing.SearchOrder)
 	if len(base) == 0 {
-		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, and/or ZHIHU_ACCESS_SECRET in config.yaml or environment)")
+		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, ZHIHU_ACCESS_SECRET, or enable duck in config.yaml or environment)")
 	}
 	return r.rankSearchers(base), nil
 }

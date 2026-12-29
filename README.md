@@ -1,6 +1,6 @@
 # web-search-mcp
 
-轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable + Tavily + 知乎开放平台** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
+轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、知乎开放平台、Exa、You.com、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
 
 ## 核心能力
 
@@ -18,6 +18,7 @@
   - 连续失败按状态码基线指数退避（`429` 优先遵循 `Retry-After`，`401/403` 10m 起步，`402/432/433` 60m，`5xx`/超时 30s 起步，`400` 业务错不误杀 Key），加 ±10% 抖动防惊群。
   - 冷却到期后进入 `half_open`，**仅放行 1 个并发探活租约**（防恢复瞬间多并发同时撞崩），成功即清零恢复，失败立即升级退避。
 - **无明文原子持久化（`state.json`）**：以 `SHA-256(provider:key)` 哈希存储冷却态、EMA 延迟、配额快照与 24h 滚动统计，重启不丢失状态，磁盘永不落盘明文 Key。
+- **更多搜索 provider**：`exa`、`you` 需要 API Key；`duck` 使用 DuckDuckGo 无需 Key 的 HTML 搜索接口（非官方 API，可能被限流）。
 
 ### 2. 自适应路由、动态竞速与加权 RRF 融合（`internal/router` + `internal/query` + `internal/stats`）
 - **5 种路由策略（Search 与 Fetch 独立统计）**：`adaptive`（默认，24h 滚动成功率 + P50/P90 延迟 + 实时 Key/配额水位 + 引擎级熔断）、`ordered`、`round_robin`、`fastest`、`cheapest`。
@@ -31,6 +32,7 @@
 
 ### 3. 4 个 MCP 工具与双传输
 - `web_search`：支持 `strategy`（`single`/`hedged`/`fused`/`auto`）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。
+- `web_search` 支持 `provider`：`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`。
 - `web_search` 的 `provider` 可选 `keenable`、`tavily`、`zhihu`（知乎站内搜索，`zhihu_search`，最多 10 条）、`zhihu_global`（知乎全网搜索，`global_search`，最多 20 条，支持域名/时间过滤）。默认 `search_order` 自动加入更便宜的 `zhihu_global`（已有配置显式写了 `search_order` 时需要自己加）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
