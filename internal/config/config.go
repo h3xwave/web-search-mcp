@@ -111,32 +111,33 @@ func (c ZhihuConfig) Secrets() []string {
 }
 
 type ExaConfig struct {
-	Enabled bool `yaml:"enabled"`
-	APIKeys []string `yaml:"api_keys"`
-	KeyStrategy string `yaml:"key_strategy"`
-	BaseURL string `yaml:"base_url"`
-	SearchType string `yaml:"search_type"`
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	SearchType  string   `yaml:"search_type"`
 }
 
 type YouConfig struct {
-	Enabled bool `yaml:"enabled"`
-	APIKeys []string `yaml:"api_keys"`
-	KeyStrategy string `yaml:"key_strategy"`
-	BaseURL string `yaml:"base_url"`
-	Country string `yaml:"country"`
-	Language string `yaml:"language"`
-	SafeSearch string `yaml:"safe_search"`
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	Country     string   `yaml:"country"`
+	Language    string   `yaml:"language"`
+	SafeSearch  string   `yaml:"safe_search"`
 }
 
 type DuckConfig struct {
-	Enabled bool `yaml:"enabled"`
-	BaseURL string `yaml:"base_url"`
-	Region string `yaml:"region"`
+	Enabled    bool   `yaml:"enabled"`
+	BaseURL    string `yaml:"base_url"`
+	Region     string `yaml:"region"`
 	SafeSearch string `yaml:"safe_search"`
-	UserAgent string `yaml:"user_agent"`
+	UserAgent  string `yaml:"user_agent"`
 }
 
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
+
 // Default returns a Config populated with safe, production-ready defaults.
 func Default() *Config {
 	return &Config{
@@ -196,9 +197,9 @@ func Default() *Config {
 				BaseURL:     "https://developer.zhihu.com",
 				SearchDB:    "all",
 			},
-			Exa: ExaConfig{Enabled:true, KeyStrategy:"smart", BaseURL:"https://api.exa.ai", SearchType:"auto"},
-			You: YouConfig{Enabled:true, KeyStrategy:"smart", BaseURL:"https://ydc-index.io", SafeSearch:"moderate"},
-			Duck: DuckConfig{Enabled:true, BaseURL:"https://html.duckduckgo.com/html/", SafeSearch:"moderate", UserAgent:defaultDuckUserAgent},
+			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
+			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
+			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
 		},
 	}
 }
@@ -274,20 +275,48 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("ZHIHU_SEARCH_DB")); v != "" {
 		cfg.Providers.Zhihu.SearchDB = v
 	}
-	if v := strings.TrimSpace(os.Getenv("EXA_BASE_URL")); v != "" { cfg.Providers.Exa.BaseURL = v }
-	if v := strings.TrimSpace(os.Getenv("EXA_KEY_STRATEGY")); v != "" { cfg.Providers.Exa.KeyStrategy = v }
-	if v := strings.TrimSpace(os.Getenv("EXA_SEARCH_TYPE")); v != "" { cfg.Providers.Exa.SearchType = v }
-	if v := firstEnv("EXA_API_KEYS", "EXA_API_KEY"); v != "" { cfg.Providers.Exa.APIKeys = SplitKeys(v) }
-	if v := strings.TrimSpace(os.Getenv("YOU_BASE_URL")); v != "" { cfg.Providers.You.BaseURL = v }
-	if v := strings.TrimSpace(os.Getenv("YOU_KEY_STRATEGY")); v != "" { cfg.Providers.You.KeyStrategy = v }
-	if v := strings.TrimSpace(os.Getenv("YOU_COUNTRY")); v != "" { cfg.Providers.You.Country = v }
-	if v := strings.TrimSpace(os.Getenv("YOU_LANGUAGE")); v != "" { cfg.Providers.You.Language = v }
-	if v := strings.TrimSpace(os.Getenv("YOU_SAFE_SEARCH")); v != "" { cfg.Providers.You.SafeSearch = v }
-	if v := firstEnv("YOU_API_KEYS", "YOU_API_KEY", "YDC_API_KEYS", "YDC_API_KEY"); v != "" { cfg.Providers.You.APIKeys = SplitKeys(v) }
-	if v := strings.TrimSpace(os.Getenv("DUCK_BASE_URL")); v != "" { cfg.Providers.Duck.BaseURL = v }
-	if v := strings.TrimSpace(os.Getenv("DUCK_REGION")); v != "" { cfg.Providers.Duck.Region = v }
-	if v := strings.TrimSpace(os.Getenv("DUCK_SAFE_SEARCH")); v != "" { cfg.Providers.Duck.SafeSearch = v }
-	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" { cfg.Providers.Duck.UserAgent = v }
+	if v := strings.TrimSpace(os.Getenv("EXA_BASE_URL")); v != "" {
+		cfg.Providers.Exa.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EXA_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Exa.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EXA_SEARCH_TYPE")); v != "" {
+		cfg.Providers.Exa.SearchType = v
+	}
+	if v := firstEnv("EXA_API_KEYS", "EXA_API_KEY"); v != "" {
+		cfg.Providers.Exa.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("YOU_BASE_URL")); v != "" {
+		cfg.Providers.You.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YOU_KEY_STRATEGY")); v != "" {
+		cfg.Providers.You.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YOU_COUNTRY")); v != "" {
+		cfg.Providers.You.Country = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YOU_LANGUAGE")); v != "" {
+		cfg.Providers.You.Language = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YOU_SAFE_SEARCH")); v != "" {
+		cfg.Providers.You.SafeSearch = v
+	}
+	if v := firstEnv("YOU_API_KEYS", "YOU_API_KEY", "YDC_API_KEYS", "YDC_API_KEY"); v != "" {
+		cfg.Providers.You.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DUCK_BASE_URL")); v != "" {
+		cfg.Providers.Duck.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DUCK_REGION")); v != "" {
+		cfg.Providers.Duck.Region = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DUCK_SAFE_SEARCH")); v != "" {
+		cfg.Providers.Duck.SafeSearch = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" {
+		cfg.Providers.Duck.UserAgent = v
+	}
 	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
 		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
 	}
@@ -448,24 +477,40 @@ func normalize(cfg *Config, configDir string) {
 	}
 	cfg.Providers.Exa.APIKeys = dedupeKeys(cfg.Providers.Exa.APIKeys)
 	cfg.Providers.Exa.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Exa.BaseURL), "/")
-	if cfg.Providers.Exa.BaseURL == "" { cfg.Providers.Exa.BaseURL = "https://api.exa.ai" }
+	if cfg.Providers.Exa.BaseURL == "" {
+		cfg.Providers.Exa.BaseURL = "https://api.exa.ai"
+	}
 	cfg.Providers.Exa.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Exa.KeyStrategy)
 	cfg.Providers.Exa.SearchType = strings.ToLower(strings.TrimSpace(cfg.Providers.Exa.SearchType))
-	if cfg.Providers.Exa.SearchType == "" { cfg.Providers.Exa.SearchType = "auto" }
+	if cfg.Providers.Exa.SearchType == "" {
+		cfg.Providers.Exa.SearchType = "auto"
+	}
 	cfg.Providers.You.APIKeys = dedupeKeys(cfg.Providers.You.APIKeys)
 	cfg.Providers.You.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.You.BaseURL), "/")
-	if cfg.Providers.You.BaseURL == "" { cfg.Providers.You.BaseURL = "https://ydc-index.io" }
+	if cfg.Providers.You.BaseURL == "" {
+		cfg.Providers.You.BaseURL = "https://ydc-index.io"
+	}
 	cfg.Providers.You.KeyStrategy = normalizeKeyStrategy(cfg.Providers.You.KeyStrategy)
 	cfg.Providers.You.Country = strings.ToUpper(strings.TrimSpace(cfg.Providers.You.Country))
 	cfg.Providers.You.Language = strings.ToUpper(strings.TrimSpace(cfg.Providers.You.Language))
 	cfg.Providers.You.SafeSearch = strings.ToLower(strings.TrimSpace(cfg.Providers.You.SafeSearch))
-	if cfg.Providers.You.SafeSearch == "" { cfg.Providers.You.SafeSearch = "moderate" }
+	if cfg.Providers.You.SafeSearch == "" {
+		cfg.Providers.You.SafeSearch = "moderate"
+	}
 	cfg.Providers.Duck.BaseURL = strings.TrimSpace(cfg.Providers.Duck.BaseURL)
-	if cfg.Providers.Duck.BaseURL == "" { cfg.Providers.Duck.BaseURL = "https://html.duckduckgo.com/html/" }
+	if cfg.Providers.Duck.BaseURL == "" {
+		cfg.Providers.Duck.BaseURL = "https://html.duckduckgo.com/html/"
+	}
 	cfg.Providers.Duck.Region = strings.ToLower(strings.TrimSpace(cfg.Providers.Duck.Region))
 	cfg.Providers.Duck.SafeSearch = strings.ToLower(strings.TrimSpace(cfg.Providers.Duck.SafeSearch))
-	if cfg.Providers.Duck.SafeSearch == "" { cfg.Providers.Duck.SafeSearch = "moderate" }
-	if strings.TrimSpace(cfg.Providers.Duck.UserAgent) == "" { cfg.Providers.Duck.UserAgent = defaultDuckUserAgent } else { cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent) }
+	if cfg.Providers.Duck.SafeSearch == "" {
+		cfg.Providers.Duck.SafeSearch = "moderate"
+	}
+	if strings.TrimSpace(cfg.Providers.Duck.UserAgent) == "" {
+		cfg.Providers.Duck.UserAgent = defaultDuckUserAgent
+	} else {
+		cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent)
+	}
 }
 
 // Validate verifies enum fields and basic invariants.
@@ -508,15 +553,18 @@ func (c *Config) Validate() error {
 	}
 	switch c.Providers.Exa.SearchType {
 	case "auto", "lite", "deep-lite", "deep", "instant", "fast", "deep-reasoning":
-	default: errs = append(errs, fmt.Errorf("invalid providers.exa.search_type %q", c.Providers.Exa.SearchType))
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.exa.search_type %q", c.Providers.Exa.SearchType))
 	}
 	switch c.Providers.You.SafeSearch {
 	case "off", "moderate", "strict":
-	default: errs = append(errs, fmt.Errorf("invalid providers.you.safe_search %q", c.Providers.You.SafeSearch))
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.you.safe_search %q", c.Providers.You.SafeSearch))
 	}
 	switch c.Providers.Duck.SafeSearch {
 	case "off", "moderate", "strict":
-	default: errs = append(errs, fmt.Errorf("invalid providers.duck.safe_search %q", c.Providers.Duck.SafeSearch))
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.duck.safe_search %q", c.Providers.Duck.SafeSearch))
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
@@ -558,9 +606,9 @@ func MaskKey(key string) string {
 		return "***"
 	}
 	if len(k) <= 14 {
-		return k[:2] + "…" + k[len(k)-3:]
+		return k[:2] + "â¦" + k[len(k)-3:]
 	}
-	return k[:5] + "…" + k[len(k)-4:]
+	return k[:5] + "â¦" + k[len(k)-4:]
 }
 
 func firstEnv(names ...string) string {

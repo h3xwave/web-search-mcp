@@ -32,7 +32,8 @@
 
 ### 3. 4 个 MCP 工具与双传输
 - `web_search`：支持 `strategy`（`single`/`hedged`/`fused`/`auto`）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。
-- `web_search` 支持 `provider`：`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`。\n- `web_search` 的 `provider` 可选 `keenable`、`tavily`、`zhihu`（知乎站内搜索，`zhihu_search`，最多 10 条）、`zhihu_global`（知乎全网搜索，`global_search`，最多 20 条，支持域名/时间过滤）。默认 `search_order` 自动加入更便宜的 `zhihu_global`（已有配置显式写了 `search_order` 时需要自己加）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+- `web_search` 支持 `provider`：`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`。
+- `web_search` 的 `provider` 可选 `keenable`、`tavily`、`zhihu`（知乎站内搜索，`zhihu_search`，最多 10 条）、`zhihu_global`（知乎全网搜索，`global_search`，最多 20 条，支持域名/时间过滤）。默认 `search_order` 自动加入更便宜的 `zhihu_global`（已有配置显式写了 `search_order` 时需要自己加）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。

@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。`search_order` 支持 `keenable`、`tavily`、`zhihu_global`、`zhihu`、`exa`、`you`、`duck`；`fetch_order` 支持 `keenable`、`tavily`、`local`。
+- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`zhihu_global`、`exa`、`you`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 
