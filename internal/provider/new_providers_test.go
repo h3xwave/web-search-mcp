@@ -376,7 +376,6 @@ func TestNewSearchProviderNotConfigured(t *testing.T) {
 	}
 }
 
-
 func TestNewSearchProvidersRejectOversizedResponses(t *testing.T) {
 	cases := []struct {
 		name string
