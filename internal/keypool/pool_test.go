@@ -164,7 +164,7 @@ func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
 			}
 			first := candidates[0]
 			if i%3 == 0 {
-				pool.RecordFailure(first.Index, 429, 0, "rate limited")
+				pool.RecordFailure(first.Index, 400, 0, "request rejected")
 			} else {
 				pool.RecordSuccess(first.Index, time.Millisecond)
 			}
