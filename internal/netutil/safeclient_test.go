@@ -2,6 +2,7 @@ package netutil
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/netip"
 	"testing"
@@ -69,23 +70,42 @@ func TestValidateTargetURLBlocksSSRF(t *testing.T) {
 }
 
 func TestSafeClientRedirectGuardRevalidatesTarget(t *testing.T) {
-	client := NewSafeFetchClient("direct", time.Second, false)
-	initial, err := http.NewRequest(http.MethodGet, "https://example.com/start", nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "http://127.0.0.1:8080/private", http.StatusFound)
+		case "/public":
+			http.Redirect(w, r, "http://198.51.100.11/final", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer server.Close()
+	_, serverPort, err := net.SplitHostPort(server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocked, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/private", nil)
-	if err != nil {
-		t.Fatal(err)
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if port != serverPort {
+			port = serverPort
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 	}
-	if err := client.CheckRedirect(blocked, []*http.Request{initial}); err == nil {
+	client := newSafeFetchClient("direct", time.Second, false, dial)
+	if _, err := client.Get("http://198.51.100.10/start"); err == nil {
 		t.Fatalf("expected redirect to loopback to be blocked")
 	}
-	public, err := http.NewRequest(http.MethodGet, "https://example.org/next", nil)
+	resp, err := client.Get("http://198.51.100.10/public")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("expected public redirect through injected dialer: %v", err)
 	}
-	if err := client.CheckRedirect(public, []*http.Request{initial}); err != nil {
-		t.Fatalf("expected public redirect to pass: %v", err)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected public redirect status: %d", resp.StatusCode)
 	}
 }
