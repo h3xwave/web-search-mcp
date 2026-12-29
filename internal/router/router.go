@@ -252,6 +252,8 @@ type StatusReport struct {
 	FetchCache     int                       `json:"fetch_cache_entries"`
 	SearchCacheHit int64                     `json:"search_cache_hits"`
 	FetchCacheHit  int64                     `json:"fetch_cache_hits"`
+	CacheBytes     int64                     `json:"cache_bytes"`
+	CacheBudget    int64                     `json:"cache_budget_bytes"`
 	CoalescedHits  int64                     `json:"singleflight_coalesced_hits"`
 	SearchStats24h map[string]stats.Summary  `json:"search_stats_24h"`
 	FetchStats24h  map[string]stats.Summary  `json:"fetch_stats_24h"`
@@ -989,6 +991,24 @@ func (r *Router) getCachedSearch(key string) (provider.SearchResponse, bool) {
 		return provider.SearchResponse{}, false
 	}
 	return cloneSearchResponse(ent.resp), true
+}
+
+func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	ent, ok := r.fetchCache[key]
+	if !ok {
+		return provider.FetchResponse{}, false
+	}
+	now := r.now()
+	if now.After(ent.expiresAt) {
+		delete(r.fetchCache, key)
+		r.cacheBytes -= ent.sizeBytes
+		return provider.FetchResponse{}, false
+	}
+	ent.expiresAt = now.Add(r.cfg.Fetch.CacheTTL)
+	r.fetchCache[key] = ent
+	return ent.resp, true
 }
 
 func (r *Router) putCachedSearch(key string, resp provider.SearchResponse) {
