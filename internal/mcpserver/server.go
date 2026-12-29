@@ -57,18 +57,19 @@ type Server struct {
 }
 
 type webSearchInput struct {
-	Query          string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
-	Count          int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), or zhihu_global (Zhihu web-wide search)"`
-	Strategy       string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
-	AllowedDomains []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
-	BlockedDomains []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
-	RecencyDays    int      `json:"recency_days,omitempty" jsonschema:"Only return pages published within the last N days"`
-	TimeRange      string   `json:"time_range,omitempty" jsonschema:"Optional relative time range: day, week, month, or year"`
-	SearchDepth    string   `json:"search_depth,omitempty" jsonschema:"Optional Tavily depth override: auto, basic, fast, ultra-fast, or advanced"`
-	Mode           string   `json:"mode,omitempty" jsonschema:"Optional Keenable mode override: pro or realtime"`
-	NoCache        bool     `json:"no_cache,omitempty" jsonschema:"Bypass the short-TTL search result cache and fetch live results"`
-	Explain        bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
+	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
+	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), or zhihu_global (Zhihu web-wide search)"`
+	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
+	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
+	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
+	RecencyDays       int      `json:"recency_days,omitempty" jsonschema:"Only return pages published within the last N days"`
+	TimeRange         string   `json:"time_range,omitempty" jsonschema:"Optional relative time range: day, week, month, or year"`
+	SearchDepth       string   `json:"search_depth,omitempty" jsonschema:"Optional Tavily depth override: auto, basic, fast, ultra-fast, or advanced"`
+	Mode              string   `json:"mode,omitempty" jsonschema:"Optional Keenable mode override: pro or realtime"`
+	NoCache           bool     `json:"no_cache,omitempty" jsonschema:"Bypass the short-TTL search result cache and fetch live results"`
+	Explain           bool     `json:"explain,omitempty" jsonschema:"Include routing decision, parsed query hints, and per-provider attempt timings"`
+	SearchContextSize string   `json:"search_context_size,omitempty" jsonschema:"Local output context budget: low, medium, or high"`
 }
 
 type webFetchInput struct {
@@ -224,6 +225,7 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 		Mode:           in.Mode,
 		NoCache:        in.NoCache,
 		Explain:        in.Explain,
+		ContextSize:    in.SearchContextSize,
 	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil

@@ -62,3 +62,6 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -ldflags="-s -w" -o bin/web-sea
 ```powershell
 go test -race ./...
 ```
+
+
+`search_context_size` is supported as a local snippet-budget hint (`low`/`medium`/`high`); it is not forwarded as a provider-native parameter.

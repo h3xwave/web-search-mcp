@@ -327,6 +327,10 @@ func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provide
 
 func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
+	req.ContextSize = strings.ToLower(strings.TrimSpace(req.ContextSize))
+	if req.ContextSize != "" && req.ContextSize != "low" && req.ContextSize != "medium" && req.ContextSize != "high" {
+		return nil, fmt.Errorf("invalid search_context_size %q (want low, medium, or high)", req.ContextSize)
+	}
 	if req.Query == "" {
 		return nil, errors.New("query is required")
 	}
@@ -413,6 +417,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
+		applySearchContextSize(resp, req.ContextSize)
 		resp.Trace = trace
 		if r.cfg.Routing.SearchCacheTTL > 0 {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
@@ -996,6 +1001,7 @@ func buildSearchCacheKey(req provider.SearchRequest, strategy string) string {
 		strings.ToLower(strings.TrimSpace(req.TimeRange)),
 		strings.ToLower(strings.TrimSpace(req.SearchDepth)),
 		strings.ToLower(strings.TrimSpace(req.Mode)),
+		strings.ToLower(strings.TrimSpace(req.ContextSize)),
 	}, "\x00")
 }
 
@@ -1206,4 +1212,27 @@ func mergeUniqueStrings(a, b []string) []string {
 		}
 	}
 	return out
+}
+
+func applySearchContextSize(resp *provider.SearchResponse, size string) {
+	if resp == nil || size == "" {
+		return
+	}
+	maxSnippet := 0
+	switch size {
+	case "low":
+		maxSnippet = 600
+	case "medium":
+		maxSnippet = 1500
+	case "high":
+		maxSnippet = 3000
+	default:
+		return
+	}
+	for i := range resp.Results {
+		runes := []rune(resp.Results[i].Snippet)
+		if len(runes) > maxSnippet {
+			resp.Results[i].Snippet = string(runes[:maxSnippet]) + "…"
+		}
+	}
 }
