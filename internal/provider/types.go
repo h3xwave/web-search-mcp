@@ -28,6 +28,7 @@ type SearchRequest struct {
 	Mode           string // Keenable: "pro", "realtime"
 	NoCache        bool
 	Explain        bool
+	ContextSize    string // local output context budget: low | medium | high
 }
 
 var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
@@ -131,8 +132,6 @@ type Provider interface {
 	Status() ProviderStatus
 }
 
-// Searcher can execute web searches.
-
 // ImageSearchRequest describes a keyless image search request.
 type ImageSearchRequest struct {
 	Query      string
@@ -156,6 +155,7 @@ type ImageSearcher interface {
 	SearchImages(ctx context.Context, req ImageSearchRequest) ([]ImageResult, error)
 }
 
+// Searcher can execute web searches.
 type Searcher interface {
 	Provider
 	Search(ctx context.Context, req SearchRequest) (*SearchResponse, error)

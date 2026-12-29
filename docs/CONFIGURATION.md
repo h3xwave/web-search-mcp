@@ -232,3 +232,8 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 - 默认拒绝 localhost、内网、链路本地和 metadata 地址。
 - `allow_private_urls=true` 会放宽本地抓取保护，应只在受控环境使用。
 - 不要把真实查询、Authorization、API Key 或状态文件提交到 benchmark 和 issue。
+
+
+### `search_context_size`
+
+`web_search` accepts `low`, `medium`, or `high` as a local output budget. It truncates returned snippets to approximately 600, 1500, or 3000 Unicode characters respectively; it does not change upstream provider ranking or request semantics. `count` remains the result-count control.
