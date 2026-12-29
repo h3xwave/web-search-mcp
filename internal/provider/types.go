@@ -221,11 +221,17 @@ func (e *APIError) EffectiveScope() ErrorScope {
 	switch e.StatusCode {
 	case http.StatusNotFound, http.StatusGone:
 		return ErrorScopeTarget
-	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusConflict,
-		http.StatusPreconditionFailed, http.StatusRequestEntityTooLarge,
-		http.StatusRequestedRangeNotSatisfiable, http.StatusUnprocessableEntity,
-		http.StatusUnsupportedMediaType, http.StatusUpgradeRequired,
-		http.StatusPreconditionRequired, http.StatusRequestHeaderFieldsTooLarge:
+	case http.StatusBadRequest:
+	case http.StatusMethodNotAllowed:
+	case http.StatusConflict:
+	case http.StatusPreconditionFailed:
+	case http.StatusRequestEntityTooLarge:
+	case http.StatusRequestedRangeNotSatisfiable:
+	case http.StatusUnprocessableEntity:
+	case http.StatusUnsupportedMediaType:
+	case http.StatusUpgradeRequired:
+	case http.StatusPreconditionRequired:
+	case http.StatusRequestHeaderFieldsTooLarge:
 		return ErrorScopeRequest
 	default:
 		return ErrorScopeProvider
@@ -235,16 +241,25 @@ func (e *APIError) EffectiveScope() ErrorScope {
 // isRetryableByStatus is the backwards-compatible HTTP status policy.
 func (e *APIError) isRetryableByStatus() bool {
 	switch {
-	case e.StatusCode == 0,
-		e.StatusCode == http.StatusUnauthorized,
-		e.StatusCode == http.StatusForbidden,
-		e.StatusCode == http.StatusPaymentRequired,
-		e.StatusCode == http.StatusRequestTimeout,
-		e.StatusCode == http.StatusConflict,
-		e.StatusCode == http.StatusTooEarly,
-		e.StatusCode == http.StatusTooManyRequests,
-		e.StatusCode == 432 || e.StatusCode == 433 || e.StatusCode == 434,
-		e.StatusCode >= 500:
+	case e.StatusCode == 0:
+		return true
+	case e.StatusCode == http.StatusUnauthorized:
+		return true
+	case e.StatusCode == http.StatusForbidden:
+		return true
+	case e.StatusCode == http.StatusPaymentRequired:
+		return true
+	case e.StatusCode == http.StatusRequestTimeout:
+		return true
+	case e.StatusCode == http.StatusConflict:
+		return true
+	case e.StatusCode == http.StatusTooEarly:
+		return true
+	case e.StatusCode == http.StatusTooManyRequests:
+		return true
+	case e.StatusCode == 432 || e.StatusCode == 433 || e.StatusCode == 434:
+		return true
+	case e.StatusCode >= 500:
 		return true
 	default:
 		return false
