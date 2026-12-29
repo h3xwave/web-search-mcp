@@ -4,9 +4,11 @@ package provider
 // interfaces. It keeps provider discovery in one place so the router does not
 // need to know concrete provider names or maintain parallel maps.
 type Registry struct {
-	searchers map[string]Searcher
-	fetchers  map[string]Fetcher
-	providers []Provider
+	searchers     map[string]Searcher
+	fetchers      map[string]Fetcher
+	searcherNames []string
+	fetcherNames  []string
+	providers     []Provider
 }
 
 // NewRegistry builds a registry from the providers supplied by the application.
@@ -17,17 +19,25 @@ func NewRegistry(searchers []Searcher, fetchers []Fetcher) *Registry {
 	}
 	seen := make(map[string]struct{}, len(searchers)+len(fetchers))
 	for _, searcher := range searchers {
-		r.searchers[searcher.Name()] = searcher
-		if _, ok := seen[searcher.Name()]; !ok {
+		name := searcher.Name()
+		if _, ok := r.searchers[name]; !ok {
+			r.searcherNames = append(r.searcherNames, name)
+		}
+		r.searchers[name] = searcher
+		if _, ok := seen[name]; !ok {
 			r.providers = append(r.providers, searcher)
-			seen[searcher.Name()] = struct{}{}
+			seen[name] = struct{}{}
 		}
 	}
 	for _, fetcher := range fetchers {
-		r.fetchers[fetcher.Name()] = fetcher
-		if _, ok := seen[fetcher.Name()]; !ok {
+		name := fetcher.Name()
+		if _, ok := r.fetchers[name]; !ok {
+			r.fetcherNames = append(r.fetcherNames, name)
+		}
+		r.fetchers[name] = fetcher
+		if _, ok := seen[name]; !ok {
 			r.providers = append(r.providers, fetcher)
-			seen[fetcher.Name()] = struct{}{}
+			seen[name] = struct{}{}
 		}
 	}
 	return r
@@ -43,6 +53,16 @@ func (r *Registry) Searcher(name string) (Searcher, bool) {
 func (r *Registry) Fetcher(name string) (Fetcher, bool) {
 	fetcher, ok := r.fetchers[name]
 	return fetcher, ok
+}
+
+// SearcherNames returns registered search capability names in deterministic registration order.
+func (r *Registry) SearcherNames() []string {
+	return append([]string(nil), r.searcherNames...)
+}
+
+// FetcherNames returns registered fetch capability names in deterministic registration order.
+func (r *Registry) FetcherNames() []string {
+	return append([]string(nil), r.fetcherNames...)
 }
 
 // Searchers returns configured search implementations in the requested order.
