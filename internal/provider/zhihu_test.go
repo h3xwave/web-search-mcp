@@ -449,10 +449,10 @@ func TestZhihuGlobalRejectsZhihuHostFilter(t *testing.T) {
 	defer srv.Close()
 
 	z := NewZhihuGlobal(config.ZhihuConfig{
-		Enabled:       true,
-		AccessSecret:  "zhihu-secret-123456",
-		KeyStrategy:   "ordered",
-		BaseURL:       srv.URL,
+		Enabled:      true,
+		AccessSecret: "zhihu-secret-123456",
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
 	}, srv.Client(), time.Hour)
 
 	_, err := z.Search(context.Background(), SearchRequest{
