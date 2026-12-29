@@ -30,6 +30,9 @@ type Router struct {
 	registry *provider.Registry
 	store    *state.Store
 
+	searchCoordinator *SearchCoordinator
+	fetchCoordinator  *FetchCoordinator
+
 	searchStats *stats.Tracker
 	fetchStats  *stats.Tracker
 
@@ -102,6 +105,9 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 		searchCache: make(map[string]searchCacheEntry),
 		now:         now,
 	}
+
+	r.searchCoordinator = &SearchCoordinator{router: r}
+	r.fetchCoordinator = &FetchCoordinator{router: r}
 
 	r.loadState()
 
@@ -306,7 +312,17 @@ func (r *Router) Status() StatusReport {
 
 // Search executes a web search with bilingual query hint parsing, short-TTL caching,
 // singleflight deduplication, policy-based provider ranking, and single/hedged/fused execution.
+// Search delegates to the dedicated search coordinator.
 func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+	return r.searchCoordinator.Search(ctx, req)
+}
+
+// Fetch delegates to the dedicated fetch coordinator.
+func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+	return r.fetchCoordinator.Fetch(ctx, req)
+}
+
+func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
 	if req.Query == "" {
 		return nil, errors.New("query is required")
@@ -680,7 +696,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 
 // Fetch retrieves clean Markdown/text for a URL via policy-ranked providers with SSRF guard,
 // singleflight deduplication, and TTL caching.
-func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 	req.URL = strings.TrimSpace(req.URL)
 	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, false); err != nil {
 		return nil, err
