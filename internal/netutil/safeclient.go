@@ -250,7 +250,10 @@ func isConfiguredProxyHost(proxyFn func(*http.Request) (*url.URL, error), dialAd
 	if proxyFn == nil {
 		return false
 	}
-	probeReq, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	probeReq, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		return false
+	}
 	pu, err := proxyFn(probeReq)
 	if err != nil || pu == nil {
 		return false
