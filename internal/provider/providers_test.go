@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 )
@@ -231,5 +233,29 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	}
 	if rawResp.Title != "Raw README" || !strings.Contains(rawResp.Content, "Direct markdown content") {
 		t.Errorf("unexpected raw markdown response: %+v", rawResp)
+	}
+}
+
+func TestAPIErrorCarriesScopeAndRetryMetadata(t *testing.T) {
+	rateLimited := NewAPIError("keenable", http.StatusTooManyRequests, 20*time.Second, "rate limited")
+	if rateLimited.EffectiveScope() != ErrorScopeProvider || !rateLimited.IsRetryable() {
+		t.Fatalf("expected retryable provider error, got %+v", rateLimited)
+	}
+	if rateLimited.StatusCode != http.StatusTooManyRequests || rateLimited.RetryAfter != 20*time.Second {
+		t.Fatalf("expected status/retry-after metadata, got %+v", rateLimited)
+	}
+
+	requestErr := NewRequestError("local", "invalid URL")
+	if requestErr.EffectiveScope() != ErrorScopeRequest || requestErr.IsRetryable() {
+		t.Fatalf("expected non-retryable request error, got %+v", requestErr)
+	}
+
+	transportCause := errors.New("connection reset")
+	transportErr := NewTransportError("tavily", transportCause)
+	if transportErr.EffectiveScope() != ErrorScopeTransport || !transportErr.IsRetryable() {
+		t.Fatalf("expected retryable transport error, got %+v", transportErr)
+	}
+	if !errors.Is(transportErr, transportCause) {
+		t.Fatalf("expected transport cause to be unwrap-able")
 	}
 }
