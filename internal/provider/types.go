@@ -222,15 +222,25 @@ func (e *APIError) EffectiveScope() ErrorScope {
 	case http.StatusNotFound, http.StatusGone:
 		return ErrorScopeTarget
 	case http.StatusBadRequest:
+		return ErrorScopeRequest
 	case http.StatusMethodNotAllowed:
+		return ErrorScopeRequest
 	case http.StatusConflict:
+		return ErrorScopeRequest
 	case http.StatusPreconditionFailed:
+		return ErrorScopeRequest
 	case http.StatusRequestEntityTooLarge:
+		return ErrorScopeRequest
 	case http.StatusRequestedRangeNotSatisfiable:
+		return ErrorScopeRequest
 	case http.StatusUnprocessableEntity:
+		return ErrorScopeRequest
 	case http.StatusUnsupportedMediaType:
+		return ErrorScopeRequest
 	case http.StatusUpgradeRequired:
+		return ErrorScopeRequest
 	case http.StatusPreconditionRequired:
+		return ErrorScopeRequest
 	case http.StatusRequestHeaderFieldsTooLarge:
 		return ErrorScopeRequest
 	default:
