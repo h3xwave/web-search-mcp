@@ -665,7 +665,10 @@ func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool) float64 {
 }
 
 func slotQuotaHeadroom(s *slot) float64 {
-	if s.quotaKnown && s.quotaLimit > 0 {
+	if s.quotaKnown {
+		if s.quotaLimit <= 0 {
+			return 0
+		}
 		rem := float64(s.quotaLimit-s.quotaUsed) / float64(s.quotaLimit)
 		if rem < 0 {
 			return 0
