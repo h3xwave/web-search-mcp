@@ -375,3 +375,78 @@ func TestNewSearchProviderNotConfigured(t *testing.T) {
 		t.Errorf("unexpected Duck status")
 	}
 }
+
+
+func TestNewSearchProvidersRejectOversizedResponses(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body []byte
+		call func(*testing.T, *httptest.Server)
+	}{
+		{
+			name: "exa",
+			path: "/search",
+			body: make([]byte, exaMaxResponseBytes+1),
+			call: func(t *testing.T, srv *httptest.Server) {
+				e := NewExa(config.ExaConfig{
+					Enabled:     true,
+					APIKeys:     []string{"exa-test-key"},
+					KeyStrategy: "ordered",
+					BaseURL:     srv.URL,
+					SearchType:  "auto",
+				}, srv.Client(), time.Hour)
+				_, err := e.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
+				assertOversizedResponseError(t, err, exaProviderName)
+			},
+		},
+		{
+			name: "you",
+			path: "/v1/search",
+			body: make([]byte, youMaxResponseBytes+1),
+			call: func(t *testing.T, srv *httptest.Server) {
+				y := NewYou(config.YouConfig{
+					Enabled:     true,
+					APIKeys:     []string{"you-test-key"},
+					KeyStrategy: "ordered",
+					BaseURL:     srv.URL,
+				}, srv.Client(), time.Hour)
+				_, err := y.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
+				assertOversizedResponseError(t, err, youProviderName)
+			},
+		},
+		{
+			name: "duck",
+			path: "/",
+			body: make([]byte, duckMaxResponseBytes+1),
+			call: func(t *testing.T, srv *httptest.Server) {
+				d := NewDuck(config.DuckConfig{Enabled: true, BaseURL: srv.URL}, srv.Client())
+				_, err := d.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
+				assertOversizedResponseError(t, err, duckProviderName)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					t.Fatalf("request path = %q, want %q", r.URL.Path, tc.path)
+				}
+				_, _ = w.Write(tc.body)
+			}))
+			defer srv.Close()
+			tc.call(t, srv)
+		})
+	}
+}
+
+func assertOversizedResponseError(t *testing.T, err error, providerName string) {
+	t.Helper()
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("%s oversized response error = %T: %v, want *APIError", providerName, err, err)
+	}
+	if apiErr.Provider != providerName || apiErr.StatusCode != http.StatusBadGateway || !strings.Contains(apiErr.Message, "maximum size") {
+		t.Fatalf("%s oversized response error = %+v", providerName, apiErr)
+	}
+}

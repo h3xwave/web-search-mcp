@@ -239,9 +239,12 @@ func (y *You) postJSON(ctx context.Context, apiKey string, payload youSearchBody
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, youMaxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, youMaxResponseBytes+1))
 	if err != nil {
 		return nil, NewTransportError(youProviderName, err)
+	}
+	if len(raw) > youMaxResponseBytes {
+		return nil, NewAPIError(youProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(

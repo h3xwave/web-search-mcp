@@ -106,12 +106,15 @@ func (d *Duck) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, duckMaxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, duckMaxResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, NewTransportError(duckProviderName, err)
+	}
+	if len(raw) > duckMaxResponseBytes {
+		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(

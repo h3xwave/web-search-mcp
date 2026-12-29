@@ -227,9 +227,12 @@ func (e *Exa) postJSON(ctx context.Context, apiKey string, payload exaSearchBody
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, exaMaxResponseBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, exaMaxResponseBytes+1))
 	if err != nil {
 		return nil, NewTransportError(exaProviderName, err)
+	}
+	if len(raw) > exaMaxResponseBytes {
+		return nil, NewAPIError(exaProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(
