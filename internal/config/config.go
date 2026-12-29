@@ -606,9 +606,9 @@ func MaskKey(key string) string {
 		return "***"
 	}
 	if len(k) <= 14 {
-		return k[:2] + "â¦" + k[len(k)-3:]
+		return k[:2] + "…" + k[len(k)-3:]
 	}
-	return k[:5] + "â¦" + k[len(k)-4:]
+	return k[:5] + "…" + k[len(k)-4:]
 }
 
 func firstEnv(names ...string) string {
