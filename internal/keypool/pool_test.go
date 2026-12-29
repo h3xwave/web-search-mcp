@@ -144,3 +144,36 @@ func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
 		t.Fatalf("HTTP 400 should keep key healthy, got %s", snap[0].State)
 	}
 }
+
+func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
+	pool := NewWithOptions("test", []string{"key-a", "key-b", "key-c"}, "smart", time.Minute, time.Now)
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			candidates, err := pool.PickOrder()
+			if err != nil {
+				t.Errorf("PickOrder failed: %v", err)
+				return
+			}
+			if len(candidates) == 0 {
+				t.Errorf("PickOrder returned no candidates")
+				return
+			}
+			first := candidates[0]
+			if i%3 == 0 {
+				pool.RecordFailure(first.Index, 429, 0, "rate limited")
+			} else {
+				pool.RecordSuccess(first.Index, time.Millisecond)
+			}
+			pool.ReleaseUnused(candidates, 1)
+			_ = pool.Snapshot()
+			_ = pool.ExportState()
+		}(i)
+	}
+	wg.Wait()
+	if got := len(pool.Snapshot()); got != 3 {
+		t.Fatalf("expected three key snapshots after concurrent use, got %d", got)
+	}
+}
