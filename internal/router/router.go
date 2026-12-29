@@ -1236,3 +1236,15 @@ func applySearchContextSize(resp *provider.SearchResponse, size string) {
 		}
 	}
 }
+
+func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchRequest) ([]provider.ImageResult, error) {
+	for _, p := range r.registry.Providers() {
+		if !p.Configured() {
+			continue
+		}
+		if s, ok := p.(provider.ImageSearcher); ok {
+			return s.SearchImages(ctx, req)
+		}
+	}
+	return nil, errors.New("no image search provider is configured")
+}

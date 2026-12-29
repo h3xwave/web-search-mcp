@@ -132,6 +132,29 @@ type Provider interface {
 	Status() ProviderStatus
 }
 
+// ImageSearchRequest describes a keyless image search request.
+type ImageSearchRequest struct {
+	Query      string
+	Count      int
+	Region     string
+	SafeSearch string
+}
+
+// ImageResult is an image URL plus its source page metadata.
+type ImageResult struct {
+	Title        string `json:"title,omitempty"`
+	ImageURL     string `json:"image_url"`
+	ThumbnailURL string `json:"thumbnail_url,omitempty"`
+	SourceURL    string `json:"source_url,omitempty"`
+	Width        int    `json:"width,omitempty"`
+	Height       int    `json:"height,omitempty"`
+}
+
+// ImageSearcher is implemented by providers that expose image search.
+type ImageSearcher interface {
+	SearchImages(ctx context.Context, req ImageSearchRequest) ([]ImageResult, error)
+}
+
 // Searcher can execute web searches.
 type Searcher interface {
 	Provider

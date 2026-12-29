@@ -3,11 +3,13 @@ package provider
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	stdhtml "html"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -307,4 +309,117 @@ func nodeText(n *xhtml.Node) string {
 
 func normalizeHTMLText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+var duckVQDPattern = regexp.MustCompile(`(?i)(?:vqd=|"vqd"\s*:\s*")([0-9-]+)`)
+
+type duckImageResponse struct {
+	Results []struct {
+		Image     string `json:"image"`
+		Thumbnail string `json:"thumbnail"`
+		URL       string `json:"url"`
+		Title     string `json:"title"`
+		Width     int    `json:"width"`
+		Height    int    `json:"height"`
+	} `json:"results"`
+}
+
+func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) ([]ImageResult, error) {
+	if !d.Configured() {
+		return nil, errors.New("duck image search is not configured")
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return nil, NewRequestError(duckProviderName, "image query is required")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 10
+	}
+	if count > 20 {
+		count = 20
+	}
+	base := strings.TrimRight(d.cfg.BaseURL, "/")
+	initialURL := base + "/?q=" + url.QueryEscape(q) + "&iax=images&ia=images"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, initialURL, nil)
+	if err != nil {
+		return nil, NewRequestError(duckProviderName, "create image request", err)
+	}
+	ua := strings.TrimSpace(d.cfg.UserAgent)
+	if ua == "" {
+		ua = "Mozilla/5.0"
+	}
+	httpReq.Header.Set("User-Agent", ua)
+	resp, err := d.client.Do(httpReq)
+	if err != nil {
+		return nil, NewTransportError(duckProviderName, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, NewTransportError(duckProviderName, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, NewAPIError(duckProviderName, resp.StatusCode, 0, extractErrorMessage(raw, resp.Status))
+	}
+	match := duckVQDPattern.FindSubmatch(raw)
+	if len(match) < 2 {
+		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "DuckDuckGo image search missing vqd token")
+	}
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return nil, NewRequestError(duckProviderName, "parse image base URL", err)
+	}
+	apiURL := parsed.Scheme + "://" + parsed.Host + "/i.js"
+	params := url.Values{
+		"q":   []string{q},
+		"o":   []string{"json"},
+		"vqd": []string{string(match[1])},
+	}
+	if strings.TrimSpace(req.Region) != "" {
+		params.Set("l", strings.TrimSpace(req.Region))
+	}
+	apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"?"+params.Encode(), nil)
+	if err != nil {
+		return nil, NewRequestError(duckProviderName, "create image API request", err)
+	}
+	apiReq.Header.Set("User-Agent", ua)
+	apiReq.Header.Set("Referer", initialURL)
+	apiResp, err := d.client.Do(apiReq)
+	if err != nil {
+		return nil, NewTransportError(duckProviderName, err)
+	}
+	defer apiResp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(apiResp.Body, duckMaxResponseBytes+1))
+	if err != nil {
+		return nil, NewTransportError(duckProviderName, err)
+	}
+	if len(body) > duckMaxResponseBytes {
+		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "image response exceeds maximum size")
+	}
+	if apiResp.StatusCode < 200 || apiResp.StatusCode >= 300 {
+		return nil, NewAPIError(duckProviderName, apiResp.StatusCode, 0, extractErrorMessage(body, apiResp.Status))
+	}
+	var decoded duckImageResponse
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "decode image response: "+err.Error(), err)
+	}
+	out := make([]ImageResult, 0, count)
+	for _, item := range decoded.Results {
+		if strings.TrimSpace(item.Image) == "" {
+			continue
+		}
+		out = append(out, ImageResult{
+			Title:        strings.TrimSpace(item.Title),
+			ImageURL:     strings.TrimSpace(item.Image),
+			ThumbnailURL: strings.TrimSpace(item.Thumbnail),
+			SourceURL:    strings.TrimSpace(item.URL),
+			Width:        item.Width,
+			Height:       item.Height,
+		})
+		if len(out) >= count {
+			break
+		}
+	}
+	return out, nil
 }
