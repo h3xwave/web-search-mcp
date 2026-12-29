@@ -187,7 +187,7 @@ func NewAPIErrorWithPolicy(provider string, scope ErrorScope, retryable bool, st
 		Scope:        scope,
 		Retryable:    retryable,
 		StatusCode:   statusCode,
-		RetryAfter:    retryAfter,
+		RetryAfter:   retryAfter,
 		Message:      message,
 		Cause:        cause,
 		retryableSet: true,
