@@ -391,3 +391,55 @@ func assertTypedScope(t *testing.T, err error, want ErrorScope) bool {
 	}
 	return true
 }
+
+func TestProviderHTTPResponsesExposeRetryAfterAndFaultMetadata(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "17")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	k := NewKeenable(config.KeenableConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: srv.URL}, srv.Client())
+	if _, err := k.Search(context.Background(), SearchRequest{Query: "q"}); !assertHTTPMetadata(t, err, "keenable") {
+		t.Fatalf("unexpected Keenable error: %v", err)
+	}
+	tv := NewTavily(config.TavilyConfig{Enabled: true, APIKeys: []string{"key"}, BaseURL: srv.URL}, srv.Client())
+	if _, err := tv.Search(context.Background(), SearchRequest{Query: "q"}); !assertHTTPMetadata(t, err, "tavily") {
+		t.Fatalf("unexpected Tavily error: %v", err)
+	}
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, srv.Client())
+	if _, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/target"}); !assertHTTPMetadata(t, err, "local") {
+		t.Fatalf("unexpected local error: %v", err)
+	}
+}
+
+func assertHTTPMetadata(t *testing.T, err error, providerName string) bool {
+	t.Helper()
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Errorf("%s error is not APIError: %T %v", providerName, err, err)
+		return false
+	}
+	if apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("%s status=%d, want %d", providerName, apiErr.StatusCode, http.StatusTooManyRequests)
+		return false
+	}
+	if apiErr.EffectiveScope() != ErrorScopeProvider || !apiErr.IsRetryable() || !IsProviderFault(apiErr) {
+		t.Errorf("%s metadata inconsistent: %+v scope=%q retryable=%v fault=%v", providerName, apiErr, apiErr.EffectiveScope(), apiErr.IsRetryable(), IsProviderFault(apiErr))
+		return false
+	}
+	if apiErr.RetryAfter < 16*time.Second || apiErr.RetryAfter > 18*time.Second {
+		t.Errorf("%s Retry-After=%s, want ~17s", providerName, apiErr.RetryAfter)
+		return false
+	}
+	return true
+}
+
+func TestNilAPIErrorReceiverIsSafe(t *testing.T) {
+	var err *APIError
+	if err.Error() != "<nil provider error>" || err.EffectiveScope() != ErrorScopeProvider || err.IsRetryable() || err.Unwrap() != nil {
+		t.Fatalf("nil APIError receiver was not safe")
+	}
+}
