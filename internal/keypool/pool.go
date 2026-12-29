@@ -31,6 +31,9 @@ type QuotaInfo struct {
 	Used       int64
 	Limit      int64
 	QuotaKnown bool
+	// QuotaReset invalidates a previously known quota when a successful sync
+	// confirms that the upstream has no entry for this key/API.
+	QuotaReset bool
 	// Soft marks a daily free allowance where reaching the limit does not
 	// necessarily mean the key is unusable (paid overage may still be available).
 	Soft         bool
@@ -502,6 +505,12 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 		return
 	}
 	s := &p.slots[index]
+	if q.QuotaReset {
+		s.quotaKnown = false
+		s.quotaUsed = 0
+		s.quotaLimit = 0
+		s.quotaSoft = false
+	}
 	if q.QuotaKnown {
 		s.quotaKnown = true
 		s.quotaUsed = q.Used

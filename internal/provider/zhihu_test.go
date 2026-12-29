@@ -606,3 +606,43 @@ func TestZhihuSyncQuotaTreatsMissingAPIIDAsUnknown(t *testing.T) {
 		})
 	}
 }
+
+
+func TestZhihuSyncQuotaClearsPreviouslyKnownQuotaWhenAPIIDDisappears(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"Code":0,"Data":[{"APIID":"zhihu_search","TotalQuota":100,"TotalUsed":20}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"Code":0,"Data":[]}`))
+	}))
+	defer srv.Close()
+
+	z := NewZhihu(config.ZhihuConfig{
+		Enabled:      true,
+		AccessSecret: "zhihu-secret-123456",
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
+	}, srv.Client(), time.Hour)
+
+	if err := z.SyncQuota(context.Background()); err != nil {
+		t.Fatalf("initial quota sync failed: %v", err)
+	}
+	before := z.Status().Keys[0]
+	if !before.QuotaKnown || before.QuotaUsed != 20 || before.QuotaLimit != 100 {
+		t.Fatalf("expected initial known quota, got %+v", before)
+	}
+
+	if err := z.SyncQuota(context.Background()); err != nil {
+		t.Fatalf("missing APIID should be an unknown successful sync: %v", err)
+	}
+	after := z.Status().Keys[0]
+	if after.QuotaKnown || after.QuotaUsed != 0 || after.QuotaLimit != 0 || after.QuotaSoft {
+		t.Fatalf("missing APIID must clear stale quota state, got %+v", after)
+	}
+	if after.QuotaSyncedAt == "" {
+		t.Fatalf("missing APIID should still record sync time: %+v", after)
+	}
+}
