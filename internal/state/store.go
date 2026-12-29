@@ -23,6 +23,7 @@ type KeySnapshot struct {
 	QuotaUsed           int64     `json:"quota_used,omitempty"`
 	QuotaLimit          int64     `json:"quota_limit,omitempty"`
 	QuotaKnown          bool      `json:"quota_known,omitempty"`
+	QuotaSoft           bool      `json:"quota_soft,omitempty"`
 	BalanceUSD          float64   `json:"balance_usd,omitempty"`
 	BalanceKnown        bool      `json:"balance_known,omitempty"`
 	Plan                string    `json:"plan,omitempty"`

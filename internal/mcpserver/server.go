@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,6 +17,32 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/reader"
 	"github.com/h3xwave/web-search-mcp/internal/router"
 )
+
+type requestIDContextKey struct{}
+
+var requestSequence atomic.Uint64
+
+func requestID(ctx context.Context) (context.Context, string) {
+	if id, ok := ctx.Value(requestIDContextKey{}).(string); ok && id != "" {
+		return ctx, id
+	}
+	id := fmt.Sprintf("req-%d", requestSequence.Add(1))
+	return context.WithValue(ctx, requestIDContextKey{}, id), id
+}
+
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+		ctx := r.Context()
+		if id == "" {
+			ctx, id = requestID(ctx)
+		} else {
+			ctx = context.WithValue(ctx, requestIDContextKey{}, id)
+		}
+		w.Header().Set("X-Request-ID", id)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
 const ServerName = "web-search-mcp"
 
@@ -32,7 +59,7 @@ type Server struct {
 type webSearchInput struct {
 	Query          string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count          int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, or tavily"`
+	Provider       string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), or zhihu_global (Zhihu web-wide search)"`
 	Strategy       string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -158,7 +185,7 @@ func (s *Server) NewHTTPHandler() http.Handler {
 			return
 		}
 	})
-	return mux
+	return withRequestID(mux)
 }
 
 func (s *Server) withBearerAuth(next http.Handler) http.Handler {
@@ -179,10 +206,12 @@ func (s *Server) withBearerAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in webSearchInput) (*mcp.CallToolResult, any, error) {
+	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
 	resp, err := s.router.Search(reqCtx, provider.SearchRequest{
+		RequestID:      id,
 		Query:          in.Query,
 		Count:          in.Count,
 		Provider:       in.Provider,
@@ -204,6 +233,7 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFetchInput) (*mcp.CallToolResult, any, error) {
+	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
@@ -220,6 +250,7 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 	}
 
 	resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
+		RequestID:    id,
 		URL:          in.URL,
 		Provider:     in.Provider,
 		Prompt:       in.Prompt,
@@ -235,10 +266,12 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 }
 
 func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in webReadInput) (*mcp.CallToolResult, any, error) {
+	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
 	resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
+		RequestID:   id,
 		URL:         in.URL,
 		Provider:    in.Provider,
 		MaxAgeHours: in.MaxAgeHours,
