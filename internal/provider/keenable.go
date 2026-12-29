@@ -144,7 +144,7 @@ type keenableBillingResp struct {
 func (k *Keenable) fetchBilling(ctx context.Context, apiKey string) (keypool.QuotaInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.cfg.BaseURL+"/v1/billing", nil)
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewRequestError("keenable", "create billing request", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Keenable-Title", k.cfg.AppTitle)
@@ -161,11 +161,7 @@ func (k *Keenable) fetchBilling(ctx context.Context, apiKey string) (keypool.Quo
 		return keypool.QuotaInfo{}, NewTransportError("keenable", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return keypool.QuotaInfo{}, &APIError{
-			Provider:   "keenable",
-			StatusCode: resp.StatusCode,
-			Message:    extractErrorMessage(raw, resp.Status),
-		}
+		return keypool.QuotaInfo{}, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
 	var parsed keenableBillingResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -441,12 +437,7 @@ func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payloa
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
 	}
-	return nil, &APIError{
-		Provider:   "keenable",
-		StatusCode: resp.StatusCode,
-		RetryAfter: keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-		Message:    extractErrorMessage(raw, resp.Status),
-	}
+	return nil, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 }
 
 func buildKeenableSearchBody(req SearchRequest, defaultMode string) keenableSearchBody {
