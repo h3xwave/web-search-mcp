@@ -26,10 +26,9 @@ import (
 // singleflight request coalescing, TTL caches, 24h rolling telemetry, live quota sync,
 // and atomic non-secret state persistence.
 type Router struct {
-	cfg       *config.Config
-	searchers map[string]provider.Searcher
-	fetchers  map[string]provider.Fetcher
-	store     *state.Store
+	cfg      *config.Config
+	registry *provider.Registry
+	store    *state.Store
 
 	searchStats *stats.Tracker
 	fetchStats  *stats.Tracker
@@ -88,19 +87,9 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 	if now == nil {
 		now = time.Now
 	}
-	sm := make(map[string]provider.Searcher, len(searchers))
-	for _, s := range searchers {
-		sm[s.Name()] = s
-	}
-	fm := make(map[string]provider.Fetcher, len(fetchers))
-	for _, f := range fetchers {
-		fm[f.Name()] = f
-	}
-
 	r := &Router{
 		cfg:         cfg,
-		searchers:   sm,
-		fetchers:    fm,
+		registry:    provider.NewRegistry(searchers, fetchers),
 		store:       state.NewStore(cfg.Server.StateFile),
 		searchStats: stats.NewTracker(now),
 		fetchStats:  stats.NewTracker(now),
@@ -273,10 +262,10 @@ func (r *Router) Status() StatusReport {
 	var searchNames, fetchNames []string
 	for _, p := range provs {
 		list = append(list, p.Status())
-		if _, ok := r.searchers[p.Name()]; ok {
+		if _, ok := r.registry.Searcher(p.Name()); ok {
 			searchNames = append(searchNames, p.Name())
 		}
-		if _, ok := r.fetchers[p.Name()]; ok {
+		if _, ok := r.registry.Fetcher(p.Name()); ok {
 			fetchNames = append(fetchNames, p.Name())
 		}
 	}
@@ -744,7 +733,7 @@ func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provide
 func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, error) {
 	reqName := strings.ToLower(strings.TrimSpace(requested))
 	if reqName != "" && reqName != "auto" {
-		p, ok := r.searchers[reqName]
+		p, ok := r.registry.Searcher(reqName)
 		if !ok {
 			return nil, fmt.Errorf("unknown search provider %q (available: keenable, tavily)", requested)
 		}
@@ -754,12 +743,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 		return []provider.Searcher{p}, nil
 	}
 
-	base := make([]provider.Searcher, 0, len(r.cfg.Routing.SearchOrder))
-	for _, name := range r.cfg.Routing.SearchOrder {
-		if p, ok := r.searchers[name]; ok && p.Configured() {
-			base = append(base, p)
-		}
-	}
+	base := r.registry.Searchers(r.cfg.Routing.SearchOrder)
 	if len(base) == 0 {
 		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY and/or TAVILY_API_KEY in config.yaml or environment)")
 	}
@@ -769,7 +753,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error) {
 	reqName := strings.ToLower(strings.TrimSpace(requested))
 	if reqName != "" && reqName != "auto" {
-		p, ok := r.fetchers[reqName]
+		p, ok := r.registry.Fetcher(reqName)
 		if !ok {
 			return nil, fmt.Errorf("unknown fetch provider %q (available: keenable, tavily, local)", requested)
 		}
@@ -779,12 +763,7 @@ func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error)
 		return []provider.Fetcher{p}, nil
 	}
 
-	base := make([]provider.Fetcher, 0, len(r.cfg.Routing.FetchOrder))
-	for _, name := range r.cfg.Routing.FetchOrder {
-		if p, ok := r.fetchers[name]; ok && p.Configured() {
-			base = append(base, p)
-		}
-	}
+	base := r.registry.Fetchers(r.cfg.Routing.FetchOrder)
 	if len(base) == 0 {
 		return nil, errors.New("no fetch provider is configured")
 	}
@@ -953,22 +932,7 @@ func (r *Router) providerHeadroom(p provider.Provider) (int, int, float64) {
 }
 
 func (r *Router) allProviders() []provider.Provider {
-	seen := make(map[string]struct{})
-	var out []provider.Provider
-	for _, name := range []string{"keenable", "tavily", "local"} {
-		if s, ok := r.searchers[name]; ok {
-			out = append(out, s)
-			seen[name] = struct{}{}
-			continue
-		}
-		if f, ok := r.fetchers[name]; ok {
-			if _, dup := seen[name]; !dup {
-				out = append(out, f)
-				seen[name] = struct{}{}
-			}
-		}
-	}
-	return out
+	return r.registry.Providers()
 }
 
 func effectiveLatencyMs(s stats.Summary) int64 {
