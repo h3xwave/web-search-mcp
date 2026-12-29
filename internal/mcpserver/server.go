@@ -134,9 +134,8 @@ func New(cfg *config.Config, r *router.Router) *Server {
 		Annotations: readOnlyOpen,
 	}, s.handleWebSearch)
 
-
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
-		Name: "image_search",
+		Name:        "image_search",
 		Description: "Search images with DuckDuckGo and return direct image URLs plus source metadata.",
 		Annotations: readOnlyOpen,
 	}, s.handleImageSearch)
