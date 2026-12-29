@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 // SearchRequest represents a normalized web search request.
 type SearchRequest struct {
+	RequestID      string
 	Query          string
 	Count          int
 	Provider       string // "", "auto", "keenable", "tavily", "zhihu", "zhihu_global"
@@ -26,6 +28,17 @@ type SearchRequest struct {
 	Mode           string // Keenable: "pro", "realtime"
 	NoCache        bool
 	Explain        bool
+}
+
+var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
+
+// RedactAttemptError removes URLs and query-bearing targets from optional provider
+// traces while retaining enough text to diagnose routing failures.
+func RedactAttemptError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return attemptURLPattern.ReplaceAllString(err.Error(), "<url>")
 }
 
 // SearchResult is a single normalized search hit (possibly fused across multiple providers).
@@ -49,6 +62,8 @@ type AttemptTrace struct {
 
 // RoutingTrace explains why a specific provider/strategy ran for a search call.
 type RoutingTrace struct {
+	RequestID      string         `json:"request_id,omitempty"`
+	DeadlineUnixMs int64          `json:"deadline_unix_ms,omitempty"`
 	Policy         string         `json:"policy"`
 	Strategy       string         `json:"strategy"`
 	Intent         string         `json:"intent,omitempty"`
@@ -74,6 +89,7 @@ type SearchResponse struct {
 
 // FetchRequest represents a normalized webpage fetch/extract request.
 type FetchRequest struct {
+	RequestID    string
 	URL          string
 	Provider     string // "", "auto", "keenable", "tavily", "local"
 	Prompt       string // Optional extraction prompt (Keenable prompt / Tavily query)
