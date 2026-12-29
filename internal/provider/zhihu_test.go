@@ -243,10 +243,10 @@ func TestZhihuGlobalSearchFiltersAndQuota(t *testing.T) {
 	defer srv.Close()
 
 	z := NewZhihuGlobal(config.ZhihuConfig{
-		Enabled:       true,
+		Enabled:      true,
 		AccessSecrets: []string{"global-secret-123456"},
-		KeyStrategy:   "ordered",
-		BaseURL:       srv.URL,
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
 		SearchDB:      "realtime",
 	}, srv.Client(), time.Hour)
 	z.now = func() time.Time { return fixedNow }
@@ -312,10 +312,10 @@ func TestZhihuKeyFailoverAndErrorMapping(t *testing.T) {
 	defer srv.Close()
 
 	z := NewZhihu(config.ZhihuConfig{
-		Enabled:       true,
+		Enabled:      true,
 		AccessSecrets: []string{"zhihu-bad-1111", "zhihu-good-2222"},
-		KeyStrategy:   "ordered",
-		BaseURL:       srv.URL,
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
 	}, srv.Client(), time.Hour)
 	resp, err := z.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
 	if err != nil {
@@ -342,10 +342,10 @@ func TestZhihuHTTPErrorAndStatusMapping(t *testing.T) {
 	defer srv.Close()
 
 	z := NewZhihu(config.ZhihuConfig{
-		Enabled:       true,
+		Enabled:      true,
 		AccessSecrets: []string{"zhihu-secret-123456"},
-		KeyStrategy:   "ordered",
-		BaseURL:       srv.URL,
+		KeyStrategy:  "ordered",
+		BaseURL:      srv.URL,
 	}, srv.Client(), time.Hour)
 	_, err := z.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
 	var apiErr *APIError
@@ -486,10 +486,10 @@ func TestZhihuSearchRejectsMissingData(t *testing.T) {
 			defer srv.Close()
 
 			z := NewZhihu(config.ZhihuConfig{
-				Enabled:       true,
-				AccessSecret:  "zhihu-secret-123456",
-				KeyStrategy:   "ordered",
-				BaseURL:       srv.URL,
+				Enabled:      true,
+				AccessSecret: "zhihu-secret-123456",
+				KeyStrategy:  "ordered",
+				BaseURL:      srv.URL,
 			}, srv.Client(), time.Hour)
 
 			_, err := z.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
