@@ -366,7 +366,6 @@ func TestRouterSharedCacheByteBudgetEvictsOldest(t *testing.T) {
 	}
 }
 
-
 func TestSearchContextSizeTruncatesLocalSnippetBudget(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.StateFile = ""
