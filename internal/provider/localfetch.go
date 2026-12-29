@@ -28,6 +28,8 @@ type LocalFetcher struct {
 	enabled bool
 }
 
+var _ Fetcher = (*LocalFetcher)(nil)
+
 // NewLocalFetcher builds a local fallback fetcher.
 func NewLocalFetcher(fetchCfg config.FetchConfig, proxyMode string, timeout time.Duration) *LocalFetcher {
 	return &LocalFetcher{
