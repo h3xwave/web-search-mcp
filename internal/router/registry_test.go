@@ -32,3 +32,23 @@ func TestRouterUsesRegisteredProviderNamesInErrors(t *testing.T) {
 		t.Fatalf("custom fetch provider was not resolvable: chain=%v err=%v", fetchChain, err)
 	}
 }
+
+func TestDefaultSearchOrderUsesZhihuGlobalAndExplicitZhihuSite(t *testing.T) {
+	cfg := config.Default()
+	site := &stubProvider{name: "zhihu", configured: true}
+	global := &stubProvider{name: "zhihu_global", configured: true}
+	r := NewWithProviders(cfg, []provider.Searcher{site, global}, nil)
+
+	chain, err := r.resolveSearchChain("")
+	if err != nil {
+		t.Fatalf("resolve default chain: %v", err)
+	}
+	if len(chain) != 1 || chain[0].Name() != "zhihu_global" {
+		t.Fatalf("default chain = %v, want only zhihu_global (site search stays opt-in to avoid surprise cost)", chain)
+	}
+
+	siteChain, err := r.resolveSearchChain("zhihu")
+	if err != nil || len(siteChain) != 1 || siteChain[0].Name() != "zhihu" {
+		t.Fatalf("explicit zhihu site provider chain=%v err=%v", siteChain, err)
+	}
+}

@@ -2,6 +2,7 @@
 # You can also leave api_keys empty and pass comma-separated keys via environment variables:
 #   KEENABLE_API_KEY="keen_key1,keen_key2"
 #   TAVILY_API_KEY="tvly-key1,tvly-key2,tvly-key3"
+#   ZHIHU_ACCESS_SECRET="your_access_secret"
 
 server:
   transport: stdio             # stdio | http
@@ -24,6 +25,8 @@ routing:
   search_order:
     - keenable
     - tavily
+    - zhihu_global
+    # - zhihu              # optional Zhihu in-site search (20 yuan / 1k calls vs 5 for zhihu_global)
   fetch_order:
     - keenable
     - tavily
@@ -57,7 +60,7 @@ fetch:
   local_user_agent: "web-search-mcp/0.2 (+https://github.com/h3xwave/web-search-mcp)"
 
 providers:
-  quota_refresh_interval: 15m  # periodic live quota sync (Tavily GET /usage & Keenable GET /v1/billing)
+  quota_refresh_interval: 15m  # periodic live quota sync (Tavily /usage, Keenable /v1/billing, Zhihu /api/v1/quota)
   cooldown_max: 60m            # cap for exponential backoff cooldown on repeated key failures
 
   keenable:
@@ -85,3 +88,15 @@ providers:
     base_url: https://api.tavily.com
     search_depth: auto         # auto | basic | fast | ultra-fast | advanced
     extract_depth: basic       # basic | advanced
+
+  zhihu:
+    enabled: true
+    # Access Secret from https://developer.zhihu.com/profile
+    access_secret: ""
+    # Multiple Access Secrets can be set here (or use "api_keys" as an alias):
+    # access_secrets:
+    #   - "your_access_secret_1"
+    #   - "your_access_secret_2"
+    key_strategy: smart        # smart | least_used | round_robin | ordered
+    base_url: https://developer.zhihu.com
+    search_db: all             # global_search only: all | realtime | static

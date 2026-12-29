@@ -144,3 +144,28 @@ func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
 		t.Fatalf("HTTP 400 should keep key healthy, got %s", snap[0].State)
 	}
 }
+
+func TestSoftQuotaAtLimitDoesNotExhaustKey(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("zhihu", []string{"zhihu-secret-123456"}, StrategyOrdered, func() time.Time { return now })
+
+	pool.UpdateQuota(0, QuotaInfo{Used: 100, Limit: 100, QuotaKnown: true, Soft: true, SyncedAt: now})
+	snap := pool.Snapshot()[0]
+	if snap.State == "exhausted" {
+		t.Fatalf("soft daily-free quota must not hard-exhaust the key: %+v", snap)
+	}
+	if !snap.QuotaKnown || !snap.QuotaSoft || snap.QuotaRemaining != 0 || snap.QuotaLimit != 100 {
+		t.Fatalf("unexpected soft quota snapshot: %+v", snap)
+	}
+	order, err := pool.PickOrder()
+	if err != nil || len(order) != 1 {
+		t.Fatalf("soft-quota key should still be pickable, got %+v err=%v", order, err)
+	}
+
+	// Export/import must preserve soft semantics across restarts.
+	restored := NewWithClock("zhihu", []string{"zhihu-secret-123456"}, StrategyOrdered, func() time.Time { return now })
+	restored.ImportState(pool.ExportState())
+	if got := restored.Snapshot()[0]; !got.QuotaSoft || got.State == "exhausted" {
+		t.Fatalf("soft quota flag lost after import: %+v", got)
+	}
+}

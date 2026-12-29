@@ -61,6 +61,7 @@ type ProvidersConfig struct {
 	CooldownMax          time.Duration  `yaml:"cooldown_max"`
 	Keenable             KeenableConfig `yaml:"keenable"`
 	Tavily               TavilyConfig   `yaml:"tavily"`
+	Zhihu                ZhihuConfig    `yaml:"zhihu"`
 }
 
 type KeenableConfig struct {
@@ -82,6 +83,29 @@ type TavilyConfig struct {
 	ExtractDepth string   `yaml:"extract_depth"`
 }
 
+// ZhihuConfig configures the Zhihu open platform providers ("zhihu" site search and
+// "zhihu_global" web-wide search). Access Secret values are sent as Bearer tokens.
+type ZhihuConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	AccessSecret  string   `yaml:"access_secret"`
+	AccessSecrets []string `yaml:"access_secrets"`
+	APIKeys       []string `yaml:"api_keys"` // alias for access_secrets, kept for consistency with other providers
+	KeyStrategy   string   `yaml:"key_strategy"`
+	BaseURL       string   `yaml:"base_url"`
+	SearchDB      string   `yaml:"search_db"`
+}
+
+// Secrets returns all configured Access Secrets in a stable, deduplicated order.
+func (c ZhihuConfig) Secrets() []string {
+	secrets := make([]string, 0, len(c.AccessSecrets)+len(c.APIKeys)+1)
+	secrets = append(secrets, c.AccessSecrets...)
+	secrets = append(secrets, c.APIKeys...)
+	if s := strings.TrimSpace(c.AccessSecret); s != "" {
+		secrets = append(secrets, s)
+	}
+	return dedupeKeys(secrets)
+}
+
 // Default returns a Config populated with safe, production-ready defaults.
 func Default() *Config {
 	return &Config{
@@ -97,7 +121,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily"},
+			SearchOrder:        []string{"keenable", "tavily", "zhihu_global"},
 			FetchOrder:         []string{"keenable", "tavily", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -133,6 +157,12 @@ func Default() *Config {
 				BaseURL:      "https://api.tavily.com",
 				SearchDepth:  "auto",
 				ExtractDepth: "basic",
+			},
+			Zhihu: ZhihuConfig{
+				Enabled:     true,
+				KeyStrategy: "smart",
+				BaseURL:     "https://developer.zhihu.com",
+				SearchDB:    "all",
 			},
 		},
 	}
@@ -194,6 +224,20 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("TAVILY_KEY_STRATEGY")); v != "" {
 		cfg.Providers.Tavily.KeyStrategy = v
+	}
+	if v := firstEnv("ZHIHU_ACCESS_SECRETS", "ZHIHU_ACCESS_SECRET", "ZHIHU_API_KEYS", "ZHIHU_API_KEY"); v != "" {
+		cfg.Providers.Zhihu.AccessSecrets = SplitKeys(v)
+		cfg.Providers.Zhihu.AccessSecret = ""
+		cfg.Providers.Zhihu.APIKeys = nil
+	}
+	if v := strings.TrimSpace(os.Getenv("ZHIHU_BASE_URL")); v != "" {
+		cfg.Providers.Zhihu.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ZHIHU_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Zhihu.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("ZHIHU_SEARCH_DB")); v != "" {
+		cfg.Providers.Zhihu.SearchDB = v
 	}
 	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
 		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
@@ -337,6 +381,19 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.Tavily.ExtractDepth == "" {
 		cfg.Providers.Tavily.ExtractDepth = "basic"
 	}
+
+	cfg.Providers.Zhihu.AccessSecrets = cfg.Providers.Zhihu.Secrets()
+	cfg.Providers.Zhihu.AccessSecret = ""
+	cfg.Providers.Zhihu.APIKeys = nil
+	cfg.Providers.Zhihu.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Zhihu.BaseURL), "/")
+	if cfg.Providers.Zhihu.BaseURL == "" {
+		cfg.Providers.Zhihu.BaseURL = "https://developer.zhihu.com"
+	}
+	cfg.Providers.Zhihu.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Zhihu.KeyStrategy)
+	cfg.Providers.Zhihu.SearchDB = strings.ToLower(strings.TrimSpace(cfg.Providers.Zhihu.SearchDB))
+	if cfg.Providers.Zhihu.SearchDB == "" {
+		cfg.Providers.Zhihu.SearchDB = "all"
+	}
 }
 
 // Validate verifies enum fields and basic invariants.
@@ -372,9 +429,16 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid providers.tavily.extract_depth %q (want basic or advanced)", c.Providers.Tavily.ExtractDepth))
 	}
+	switch c.Providers.Zhihu.SearchDB {
+	case "all", "realtime", "static":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.zhihu.search_db %q (want all, realtime, or static)", c.Providers.Zhihu.SearchDB))
+	}
 	for _, p := range c.Routing.SearchOrder {
-		if p != "keenable" && p != "tavily" {
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q", p))
+		switch p {
+		case "keenable", "tavily", "zhihu_global", "zhihu":
+		default:
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {

@@ -28,9 +28,12 @@ const (
 
 // QuotaInfo represents live-synced quota/balance telemetry for a single key.
 type QuotaInfo struct {
-	Used         int64
-	Limit        int64
-	QuotaKnown   bool
+	Used       int64
+	Limit      int64
+	QuotaKnown bool
+	// Soft marks a daily free allowance where reaching the limit does not
+	// necessarily mean the key is unusable (paid overage may still be available).
+	Soft         bool
 	BalanceUSD   float64
 	BalanceKnown bool
 	Plan         string
@@ -60,6 +63,7 @@ type KeyStatus struct {
 	QuotaLimit          int64   `json:"quota_limit,omitempty"`
 	QuotaRemaining      int64   `json:"quota_remaining,omitempty"`
 	QuotaKnown          bool    `json:"quota_known,omitempty"`
+	QuotaSoft           bool    `json:"quota_soft,omitempty"`
 	BalanceUSD          float64 `json:"balance_usd,omitempty"`
 	BalanceKnown        bool    `json:"balance_known,omitempty"`
 	Plan                string  `json:"plan,omitempty"`
@@ -98,6 +102,7 @@ type slot struct {
 	quotaUsed           int64
 	quotaLimit          int64
 	quotaKnown          bool
+	quotaSoft           bool
 	balanceUSD          float64
 	balanceKnown        bool
 	plan                string
@@ -501,6 +506,7 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 		s.quotaKnown = true
 		s.quotaUsed = q.Used
 		s.quotaLimit = q.Limit
+		s.quotaSoft = q.Soft
 	}
 	if q.BalanceKnown {
 		s.balanceKnown = true
@@ -539,6 +545,7 @@ func (p *Pool) Snapshot() []KeyStatus {
 			QuotaUsed:           s.quotaUsed,
 			QuotaLimit:          s.quotaLimit,
 			QuotaKnown:          s.quotaKnown,
+			QuotaSoft:           s.quotaSoft,
 			BalanceUSD:          math.Round(s.balanceUSD*10000) / 10000,
 			BalanceKnown:        s.balanceKnown,
 			Plan:                s.plan,
@@ -589,6 +596,7 @@ func (p *Pool) ExportState() map[string]state.KeySnapshot {
 			QuotaUsed:           s.quotaUsed,
 			QuotaLimit:          s.quotaLimit,
 			QuotaKnown:          s.quotaKnown,
+			QuotaSoft:           s.quotaSoft,
 			BalanceUSD:          s.balanceUSD,
 			BalanceKnown:        s.balanceKnown,
 			Plan:                s.plan,
@@ -626,6 +634,7 @@ func (p *Pool) ImportState(saved map[string]state.KeySnapshot) {
 		s.quotaUsed = snap.QuotaUsed
 		s.quotaLimit = snap.QuotaLimit
 		s.quotaKnown = snap.QuotaKnown
+		s.quotaSoft = snap.QuotaSoft
 		s.balanceUSD = snap.BalanceUSD
 		s.balanceKnown = snap.BalanceKnown
 		s.plan = snap.Plan
@@ -678,7 +687,7 @@ func slotQuotaHeadroom(s *slot) float64 {
 }
 
 func isExhausted(s *slot) bool {
-	if s.quotaKnown && s.quotaLimit > 0 && s.quotaUsed >= s.quotaLimit {
+	if s.quotaKnown && !s.quotaSoft && s.quotaLimit > 0 && s.quotaUsed >= s.quotaLimit {
 		return true
 	}
 	if s.balanceKnown && s.balanceUSD <= 0 {
