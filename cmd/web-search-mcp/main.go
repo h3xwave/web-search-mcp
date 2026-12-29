@@ -18,6 +18,12 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	// Never write logs to stdout: stdout is reserved for MCP stdio JSON-RPC framing.
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.LstdFlags)
@@ -39,12 +45,12 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("%s %s\n", mcpserver.ServerName, mcpserver.ServerVersion)
-		return
+		return nil
 	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		log.Fatalf("load config failed: %v", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 
 	if v := strings.ToLower(strings.TrimSpace(*transport)); v != "" {
@@ -76,11 +82,15 @@ func main() {
 		}
 	}
 	if err := cfg.Validate(); err != nil {
-		log.Fatalf("invalid configuration: %v", err)
+		return fmt.Errorf("invalid configuration: %w", err)
 	}
 
 	r := router.New(cfg)
-	defer func() { _ = r.Close() }()
+	defer func() {
+		if err := r.Close(); err != nil {
+			log.Printf("close router: %v", err)
+		}
+	}()
 
 	if *checkOnly {
 		var syncErrs map[string]string
@@ -95,8 +105,10 @@ func main() {
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(status)
-		return
+		if err := enc.Encode(status); err != nil {
+			return fmt.Errorf("encode status: %w", err)
+		}
+		return nil
 	}
 
 	srv := mcpserver.New(cfg, r)
@@ -109,16 +121,17 @@ func main() {
 	switch cfg.Server.Transport {
 	case "stdio":
 		if err := srv.RunStdio(ctx); err != nil {
-			log.Fatalf("stdio server error: %v", err)
+			return fmt.Errorf("stdio server: %w", err)
 		}
 	case "http":
 		log.Printf("%s %s listening on http://%s%s (health: http://%s/healthz, policy: %s, strategy: %s, proxy: %s)",
 			mcpserver.ServerName, mcpserver.ServerVersion, cfg.Server.Addr, cfg.Server.Path, cfg.Server.Addr,
 			cfg.Routing.Policy, cfg.Routing.SearchStrategy, cfg.Network.Proxy)
 		if err := srv.ListenAndServeHTTP(ctx); err != nil {
-			log.Fatalf("http server error: %v", err)
+			return fmt.Errorf("http server: %w", err)
 		}
 	default:
-		log.Fatalf("unsupported transport: %q", cfg.Server.Transport)
+		return fmt.Errorf("unsupported transport: %q", cfg.Server.Transport)
 	}
+	return nil
 }

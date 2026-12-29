@@ -25,6 +25,13 @@ type Keenable struct {
 	client *http.Client
 }
 
+var (
+	_ Searcher    = (*Keenable)(nil)
+	_ Fetcher     = (*Keenable)(nil)
+	_ PoolAware   = (*Keenable)(nil)
+	_ QuotaSyncer = (*Keenable)(nil)
+)
+
 // NewKeenable constructs a Keenable provider with its own multi-key rotation pool.
 func NewKeenable(cfg config.KeenableConfig, client *http.Client) *Keenable {
 	return NewKeenableWithCooldown(cfg, client, 60*time.Minute)

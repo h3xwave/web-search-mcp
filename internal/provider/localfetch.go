@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	readability "codeberg.org/readeck/go-readability/v2"
+	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
@@ -27,6 +27,8 @@ type LocalFetcher struct {
 	client  *http.Client
 	enabled bool
 }
+
+var _ Fetcher = (*LocalFetcher)(nil)
 
 // NewLocalFetcher builds a local fallback fetcher.
 func NewLocalFetcher(fetchCfg config.FetchConfig, proxyMode string, timeout time.Duration) *LocalFetcher {
