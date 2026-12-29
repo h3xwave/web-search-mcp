@@ -46,7 +46,7 @@ type Router struct {
 	cacheMu     sync.Mutex
 	fetchCache  map[string]fetchCacheEntry
 	searchCache map[string]searchCacheEntry
-	cacheBytes   int64
+	cacheBytes  int64
 
 	saveMu    sync.Mutex
 	saveTimer *time.Timer
@@ -1064,10 +1064,10 @@ func (r *Router) removeExpiredCachesLocked() {
 
 func (r *Router) evictOldestCacheLocked() bool {
 	var (
-		kind string
+		kind      string
 		searchKey string
-		fetchKey string
-		oldest time.Time
+		fetchKey  string
+		oldest    time.Time
 	)
 	for key, ent := range r.searchCache {
 		if kind == "" || ent.expiresAt.Before(oldest) {
