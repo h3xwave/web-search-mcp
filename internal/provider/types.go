@@ -15,7 +15,7 @@ import (
 
 // SearchRequest represents a normalized web search request.
 type SearchRequest struct {
-	RequestID       string
+	RequestID      string
 	Query          string
 	Count          int
 	Provider       string // "", "auto", "keenable", "tavily"
