@@ -29,10 +29,6 @@ jobs:
           if [[ -n "$files" ]]; then
             echo "The following Go files are not gofmt-formatted:"
             echo "$files"
-            for file in $files; do
-              echo "--- gofmt diff: $file"
-              gofmt -d "$file"
-            done
             exit 1
           fi
 
