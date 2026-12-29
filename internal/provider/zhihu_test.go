@@ -470,3 +470,37 @@ func TestZhihuGlobalRejectsZhihuHostFilter(t *testing.T) {
 		t.Fatalf("global endpoint was called for unsupported host filter")
 	}
 }
+
+
+func TestZhihuSearchRejectsMissingData(t *testing.T) {
+	payloads := []string{
+		`{}`,
+		`{"Code":0}`,
+		`{"Code":0,"Data":null}`,
+	}
+	for _, payload := range payloads {
+		t.Run(payload, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(payload))
+			}))
+			defer srv.Close()
+
+			z := NewZhihu(config.ZhihuConfig{
+				Enabled:       true,
+				AccessSecret:  "zhihu-secret-123456",
+				KeyStrategy:   "ordered",
+				BaseURL:       srv.URL,
+			}, srv.Client(), time.Hour)
+
+			_, err := z.Search(context.Background(), SearchRequest{Query: "q", Count: 1})
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected APIError, got %T: %v", err, err)
+			}
+			if apiErr.StatusCode != http.StatusBadGateway || !strings.Contains(apiErr.Message, "missing Data") {
+				t.Fatalf("unexpected error: %+v", apiErr)
+			}
+		})
+	}
+}

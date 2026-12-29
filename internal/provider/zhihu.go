@@ -224,7 +224,7 @@ func (z *Zhihu) fetchQuota(ctx context.Context, accessSecret string) (keypool.Qu
 type zhihuSearchResponse struct {
 	Code    int    `json:"Code"`
 	Message string `json:"Message"`
-	Data    struct {
+	Data    *struct {
 		HasMore      bool              `json:"HasMore"`
 		SearchHashID string            `json:"SearchHashId"`
 		EmptyReason  string            `json:"EmptyReason"`
@@ -303,6 +303,13 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 	}
 	if parsed.Code != 0 {
 		return nil, zhihuAPIError(z.Name(), parsed.Code, parsed.Message)
+	}
+	if parsed.Data == nil {
+		return nil, &APIError{
+			Provider:   z.Name(),
+			StatusCode: http.StatusBadGateway,
+			Message:    "search response missing Data",
+		}
 	}
 
 	results := make([]SearchResult, 0, len(parsed.Data.Items))
