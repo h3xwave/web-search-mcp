@@ -245,7 +245,6 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 	return textResult(formatSearchResponse(resp, in.Explain)), nil, nil
 }
 
-
 func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, in imageSearchInput) (*mcp.CallToolResult, any, error) {
 	ctx, _ = requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
