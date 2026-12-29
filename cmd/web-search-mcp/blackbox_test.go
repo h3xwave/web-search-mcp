@@ -17,6 +17,12 @@ import (
 	"time"
 )
 
+const (
+	blackBoxBuildTimeout   = 2 * time.Minute
+	blackBoxProcessTimeout = 45 * time.Second
+	blackBoxHTTPTimeout    = 5 * time.Second
+)
+
 func TestBlackBoxHTTPServerWithMockProvider(t *testing.T) {
 	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/search" {
@@ -44,30 +50,58 @@ func TestBlackBoxHTTPServerWithMockProvider(t *testing.T) {
 	addr := freeTCPAddress(t)
 	configPath := writeBlackBoxConfig(t, addr, mockProvider.URL)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	binaryPath := filepath.Join(t.TempDir(), "web-search-mcp-smoke")
-	build := exec.Command("go", "build", "-o", binaryPath, ".")
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), blackBoxBuildTimeout)
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", binaryPath, ".")
 	buildOutput, err := build.CombinedOutput()
+	cancelBuild()
 	if err != nil {
+		if buildCtx.Err() == context.DeadlineExceeded {
+			t.Fatalf("build server timed out after %s: %v\\n%s", blackBoxBuildTimeout, err, buildOutput)
+		}
 		t.Fatalf("build server: %v\\n%s", err, buildOutput)
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, binaryPath, "--config", configPath)
+	processCtx, cancelProcess := context.WithTimeout(context.Background(), blackBoxProcessTimeout)
+	cmd := exec.CommandContext(processCtx, binaryPath, "--config", configPath)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		cancelProcess()
 		t.Fatalf("start server: %v", err)
 	}
+	processDone := make(chan error, 1)
+	go func() {
+		processDone <- cmd.Wait()
+	}()
 	t.Cleanup(func() {
-		cancel()
-		_ = cmd.Wait()
+		cancelProcess()
+		select {
+		case <-processDone:
+		case <-time.After(5 * time.Second):
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-processDone:
+			case <-time.After(time.Second):
+			}
+		}
 	})
 
 	baseURL := "http://" + addr
 	waitForHealth(t, baseURL+"/healthz")
+
+	unauthorizedStatus, _ := callMCPStatus(t, baseURL+"/mcp", "wrong-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      0,
+		"method":  "tools/list",
+		"params":  map[string]any{},
+	})
+	if unauthorizedStatus != http.StatusUnauthorized {
+		t.Fatalf("expected invalid Bearer token to return %d, got %d", http.StatusUnauthorized, unauthorizedStatus)
+	}
 
 	listBody := callMCP(t, baseURL+"/mcp", "smoke-token", map[string]any{
 		"jsonrpc": "2.0",
@@ -176,6 +210,19 @@ func waitForHealth(t *testing.T, url string) {
 
 func callMCP(t *testing.T, url, token string, request map[string]any) map[string]any {
 	t.Helper()
+	status, body := callMCPStatus(t, url, token, request)
+	if status != http.StatusOK {
+		t.Fatalf("MCP status %d: %s", status, body)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode MCP response: %v; body=%s", err, body)
+	}
+	return decoded
+}
+
+func callMCPStatus(t *testing.T, url, token string, request map[string]any) (int, []byte) {
+	t.Helper()
 	raw, err := json.Marshal(request)
 	if err != nil {
 		t.Fatalf("marshal MCP request: %v", err)
@@ -188,21 +235,15 @@ func callMCP(t *testing.T, url, token string, request map[string]any) map[string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: blackBoxHTTPTimeout}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("call MCP: %v", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		t.Fatalf("read MCP response: %v", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("MCP status %d: %s", resp.StatusCode, body)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		t.Fatalf("decode MCP response: %v; body=%s", err, body)
-	}
-	return decoded
+	return resp.StatusCode, body
 }
