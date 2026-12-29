@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -39,5 +40,26 @@ func TestRegistrySeparatesCapabilitiesAndPreservesOrder(t *testing.T) {
 	providers := registry.Providers()
 	if len(providers) != 2 || providers[0].Name() != "shared" || providers[1].Name() != "local" {
 		t.Fatalf("unexpected provider order: %+v", providers)
+	}
+}
+
+func TestRegistryCapabilityNamesPreserveRegistrationOrder(t *testing.T) {
+	registry := NewRegistry(
+		[]Searcher{registryTestProvider{name: "custom-search"}, registryTestProvider{name: "shared"}},
+		[]Fetcher{registryTestProvider{name: "shared"}, registryTestProvider{name: "custom-fetch"}},
+	)
+
+	searchNames := registry.SearcherNames()
+	if got, want := strings.Join(searchNames, ","), "custom-search,shared"; got != want {
+		t.Fatalf("unexpected search capability names: got %q want %q", got, want)
+	}
+	fetchNames := registry.FetcherNames()
+	if got, want := strings.Join(fetchNames, ","), "shared,custom-fetch"; got != want {
+		t.Fatalf("unexpected fetch capability names: got %q want %q", got, want)
+	}
+
+	searchNames[0] = "mutated"
+	if got := registry.SearcherNames()[0]; got != "custom-search" {
+		t.Fatalf("registry capability names leaked internal slice: %q", got)
 	}
 }
