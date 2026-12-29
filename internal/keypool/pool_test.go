@@ -148,8 +148,11 @@ func TestOrderedStrategyAndNonRetryable400(t *testing.T) {
 
 func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
 	pool := NewWithOptions("test", []string{"key-a", "key-b", "key-c"}, "smart", time.Minute, time.Now)
+	const total = 32
+	const wantFailures = total / 3
+	const wantSuccesses = total - wantFailures
 	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
+	for i := 0; i < total; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -164,7 +167,9 @@ func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
 			}
 			first := candidates[0]
 			if i%3 == 0 {
-				pool.RecordFailure(first.Index, 400, 0, "request rejected")
+				if retryable := pool.RecordFailure(first.Index, http.StatusBadRequest, 0, "request rejected"); retryable {
+					t.Errorf("400 request error must not be retryable")
+				}
 			} else {
 				pool.RecordSuccess(first.Index, time.Millisecond)
 			}
@@ -174,7 +179,58 @@ func TestPoolConcurrentPickRecordAndStateExport(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if got := len(pool.Snapshot()); got != 3 {
-		t.Fatalf("expected three key snapshots after concurrent use, got %d", got)
+
+	snapshot := pool.Snapshot()
+	if len(snapshot) != 3 {
+		t.Fatalf("expected three key snapshots after concurrent use, got %d", len(snapshot))
+	}
+	var successes, failures int64
+	for _, got := range snapshot {
+		successes += got.Successes
+		failures += got.Failures
+	}
+	if successes != wantSuccesses || failures != wantFailures {
+		t.Fatalf("concurrent counters = successes:%d failures:%d, want successes:%d failures:%d", successes, failures, wantSuccesses, wantFailures)
+	}
+
+	exported := pool.ExportState()
+	var exportedSuccesses, exportedFailures int64
+	for _, got := range exported {
+		exportedSuccesses += got.Successes
+		exportedFailures += got.Failures
+	}
+	if exportedSuccesses != successes || exportedFailures != failures {
+		t.Fatalf("exported counters = successes:%d failures:%d, want snapshot successes:%d failures:%d", exportedSuccesses, exportedFailures, successes, failures)
+	}
+}
+
+func TestHalfOpenLeaseReleaseAndCancel(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("test", []string{"key-a"}, StrategyRoundRobin, func() time.Time { return now })
+
+	if retryable := pool.RecordFailure(0, http.StatusInternalServerError, 0, "temporary failure"); !retryable {
+		t.Fatal("500 failure must be retryable")
+	}
+	now = now.Add(40 * time.Second)
+
+	first, err := pool.PickOrder()
+	if err != nil || len(first) != 1 || !first[0].HalfOpen {
+		t.Fatalf("expected first half-open probe, got %+v err=%v", first, err)
+	}
+	pool.ReleaseUnused(first, 0)
+
+	second, err := pool.PickOrder()
+	if err != nil || len(second) != 1 || !second[0].HalfOpen {
+		t.Fatalf("ReleaseUnused did not release half-open lease: %+v err=%v", second, err)
+	}
+	pool.CancelAttempt(second[0].Index)
+
+	third, err := pool.PickOrder()
+	if err != nil || len(third) != 1 || !third[0].HalfOpen {
+		t.Fatalf("CancelAttempt did not release half-open lease: %+v err=%v", third, err)
+	}
+	pool.RecordSuccess(third[0].Index, time.Millisecond)
+	if got := pool.Snapshot()[0].State; got != "healthy" {
+		t.Fatalf("successful half-open probe left key in state %q", got)
 	}
 }
