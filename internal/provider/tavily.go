@@ -145,12 +145,12 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewTransportError("tavily", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, NewTransportError("tavily", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return keypool.QuotaInfo{}, &APIError{
@@ -161,7 +161,7 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 	}
 	var parsed tavilyUsageResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return keypool.QuotaInfo{}, err
+		return keypool.QuotaInfo{}, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode usage response: " + err.Error(), Cause: err}
 	}
 
 	used := parsed.Account.PlanUsage
@@ -331,7 +331,7 @@ func (t *Tavily) doSearch(ctx context.Context, apiKey, keyHint string, body tavi
 	}
 	var parsed tavilySearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("tavily decode search response: %w", err)
+		return nil, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode search response: " + err.Error(), Cause: err}
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
@@ -360,7 +360,7 @@ func (t *Tavily) doExtract(ctx context.Context, apiKey, keyHint, targetURL strin
 	}
 	var parsed tavilyExtractResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("tavily decode extract response: %w", err)
+		return nil, &APIError{Provider: "tavily", Scope: ErrorScopeProvider, Message: "decode extract response: " + err.Error(), Cause: err}
 	}
 	if len(parsed.Results) == 0 {
 		msg := "no extracted content returned"
@@ -395,11 +395,11 @@ func (t *Tavily) doExtract(ctx context.Context, apiKey, keyHint, targetURL strin
 func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload any) ([]byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("tavily marshal body: %w", err)
+		return nil, NewRequestError("tavily", "marshal request body: "+err.Error())
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return nil, err
+		return nil, NewRequestError("tavily", "create request: "+err.Error())
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -407,13 +407,13 @@ func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 
 	resp, err := t.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, NewTransportError("tavily", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, NewTransportError("tavily", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return raw, nil
