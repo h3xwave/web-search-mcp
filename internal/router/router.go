@@ -30,6 +30,9 @@ type Router struct {
 	registry *provider.Registry
 	store    *state.Store
 
+	searchCoordinator *SearchCoordinator
+	fetchCoordinator  *FetchCoordinator
+
 	searchStats *stats.Tracker
 	fetchStats  *stats.Tracker
 
@@ -46,6 +49,7 @@ type Router struct {
 	cacheMu     sync.Mutex
 	fetchCache  map[string]fetchCacheEntry
 	searchCache map[string]searchCacheEntry
+	cacheBytes  int64
 
 	saveMu    sync.Mutex
 	saveTimer *time.Timer
@@ -56,11 +60,13 @@ type Router struct {
 type fetchCacheEntry struct {
 	resp      provider.FetchResponse
 	expiresAt time.Time
+	sizeBytes int64
 }
 
 type searchCacheEntry struct {
 	resp      provider.SearchResponse
 	expiresAt time.Time
+	sizeBytes int64
 }
 
 // New constructs a Router using the given Config, real HTTP clients, and optional state persistence.
@@ -68,6 +74,8 @@ func New(cfg *config.Config) *Router {
 	apiClient := netutil.NewAPIClient(cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 	keenable := provider.NewKeenableWithCooldown(cfg.Providers.Keenable, apiClient, cfg.Providers.CooldownMax)
 	tavily := provider.NewTavilyWithCooldown(cfg.Providers.Tavily, apiClient, cfg.Providers.CooldownMax)
+	zhihu := provider.NewZhihu(cfg.Providers.Zhihu, apiClient, cfg.Providers.CooldownMax)
+	zhihuGlobal := provider.NewZhihuGlobal(cfg.Providers.Zhihu, apiClient, cfg.Providers.CooldownMax)
 	exa := provider.NewExa(cfg.Providers.Exa, apiClient, cfg.Providers.CooldownMax)
 	you := provider.NewYou(cfg.Providers.You, apiClient, cfg.Providers.CooldownMax)
 	duck := provider.NewDuck(cfg.Providers.Duck, apiClient)
@@ -75,7 +83,7 @@ func New(cfg *config.Config) *Router {
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, exa, you, duck},
+		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, exa, you, duck},
 		[]provider.Fetcher{keenable, tavily, local},
 	)
 }
@@ -100,6 +108,9 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 		searchCache: make(map[string]searchCacheEntry),
 		now:         now,
 	}
+
+	r.searchCoordinator = &SearchCoordinator{router: r}
+	r.fetchCoordinator = &FetchCoordinator{router: r}
 
 	r.loadState()
 
@@ -252,6 +263,8 @@ type StatusReport struct {
 	FetchCache     int                       `json:"fetch_cache_entries"`
 	SearchCacheHit int64                     `json:"search_cache_hits"`
 	FetchCacheHit  int64                     `json:"fetch_cache_hits"`
+	CacheBytes     int64                     `json:"cache_bytes"`
+	CacheBudget    int64                     `json:"cache_budget_bytes"`
 	CoalescedHits  int64                     `json:"singleflight_coalesced_hits"`
 	SearchStats24h map[string]stats.Summary  `json:"search_stats_24h"`
 	FetchStats24h  map[string]stats.Summary  `json:"fetch_stats_24h"`
@@ -276,6 +289,7 @@ func (r *Router) Status() StatusReport {
 	r.cacheMu.Lock()
 	scCount := len(r.searchCache)
 	fcCount := len(r.fetchCache)
+	cacheBytes := r.cacheBytes
 	r.cacheMu.Unlock()
 
 	return StatusReport{
@@ -290,6 +304,8 @@ func (r *Router) Status() StatusReport {
 		FetchCache:     fcCount,
 		SearchCacheHit: r.searchCacheHit.Load(),
 		FetchCacheHit:  r.fetchCacheHit.Load(),
+		CacheBytes:     cacheBytes,
+		CacheBudget:    r.cfg.Routing.CacheMaxBytes,
 		CoalescedHits:  r.coalescedCount.Load(),
 		SearchStats24h: r.searchStats.AllSummaries(searchNames),
 		FetchStats24h:  r.fetchStats.AllSummaries(fetchNames),
@@ -299,7 +315,17 @@ func (r *Router) Status() StatusReport {
 
 // Search executes a web search with bilingual query hint parsing, short-TTL caching,
 // singleflight deduplication, policy-based provider ranking, and single/hedged/fused execution.
+// Search delegates to the dedicated search coordinator.
 func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+	return r.searchCoordinator.Search(ctx, req)
+}
+
+// Fetch delegates to the dedicated fetch coordinator.
+func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+	return r.fetchCoordinator.Fetch(ctx, req)
+}
+
+func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
 	if req.Query == "" {
 		return nil, errors.New("query is required")
@@ -366,6 +392,8 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 		}
 
 		trace := &provider.RoutingTrace{
+			RequestID:      req.RequestID,
+			DeadlineUnixMs: deadlineUnixMs(ctx),
 			Policy:         r.cfg.Routing.Policy,
 			Strategy:       strategy,
 			Intent:         string(hints.Intent),
@@ -403,6 +431,13 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 		}
 	}
 	return &out, nil
+}
+
+func deadlineUnixMs(ctx context.Context) int64 {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline.UnixMilli()
+	}
+	return 0
 }
 
 func (r *Router) resolveStrategy(override string, intent query.Intent, explicitProvider string) string {
@@ -446,7 +481,7 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 		}
 		errMsg := "nil response"
 		if err != nil {
-			errMsg = err.Error()
+			errMsg = provider.RedactAttemptError(err)
 		}
 		trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 			Provider:  p.Name(),
@@ -519,7 +554,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 			}
 			errMsg := "nil response"
 			if res.err != nil {
-				errMsg = res.err.Error()
+				errMsg = provider.RedactAttemptError(res.err)
 			}
 			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 				Provider:  res.name,
@@ -630,7 +665,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 				}
 				errMsg := "nil response"
 				if res.err != nil {
-					errMsg = res.err.Error()
+					errMsg = provider.RedactAttemptError(res.err)
 				}
 				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 					Provider:  res.name,
@@ -664,7 +699,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 
 // Fetch retrieves clean Markdown/text for a URL via policy-ranked providers with SSRF guard,
 // singleflight deduplication, and TTL caching.
-func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 	req.URL = strings.TrimSpace(req.URL)
 	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, false); err != nil {
 		return nil, err
@@ -748,7 +783,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 
 	base := r.registry.Searchers(r.cfg.Routing.SearchOrder)
 	if len(base) == 0 {
-		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or YOU_API_KEY, or enable duck in config.yaml or environment)")
+		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, ZHIHU_ACCESS_SECRET, or enable duck in config.yaml or environment)")
 	}
 	return r.rankSearchers(base), nil
 }
@@ -982,37 +1017,10 @@ func (r *Router) getCachedSearch(key string) (provider.SearchResponse, bool) {
 	}
 	if r.now().After(ent.expiresAt) {
 		delete(r.searchCache, key)
+		r.cacheBytes -= ent.sizeBytes
 		return provider.SearchResponse{}, false
 	}
 	return cloneSearchResponse(ent.resp), true
-}
-
-func (r *Router) putCachedSearch(key string, resp provider.SearchResponse) {
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-	now := r.now()
-	for k, v := range r.searchCache {
-		if now.After(v.expiresAt) {
-			delete(r.searchCache, k)
-		}
-	}
-	if len(r.searchCache) >= 128 {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, v := range r.searchCache {
-			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
-			}
-		}
-		if oldestKey != "" {
-			delete(r.searchCache, oldestKey)
-		}
-	}
-	r.searchCache[key] = searchCacheEntry{
-		resp:      resp,
-		expiresAt: now.Add(r.cfg.Routing.SearchCacheTTL),
-	}
 }
 
 func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
@@ -1025,40 +1033,133 @@ func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
 	now := r.now()
 	if now.After(ent.expiresAt) {
 		delete(r.fetchCache, key)
+		r.cacheBytes -= ent.sizeBytes
 		return provider.FetchResponse{}, false
 	}
-	// Sliding TTL: keep an actively paginated / web_read document warm in cache.
 	ent.expiresAt = now.Add(r.cfg.Fetch.CacheTTL)
 	r.fetchCache[key] = ent
 	return ent.resp, true
 }
 
+func (r *Router) putCachedSearch(key string, resp provider.SearchResponse) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+
+	r.removeExpiredCachesLocked()
+	if old, ok := r.searchCache[key]; ok {
+		r.cacheBytes -= old.sizeBytes
+		delete(r.searchCache, key)
+	}
+	size := searchResponseSize(resp)
+	if size > r.cfg.Routing.CacheMaxBytes {
+		return
+	}
+	for len(r.searchCache) >= 128 || r.cacheBytes+size > r.cfg.Routing.CacheMaxBytes {
+		if !r.evictOldestCacheLocked() {
+			return
+		}
+	}
+	r.searchCache[key] = searchCacheEntry{
+		resp:      resp,
+		expiresAt: r.now().Add(r.cfg.Routing.SearchCacheTTL),
+		sizeBytes: size,
+	}
+	r.cacheBytes += size
+}
+
 func (r *Router) putCachedFetch(key string, resp provider.FetchResponse) {
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
-	now := r.now()
-	for k, v := range r.fetchCache {
-		if now.After(v.expiresAt) {
-			delete(r.fetchCache, k)
-		}
+
+	r.removeExpiredCachesLocked()
+	if old, ok := r.fetchCache[key]; ok {
+		r.cacheBytes -= old.sizeBytes
+		delete(r.fetchCache, key)
 	}
-	if len(r.fetchCache) >= r.cfg.Fetch.CacheMaxEntries {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, v := range r.fetchCache {
-			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
-			}
-		}
-		if oldestKey != "" {
-			delete(r.fetchCache, oldestKey)
+	size := fetchResponseSize(resp)
+	if size > r.cfg.Routing.CacheMaxBytes {
+		return
+	}
+	for len(r.fetchCache) >= r.cfg.Fetch.CacheMaxEntries || r.cacheBytes+size > r.cfg.Routing.CacheMaxBytes {
+		if !r.evictOldestCacheLocked() {
+			return
 		}
 	}
 	r.fetchCache[key] = fetchCacheEntry{
 		resp:      resp,
-		expiresAt: now.Add(r.cfg.Fetch.CacheTTL),
+		expiresAt: r.now().Add(r.cfg.Fetch.CacheTTL),
+		sizeBytes: size,
 	}
+	r.cacheBytes += size
+}
+
+func (r *Router) removeExpiredCachesLocked() {
+	now := r.now()
+	for key, ent := range r.searchCache {
+		if now.After(ent.expiresAt) {
+			delete(r.searchCache, key)
+			r.cacheBytes -= ent.sizeBytes
+		}
+	}
+	for key, ent := range r.fetchCache {
+		if now.After(ent.expiresAt) {
+			delete(r.fetchCache, key)
+			r.cacheBytes -= ent.sizeBytes
+		}
+	}
+	if r.cacheBytes < 0 {
+		r.cacheBytes = 0
+	}
+}
+
+func (r *Router) evictOldestCacheLocked() bool {
+	var (
+		kind      string
+		searchKey string
+		fetchKey  string
+		oldest    time.Time
+	)
+	for key, ent := range r.searchCache {
+		if kind == "" || ent.expiresAt.Before(oldest) {
+			kind, searchKey, oldest = "search", key, ent.expiresAt
+		}
+	}
+	for key, ent := range r.fetchCache {
+		if kind == "" || ent.expiresAt.Before(oldest) {
+			kind, fetchKey, oldest = "fetch", key, ent.expiresAt
+		}
+	}
+	switch kind {
+	case "search":
+		ent := r.searchCache[searchKey]
+		delete(r.searchCache, searchKey)
+		r.cacheBytes -= ent.sizeBytes
+	case "fetch":
+		ent := r.fetchCache[fetchKey]
+		delete(r.fetchCache, fetchKey)
+		r.cacheBytes -= ent.sizeBytes
+	default:
+		return false
+	}
+	if r.cacheBytes < 0 {
+		r.cacheBytes = 0
+	}
+	return true
+}
+
+func searchResponseSize(resp provider.SearchResponse) int64 {
+	size := int64(len(resp.Provider) + len(resp.KeyHint) + len(resp.Query) + 64)
+	for _, result := range resp.Results {
+		size += int64(len(result.Title) + len(result.URL) + len(result.Snippet) + len(result.PublishedAt) + 64)
+		for _, source := range result.Sources {
+			size += int64(len(source))
+		}
+	}
+	return size
+}
+
+func fetchResponseSize(resp provider.FetchResponse) int64 {
+	return int64(len(resp.Provider) + len(resp.KeyHint) + len(resp.URL) + len(resp.Title) + len(resp.Content) + 64)
 }
 
 func cloneSearchResponse(in provider.SearchResponse) provider.SearchResponse {

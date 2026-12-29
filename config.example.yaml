@@ -1,157 +1,128 @@
-# ============================================================================
-# web-search-mcp 示例配置
-# 用法：复制本文件为 config.yaml 后填写 Key；config.yaml 与 state.json 已在 .gitignore 中忽略。
-# 也可以把 api_keys 留空，改用环境变量注入（多个 Key 用逗号、换行或分号分隔）：
+# Copy this file to config.yaml and fill in your API keys (config.yaml & state.json are gitignored).
+# You can also leave api_keys empty and pass comma-separated keys via environment variables:
 #   KEENABLE_API_KEY="keen_key1,keen_key2"
-#   TAVILY_API_KEY="tvly-key1,tvly-key2"
-#   EXA_API_KEY="exa-key"
-#   YOU_API_KEY="you-key"        # 也兼容 YDC_API_KEY
-# ============================================================================
+#   TAVILY_API_KEY="tvly-key1,tvly-key2,tvly-key3"
+#   ZHIHU_ACCESS_SECRET="your_access_secret"
 
 server:
-  # 传输方式：stdio（本地标准输入输出，默认）| http（Streamable HTTP）
-  transport: stdio
-  # HTTP 模式监听地址；默认只监听本机回环地址
-  addr: 127.0.0.1:3430
-  # Streamable HTTP 的 MCP 端点路径
-  path: /mcp
-  # HTTP 模式 Bearer Token；监听非本机地址时必须设置，仅本机使用可留空
-  bearer_token: ""
-  # 单次 MCP 工具调用总超时
-  request_timeout: 45s
-  # 单个 provider 每次 HTTP 请求的超时
-  provider_timeout: 15s
-  # 持久化状态文件（哈希后的 Key 遥测、冷却、配额快照和 24h 滚动统计；不会写入明文 Key）
-  # 设为 "off" 时只在内存中保存
+  transport: stdio             # stdio | http
+  addr: 127.0.0.1:3430         # listen address when transport=http
+  path: /mcp                   # Streamable HTTP endpoint path
+  bearer_token: ""             # optional Bearer token for HTTP mode (recommended if exposed beyond localhost)
+  request_timeout: 45s         # overall ceiling per MCP tool call
+  provider_timeout: 15s        # per-provider HTTP attempt timeout
+  # Persistent state file storing hashed key telemetry, cooldowns, quota snapshots & 24h rolling stats.
+  # Never writes raw API keys. Set to "off" to keep state in memory only.
   state_file: state.json
 
 network:
-  # 代理模式：
-  #   auto   = 先读 HTTPS_PROXY/HTTP_PROXY，再读 Windows 系统代理（如 Clash Verge），最后直连
-  #   direct = 永不使用代理
-  #   http://127.0.0.1:7897 = 显式指定 HTTP 代理
+  # auto: checks HTTPS_PROXY/HTTP_PROXY -> Windows system proxy (e.g. Clash Verge) -> direct
+  # direct: never use a proxy
+  # http://127.0.0.1:7897: explicit proxy URL
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：
-  #   keenable | tavily | exa | you | duck
-  #   duck 无需 Key；其余 provider 没有对应 Key 时会被自动跳过
   search_order:
     - keenable
     - tavily
+    - zhihu_global
     - exa
     - you
     - duck
-  # 抓取正文 provider 优先级：keenable | tavily | local（本地正文提取兜底）
+    # - zhihu              # optional Zhihu in-site search (20 yuan / 1k calls vs 5 for zhihu_global)
   fetch_order:
     - keenable
     - tavily
     - local
-  # 路由策略：
-  #   adaptive（默认）= 综合 24h 成功率、P50/P90 延迟和剩余 Key/配额水位
-  #   ordered    = 严格按上面的 search_order / fetch_order
-  #   round_robin = 在可用 provider 之间轮询
-  #   fastest    = 优先历史延迟最低的 provider
-  #   cheapest   = 优先剩余免费额度/预算最多的 provider
+  # Provider selection policy:
+  #   adaptive (default): ranks by 24h rolling success rate + P50/P90 latency + remaining key/quota headroom
+  #   ordered: strict search_order / fetch_order
+  #   round_robin: alternates primary provider across requests
+  #   fastest: ranks by lowest rolling latency
+  #   cheapest: prefers higher remaining free/budget headroom first
   policy: adaptive
-  # 搜索检索模式：
-  #   single（默认）= 低成本，主 provider 失败后顺序切换
-  #   hedged = 先发主源；超过动态 P90 或 hedge_delay 后并发备源，谁先返回用谁
-  #   fused  = 并行查询前两个 provider，等 fusion_grace 后用加权 RRF 合并
-  #   auto   = 时效/新闻类查询走 hedged，其余走 single
+  # Search retrieval strategy:
+  #   single (default): lowest quota cost, sequential failover
+  #   hedged: starts primary; launches secondary if primary is slower than adaptive P90 (or hedge_delay), first wins
+  #   fused: queries top 2 providers in parallel (up to fusion_grace after 1st answer) and merges via weighted RRF
+  #   auto: uses hedged for fresh/news queries and single otherwise
   search_strategy: single
-  # 是否根据主 provider 的历史 P90 延迟动态计算 hedged 触发阈值（建议开启）
-  # 动态阈值范围 400ms–3000ms
-  adaptive_hedge: true
-  # 样本不足时退回的默认 hedged 触发延迟
-  hedge_delay: 1200ms
-  # fused 模式下，第一个 provider 返回后最多再等第二个 provider 多久
-  fusion_grace: 2500ms
-  # 相同搜索请求的缓存 TTL；调用时传 no_cache=true 可绕过
-  search_cache_ttl: 2m
-  # 自动解析中英文查询提示（site:、-site:、时间范围、意图分类等）
-  query_hints: true
-  # 默认返回结果数（1–20）
-  default_search_count: 6
+  adaptive_hedge: true         # dynamically derive hedge trigger from primary's rolling P90 latency (400ms..3000ms)
+  hedge_delay: 1200ms          # fallback hedge delay before enough P90 samples accumulate
+  fusion_grace: 2500ms         # in fused mode, max wait for 2nd provider after 1st answers
+  search_cache_ttl: 2m         # short TTL cache for identical search queries (bypassable via no_cache=true)
+  query_hints: true            # parse bilingual (CN/EN) site:, -site:, and recency hints automatically
+  default_search_count: 6      # 1..20
 
 fetch:
-  # web_fetch 默认每次返回的最大字符数
-  default_max_chars: 15000
-  # web_fetch 单次请求的硬上限
-  max_chars_limit: 100000
-  # 抓取内容的内存缓存 TTL（供 offset 分页和 web_read 复用）
-  cache_ttl: 10m
-  # 抓取缓存最大条目数
+  default_max_chars: 15000     # default chunk size for web_fetch
+  max_chars_limit: 100000      # hard cap per web_fetch call
+  cache_ttl: 10m               # in-memory cache TTL so offset pagination & web_read reuse fetched content
   cache_max_entries: 128
-  # 是否允许抓取 localhost/内网/元数据地址；默认 false，开启会放宽 SSRF 防护
-  allow_private_urls: false
-  # 本地兜底抓取时使用的 User-Agent
+  allow_private_urls: false    # keep false to block localhost/LAN/metadata SSRF
   local_user_agent: "web-search-mcp/0.2 (+https://github.com/h3xwave/web-search-mcp)"
 
 providers:
-  # 后台刷新各 provider 额度的周期：
-  # Tavily 调 /usage，Keenable 调 /v1/billing
-  quota_refresh_interval: 15m
-  # Key 连续失败后的冷却退避上限
-  cooldown_max: 60m
+  quota_refresh_interval: 15m  # periodic live quota sync (Tavily /usage, Keenable /v1/billing, Zhihu /api/v1/quota)
+  cooldown_max: 60m            # cap for exponential backoff cooldown on repeated key failures
 
   keenable:
     enabled: true
-    # API Key 列表；也可以留空并通过 KEENABLE_API_KEY 环境变量注入
     api_keys:
       # - "keen_your_key_1"
       # - "keen_your_key_2"
-    # Key 选择策略：
-    #   smart（默认）= 综合剩余额度/余额、EMA 延迟和无错连续次数评分
-    #   least_used = 优先剩余额度最多/当月调用最少的 Key
-    #   round_robin = 在健康 Key 之间轮询
-    #   ordered = 固定优先第一个健康 Key，失败才换下一把
+    # Key selection strategy:
+    #   smart (default): composite score of remaining quota/balance + EMA latency + error-free streak
+    #   least_used: strictly prefers key with most remaining quota / fewest calls
+    #   round_robin: strict rotation across healthy keys
+    #   ordered: sticks to first healthy key until cooling/exhausted
     key_strategy: smart
     base_url: https://api.keenable.ai
-    app_title: web-search-mcp   # 作为 X-Keenable-Title 请求头发送
-    search_mode: pro            # pro | realtime
-    allow_public: false         # 无 api_keys 时是否允许免 Key 调用 /v1/*/public
+    app_title: web-search-mcp  # sent as X-Keenable-Title
+    search_mode: pro           # pro | realtime
+    allow_public: false        # set true to allow keyless /v1/*/public calls when api_keys is empty
 
   tavily:
     enabled: true
-    # API Key 列表；也可以留空并通过 TAVILY_API_KEY 环境变量注入
     api_keys:
       # - "tvly-your-key-1"
       # - "tvly-your-key-2"
-    key_strategy: smart         # smart | least_used | round_robin | ordered
+    key_strategy: smart        # smart | least_used | round_robin | ordered
     base_url: https://api.tavily.com
-    search_depth: auto          # auto | basic | fast | ultra-fast | advanced
-    extract_depth: basic        # basic | advanced
+    search_depth: auto         # auto | basic | fast | ultra-fast | advanced
+    extract_depth: basic       # basic | advanced
 
-  # Exa 搜索：需要 API Key（https://dashboard.exa.ai/api-keys）
+  zhihu:
+    enabled: true
+    # Access Secret from https://developer.zhihu.com/profile
+    access_secret: ""
+    # Multiple Access Secrets can be set here (or use "api_keys" as an alias):
+    # access_secrets:
+    #   - "your_access_secret_1"
+    #   - "your_access_secret_2"
+    key_strategy: smart        # smart | least_used | round_robin | ordered
+    base_url: https://developer.zhihu.com
+    search_db: all             # global_search only: all | realtime | static
+
   exa:
     enabled: true
-    # API Key 列表；也可以留空并通过 EXA_API_KEY 环境变量注入
-    api_keys:
-      # - "exa-your-key-1"
-    key_strategy: smart         # smart | least_used | round_robin | ordered
+    api_keys: []
+    key_strategy: smart
     base_url: https://api.exa.ai
-    # 搜索类型：auto（推荐）| lite（低成本快速）| deep-lite | deep
-    # 也接受旧值：instant | fast | deep-reasoning
     search_type: auto
 
-  # You.com Web Search：需要 API Key（https://you.com/platform）
   you:
     enabled: true
-    # API Key 列表；也可以留空并通过 YOU_API_KEY 或 YDC_API_KEY 环境变量注入
-    api_keys:
-      # - "you-your-key-1"
-    key_strategy: smart         # smart | least_used | round_robin | ordered
+    api_keys: []
+    key_strategy: smart
     base_url: https://ydc-index.io
-    country: ""                 # 可选国家/地区代码，如 US、CN、HK；留空由 API 决定
-    language: ""                # 可选语言，如 EN、ZH-HANS、ZH-HANT；留空由 API 决定
-    safe_search: moderate       # off | moderate | strict
+    country: ""
+    language: ""
+    safe_search: moderate
 
-  # DuckDuckGo：无需 Key（使用非官方 HTML 搜索接口，可能被限流或返回人机校验）
   duck:
     enabled: true
     base_url: https://html.duckduckgo.com/html/
-    region: ""                  # 可选地区，如 us-en、cn-zh、wt-wt；留空由 DuckDuckGo 决定
-    safe_search: moderate       # off | moderate | strict
-    # 本地抓取请求使用的 User-Agent；留空则使用默认浏览器 UA
-    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    region: ""
+    safe_search: moderate
+    user_agent: ""

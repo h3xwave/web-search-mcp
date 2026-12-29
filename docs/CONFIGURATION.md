@@ -32,7 +32,7 @@ providers:
     key_strategy: smart
 ```
 
-至少需要配置一个启用的搜索 provider。Keenable、Tavily、Exa、You.com 需要 API Key（可以写在 YAML 中，也可以通过环境变量注入）；DuckDuckGo 不需要 Key（默认启用）。没有任何可用 provider 时，搜索会返回“没有配置搜索 provider”。
+至少需要配置一个可用的搜索 provider。API Key 可以写在 YAML 中，也可以通过环境变量注入。没有 Key 且没有显式开启 Keenable public 模式时，搜索会返回“没有配置搜索 provider”。
 
 ### server
 
@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。`search_order` 支持 `keenable`、`tavily`、`exa`、`you`、`duck`；`fetch_order` 支持 `keenable`、`tavily`、`local`。
+- `search_order` / `fetch_order`：provider 顺序。`search_order` 支持 `keenable`、`tavily`、`zhihu_global`、`zhihu`、`exa`、`you`、`duck`；`fetch_order` 支持 `keenable`、`tavily`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 
@@ -84,36 +84,29 @@ Keenable 和 Tavily 都支持：
 
 Key 不应写入 Git。仓库的 `.gitignore` 已忽略本地配置和状态文件；生产环境优先使用环境变量或受限权限的配置文件。
 
-### Exa / You.com / DuckDuckGo
+### 知乎开放平台（`zhihu` / `zhihu_global`）
+
+在 <https://developer.zhihu.com/profile> 登录并生成 Access Secret 后配置：
 
 ```yaml
 providers:
-  exa:
+  zhihu:
     enabled: true
-    api_keys: ["exa-your-key"]
-    key_strategy: smart
-    base_url: https://api.exa.ai
-    search_type: auto       # auto（推荐）| lite | deep-lite | deep；也兼容旧类型
-  you:
-    enabled: true
-    api_keys: ["you-your-key"]   # 也可用 YDC_API_KEY / YOU_API_KEY
-    key_strategy: smart
-    base_url: https://ydc-index.io
-    country: ""             # 可选，如 US、CN、HK
-    language: ""            # 可选，如 EN、ZH-HANS
-    safe_search: moderate   # off | moderate | strict
-  duck:
-    enabled: true
-    base_url: https://html.duckduckgo.com/html/
-    region: ""              # 可选，如 us-en、cn-zh
-    safe_search: moderate   # off | moderate | strict
-    user_agent: ""          # 留空使用默认浏览器 UA
+    access_secret: "your_access_secret"   # 单个；多个用 access_secrets 列表（也兼容 api_keys 字段）
+    key_strategy: smart                   # smart | least_used | round_robin | ordered
+    base_url: https://developer.zhihu.com
+    search_db: all                        # 仅 global_search：all | realtime | static
 ```
 
-- `exa`：调用 `POST /search`，使用 `Authorization: Bearer <key>`；支持域名/发布时间过滤并请求 `highlights` 作为摘要。
-- `you`：调用 `POST /v1/search`，使用 `X-API-Key`；支持 `freshness`、`country`、`language`、域名过滤和 `safesearch`。You.com 不允许同时发送 include/exclude 域名，程序会发送 include 列表并在本地过滤 exclude 列表。
-- `duck`：无需 Key，解析 `html.duckduckgo.com/html/` 的无 JS 结果页；这是非官方接口，可能被限流或返回人机校验，生产环境建议配置 `exa`/`you` 等有 Key 的 provider。它支持 `region`、`safe_search` 和 `user_agent`。
-- 三个 provider 都是搜索 provider，不参与 `web_fetch` 抓取链。
+- `zhihu`：调用 `GET /api/v1/content/zhihu_search`，返回知乎站内问题/回答/文章，`Count` 最多 10 条；站内接口不支持域名/时间参数，程序会在本地按 `allowed_domains` / `recency_days` 等过滤。
+- `zhihu_global`：调用 `GET /api/v1/content/global_search`，返回全网结果，`Count` 最多 20 条；支持 `host` / `publish_time` 过滤和 `all` / `realtime` / `static` 索引库。
+- 请求自动携带 `Authorization: Bearer <Access Secret>` 与秒级 `X-Request-Timestamp`，无需手写签名。状态文件和日志不保存明文 Secret。
+- `GET /api/v1/quota?APIIDs=zhihu_search`（或 `global_search`）用于同步当日免费剩余额度；该接口本身不消耗业务额度，每日额度按北京时间 00:00 重置。该额度只代表免费额度：同步后用于状态展示与路由加权，免费额度用完后不会直接禁用 Secret（账号有付费余额时仍可调用；余额不足时 API 返回 `30002`，程序按 402 触发冷却）。
+- 默认 `search_order` 为 `keenable, tavily, zhihu_global`；如果你的 `config.yaml` 显式写了 `search_order`，需要自行把 `zhihu_global` 加进去才会参与自动路由。`zhihu_global` 默认单价 5 元/千次，`zhihu` 站内搜索 20 元/千次，所以站内搜索默认不在自动路由链中；可用工具参数 `provider: "zhihu"` 调用，或把它手动加入 `search_order`（如放在 `zhihu_global` 之后）。免费额度用完后按实际成功调用次数计费，详情以开放平台价格页为准。
+
+### Exa / You.com / DuckDuckGo
+
+- `exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
 
 ## 2. 环境变量
 
@@ -123,25 +116,14 @@ providers:
 WEB_SEARCH_MCP_CONFIG
 KEENABLE_API_KEY / KEENABLE_API_KEYS
 TAVILY_API_KEY / TAVILY_API_KEYS
-EXA_API_KEY / EXA_API_KEYS
-YOU_API_KEY / YOU_API_KEYS
-YDC_API_KEY / YDC_API_KEYS
 KEENABLE_BASE_URL
 TAVILY_BASE_URL
-EXA_BASE_URL
-YOU_BASE_URL
-DUCK_BASE_URL
+ZHIHU_ACCESS_SECRET / ZHIHU_ACCESS_SECRETS
+ZHIHU_BASE_URL
+ZHIHU_KEY_STRATEGY
+ZHIHU_SEARCH_DB
 KEENABLE_KEY_STRATEGY
 TAVILY_KEY_STRATEGY
-EXA_KEY_STRATEGY
-YOU_KEY_STRATEGY
-EXA_SEARCH_TYPE
-YOU_COUNTRY
-YOU_LANGUAGE
-YOU_SAFE_SEARCH
-DUCK_REGION
-DUCK_SAFE_SEARCH
-DUCK_USER_AGENT
 KEENABLE_ALLOW_PUBLIC
 WEB_SEARCH_MCP_PROXY
 WEB_SEARCH_MCP_TRANSPORT
@@ -239,7 +221,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`exa`、`you`、`duck`）、策略、时间范围、域名过滤和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`）、策略、时间范围、域名过滤和 explain。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
 - `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。
