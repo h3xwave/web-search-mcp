@@ -1,6 +1,7 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,5 +57,52 @@ func TestStoreAtomicSaveAndLoad(t *testing.T) {
 	}
 	if len(loaded.SearchStats["keenable"].Buckets) != 1 {
 		t.Errorf("unexpected restored search stats: %+v", loaded.SearchStats)
+	}
+}
+
+func TestStoreBacksUpCorruptAndUnsupportedState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(path)
+	loaded, err := store.Load()
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected ErrCorrupt, got %v", err)
+	}
+	if loaded.Version != currentVersion {
+		t.Fatalf("expected empty current-version state, got %+v", loaded)
+	}
+	backups, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected one corrupt backup, got %v (err=%v)", backups, err)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"version":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Load()
+	if !errors.Is(err, ErrUnsupportedVersion) {
+		t.Fatalf("expected ErrUnsupportedVersion, got %v", err)
+	}
+	backups, err = filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(backups) != 2 {
+		t.Fatalf("expected two corrupt backups, got %v (err=%v)", backups, err)
+	}
+}
+
+func TestStoreRemovesCrossProcessLockAfterSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store := NewStore(path)
+	if err := store.Save(&File{}); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("lock file remained after Save: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil || loaded.Version != currentVersion {
+		t.Fatalf("Load after locked Save failed: %+v, %v", loaded, err)
 	}
 }
