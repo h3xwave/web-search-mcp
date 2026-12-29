@@ -183,7 +183,6 @@ func TestStoreConcurrentWritersMergeDisjointKeys(t *testing.T) {
 	}
 }
 
-
 func TestStoreRebuildsAfterCorruptLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
