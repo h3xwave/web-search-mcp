@@ -7,18 +7,18 @@
 - [x] Go 质量门禁：gofmt、go vet、go test -race。
 - [x] CLI 错误路径收敛到单一 `run() error` 出口。
 - [ ] 配置与 MCP 客户端安装文档。
-  - [ ] stdio 配置（Windows、Linux、macOS）。
-  - [ ] Streamable HTTP、Bearer Token、反向代理边界。
-  - [ ] API Key、代理、状态文件和 `--check` 说明。
-- [ ] 跨平台构建矩阵：Windows/Linux/macOS，amd64/arm64。
-- [ ] Tag Release：归档文件、SHA-256 校验和、版本号和升级说明。
-- [ ] 无真实 API Key 的 MCP 协议 smoke test，以及 Keenable/Tavily HTTP contract fixture。
+  - [x] stdio 配置（Windows、Linux、macOS）。
+  - [x] Streamable HTTP、Bearer Token、反向代理边界。
+  - [x] API Key、代理、状态文件和 `--check` 说明。
+- [x] 跨平台构建矩阵：Windows/Linux/macOS，amd64/arm64。
+- [x] Tag Release：归档文件、SHA-256 校验和、版本号和升级说明。
+- [x] 无真实 API Key 的 MCP 协议 smoke test，以及 Keenable/Tavily HTTP contract fixture。
 
 ## P1：稳定性与可维护性
 
 - [ ] 将 Router 拆为 SearchCoordinator、FetchCoordinator、ProviderRegistry、Cache、Telemetry 和 StateStore。
-- [ ] 用 Provider Registry 和 capability metadata 替代 provider 名称硬编码。
-- [ ] 统一 typed provider error：retryable、scope、status、retry-after。
+- [x] 用 Provider Registry 和 capability metadata 替代 provider 名称硬编码。
+- [x] 统一 typed provider error：retryable、scope、status、retry-after。
 - [ ] 状态文件增加版本校验、损坏文件备份和跨进程锁。
 - [ ] 缓存增加字节上限和总内存预算。
 - [ ] 为代理、redirect、SSRF、keypool 并发和状态恢复补集成测试。
@@ -31,6 +31,13 @@
 - [ ] DSH bundle/UI 适配层，与 standalone MCP 核心解耦。
 - [ ] vertical search、research pack 和可复现 20/30-query benchmark。
 - [ ] 发布兼容矩阵、性能基线和故障记录。
+
+## 当前完成度（以代码、测试和 CI 证据为准）
+
+- P0：6/6 项已完成（文档、六平台构建、Tag Release 工作流、无真实 Key 的 HTTP MCP smoke）。
+- P1：2/7 项已完成（Provider Registry、统一 typed provider error）；Router 协调器拆分仍未完成。
+- P2：0/5 项已完成。
+- 总计：8/18 项完成，10 项仍待实现。Tag Release 工作流已具备，实际发布仍需维护者创建 `v*` tag。
 
 ## 当前执行顺序
 
