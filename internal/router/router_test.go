@@ -3,8 +3,8 @@ package router
 import (
 	"context"
 	"errors"
-	"strings"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
