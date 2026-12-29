@@ -311,7 +311,6 @@ func normalizeHTMLText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-
 var duckVQDPattern = regexp.MustCompile(`(?i)(?:vqd=|"vqd"\s*:\s*")([0-9-]+)`)
 
 type duckImageResponse struct {

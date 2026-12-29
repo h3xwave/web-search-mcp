@@ -1208,7 +1208,6 @@ func mergeUniqueStrings(a, b []string) []string {
 	return out
 }
 
-
 func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchRequest) ([]provider.ImageResult, error) {
 	for _, p := range r.registry.Providers() {
 		if !p.Configured() {
