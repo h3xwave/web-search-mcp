@@ -735,7 +735,7 @@ func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, erro
 	if reqName != "" && reqName != "auto" {
 		p, ok := r.registry.Searcher(reqName)
 		if !ok {
-			return nil, fmt.Errorf("unknown search provider %q (available: keenable, tavily)", requested)
+			return nil, fmt.Errorf("unknown search provider %q (available: %s)", requested, strings.Join(r.registry.SearcherNames(), ", "))
 		}
 		if !p.Configured() {
 			return nil, fmt.Errorf("search provider %q is not configured (missing API key or disabled)", requested)
@@ -755,7 +755,7 @@ func (r *Router) resolveFetchChain(requested string) ([]provider.Fetcher, error)
 	if reqName != "" && reqName != "auto" {
 		p, ok := r.registry.Fetcher(reqName)
 		if !ok {
-			return nil, fmt.Errorf("unknown fetch provider %q (available: keenable, tavily, local)", requested)
+			return nil, fmt.Errorf("unknown fetch provider %q (available: %s)", requested, strings.Join(r.registry.FetcherNames(), ", "))
 		}
 		if !p.Configured() {
 			return nil, fmt.Errorf("fetch provider %q is not configured (missing API key or disabled)", requested)
