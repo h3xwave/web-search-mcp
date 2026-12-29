@@ -54,12 +54,13 @@ func TestBlackBoxHTTPServerWithMockProvider(t *testing.T) {
 	buildCtx, cancelBuild := context.WithTimeout(context.Background(), blackBoxBuildTimeout)
 	build := exec.CommandContext(buildCtx, "go", "build", "-o", binaryPath, ".")
 	buildOutput, err := build.CombinedOutput()
+	buildTimedOut := buildCtx.Err() == context.DeadlineExceeded
 	cancelBuild()
 	if err != nil {
-		if buildCtx.Err() == context.DeadlineExceeded {
-			t.Fatalf("build server timed out after %s: %v\\n%s", blackBoxBuildTimeout, err, buildOutput)
+		if buildTimedOut {
+			t.Fatalf("build server timed out after %s: %v\n%s", blackBoxBuildTimeout, err, buildOutput)
 		}
-		t.Fatalf("build server: %v\\n%s", err, buildOutput)
+		t.Fatalf("build server: %v\n%s", err, buildOutput)
 	}
 
 	var stdout, stderr bytes.Buffer
