@@ -76,12 +76,16 @@ func TestZhihuSiteSearchParseFiltersAndQuota(t *testing.T) {
 				},
 			})
 		case "/api/v1/quota":
-			quotaCalls.Add(1)
+			quotaCall := quotaCalls.Add(1)
 			if got := r.URL.Query().Get("APIIDs"); got != "zhihu_search" {
 				t.Errorf("quota APIIDs = %q, want zhihu_search", got)
 			}
 			if got := r.Header.Get("Authorization"); got != "Bearer zhihu-secret-123456" {
 				t.Errorf("quota Authorization = %q", got)
+			}
+			totalQuota, totalUsed := int64(200), int64(50)
+			if quotaCall > 1 {
+				totalQuota, totalUsed = 0, 0
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Code":    0,
@@ -89,9 +93,9 @@ func TestZhihuSiteSearchParseFiltersAndQuota(t *testing.T) {
 				"Data": []map[string]any{{
 					"APIID":          "zhihu_search",
 					"APIName":        "知乎搜索",
-					"TotalQuota":     int64(200),
-					"TotalUsed":      int64(50),
-					"RemainingQuota": int64(150),
+					"TotalQuota":     totalQuota,
+					"TotalUsed":      totalUsed,
+					"RemainingQuota": totalQuota - totalUsed,
 				}},
 			})
 		default:
@@ -136,7 +140,7 @@ func TestZhihuSiteSearchParseFiltersAndQuota(t *testing.T) {
 	if item.Snippet != "本文介绍 RAG & 评测" {
 		t.Errorf("snippet not cleaned: %q", item.Snippet)
 	}
-	wantPublished := time.Unix(1710000000, 0).UTC().Format(time.RFC3339)
+	wantPublished := time.Unix(1710000300, 0).UTC().Format(time.RFC3339)
 	if item.PublishedAt != wantPublished {
 		t.Errorf("published_at = %q, want %q", item.PublishedAt, wantPublished)
 	}
@@ -162,6 +166,14 @@ func TestZhihuSiteSearchParseFiltersAndQuota(t *testing.T) {
 	}
 	if math.Abs(st.QuotaRatio-0.75) > 1e-9 {
 		t.Errorf("quota headroom ratio = %v, want 0.75", st.QuotaRatio)
+	}
+
+	if err := z.SyncQuota(context.Background()); err != nil {
+		t.Fatalf("Zhihu site second SyncQuota failed: %v", err)
+	}
+	st = z.Status()
+	if len(st.Keys) != 1 || !st.Keys[0].QuotaKnown || st.Keys[0].QuotaLimit != 0 || st.Keys[0].QuotaUsed != 0 || !st.Keys[0].QuotaSoft {
+		t.Fatalf("zero quota snapshot was not applied: %+v", st.Keys)
 	}
 }
 
@@ -390,6 +402,11 @@ func TestZhihuSiteFilters(t *testing.T) {
 		URL:      "https://zhuanlan.zhihu.com/p/3",
 		EditTime: now.Add(-10 * 24 * time.Hour).Unix(),
 	}
+	updatedRecently := zhihuSearchItem{
+		URL:        "https://www.zhihu.com/question/4",
+		CreateTime: now.Add(-10 * 24 * time.Hour).Unix(),
+		EditTime:   now.Add(-2 * 24 * time.Hour).Unix(),
+	}
 
 	cases := []struct {
 		name string
@@ -404,6 +421,7 @@ func TestZhihuSiteFilters(t *testing.T) {
 		{name: "recent within recency window", item: recent, req: SearchRequest{RecencyDays: 7}, want: true},
 		{name: "old outside recency window", item: old, req: SearchRequest{RecencyDays: 7}, want: false},
 		{name: "old edit time outside time range", item: oldByEdit, req: SearchRequest{TimeRange: "week"}, want: false},
+		{name: "recent edit overrides old create", item: updatedRecently, req: SearchRequest{RecencyDays: 7}, want: true},
 	}
 	for _, tc := range cases {
 		if got := zhihuItemMatchesFilters(tc.item, tc.req, now); got != tc.want {
@@ -419,5 +437,37 @@ func TestZhihuSiteFilters(t *testing.T) {
 	}
 	if got := zhihuPublishedAfterUnix(SearchRequest{}, now); got != 0 {
 		t.Errorf("empty filters cutoff = %d, want 0", got)
+	}
+}
+
+
+func TestZhihuGlobalRejectsZhihuHostFilter(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "global host filter must not be sent", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	z := NewZhihuGlobal(config.ZhihuConfig{
+		Enabled:       true,
+		AccessSecret:  "zhihu-secret-123456",
+		KeyStrategy:   "ordered",
+		BaseURL:       srv.URL,
+	}, srv.Client(), time.Hour)
+
+	_, err := z.Search(context.Background(), SearchRequest{
+		Query:          "知乎",
+		AllowedDomains: []string{"zhihu.com"},
+	})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", err, err)
+	}
+	if apiErr.StatusCode != http.StatusBadRequest || !strings.Contains(apiErr.Message, "use provider") {
+		t.Fatalf("unexpected unsupported host error: %+v", apiErr)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("global endpoint was called for unsupported host filter")
 	}
 }

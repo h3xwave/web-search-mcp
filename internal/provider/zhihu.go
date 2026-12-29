@@ -211,7 +211,7 @@ func (z *Zhihu) fetchQuota(ctx context.Context, accessSecret string) (keypool.Qu
 		return keypool.QuotaInfo{
 			Used:       item.TotalUsed,
 			Limit:      item.TotalQuota,
-			QuotaKnown: item.TotalQuota > 0,
+			QuotaKnown: true,
 			// This endpoint exposes the daily free allowance only; paid balance may
 			// still be usable after it reaches zero, so do not hard-exhaust the key.
 			Soft:     true,
@@ -247,6 +247,13 @@ type zhihuSearchItem struct {
 func (z *Zhihu) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	if !z.Configured() {
 		return nil, errors.New("zhihu is not configured (set ZHIHU_ACCESS_SECRET or providers.zhihu.access_secret / access_secrets)")
+	}
+	if z.scope == zhihuScopeGlobal && zhihuGlobalDomainFilterUnsupported(req) {
+		return nil, &APIError{
+			Provider:   z.Name(),
+			StatusCode: http.StatusBadRequest,
+			Message:    `host filters for zhihu.com are not supported by global_search; use provider "zhihu"`,
+		}
 	}
 
 	candidates, err := z.pool.PickOrder()
@@ -304,10 +311,7 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 		if z.scope == zhihuScopeSite && !zhihuItemMatchesFilters(item, req, z.now()) {
 			continue
 		}
-		ts := item.CreateTime
-		if ts <= 0 {
-			ts = item.EditTime
-		}
+		ts := zhihuItemTimestamp(item)
 		results = append(results, SearchResult{
 			Title:       cleanZhihuText(item.Title),
 			URL:         strings.TrimSpace(item.URL),
@@ -323,6 +327,28 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 		Results:  results,
 		Elapsed:  time.Since(start),
 	}, nil
+}
+
+func zhihuItemTimestamp(item zhihuSearchItem) int64 {
+	if item.EditTime > 0 {
+		return item.EditTime
+	}
+	return item.CreateTime
+}
+
+func zhihuGlobalDomainFilterUnsupported(req SearchRequest) bool {
+	for _, domain := range append(append([]string{}, req.AllowedDomains...), req.BlockedDomains...) {
+		d := strings.ToLower(strings.TrimSpace(domain))
+		d = strings.TrimPrefix(d, "https://")
+		d = strings.TrimPrefix(d, "http://")
+		d = strings.TrimPrefix(d, "www.")
+		d = strings.TrimPrefix(d, ".")
+		d = strings.TrimRight(d, "/")
+		if d == "zhihu.com" || strings.HasSuffix(d, ".zhihu.com") {
+			return true
+		}
+	}
+	return false
 }
 
 func (z *Zhihu) buildSearchParams(req SearchRequest) url.Values {
@@ -430,10 +456,7 @@ func zhihuItemMatchesFilters(item zhihuSearchItem, req SearchRequest, now time.T
 		}
 	}
 	if cutoff := zhihuPublishedAfterUnix(req, now); cutoff > 0 {
-		ts := item.CreateTime
-		if ts <= 0 {
-			ts = item.EditTime
-		}
+		ts := zhihuItemTimestamp(item)
 		if ts > 0 && ts < cutoff {
 			return false
 		}
