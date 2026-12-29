@@ -221,7 +221,8 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`）、策略、时间范围、域名过滤和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`）、策略、时间范围、域名过滤、`search_context_size` 和 explain。
+- `image_search`：图片搜索，默认沿用当前 `web_search` 路由顺序（如 `tavily` → `duck` 自动故障转移），也支持显式 `provider`（`tavily` / `duck`）、`region` 与 `safe_search`。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
 - `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。

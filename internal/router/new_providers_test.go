@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
@@ -148,5 +150,94 @@ func TestRouterKeepsFallbackBehindHealthyKeyedProviders(t *testing.T) {
 	}
 	if len(chain) != 2 || chain[0].Name() != "duck" {
 		t.Fatalf("explicit duck-first order must be respected, got [%s, %s]", chain[0].Name(), chain[1].Name())
+	}
+}
+
+func TestRouterImageSearchFollowsWebSearchRoutingAndFailsOver(t *testing.T) {
+	var tavilyMode atomic.Int32 // 0 = ok, 1 = empty, 2 = 500 error
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search": // Tavily
+			switch tavilyMode.Load() {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"query": "q", "images": []any{}})
+			case 2:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"detail":"upstream boom"}`))
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"query":  "q",
+					"images": []any{map[string]any{"url": "https://tavily.example/pic.png", "description": "Tavily Pic"}},
+				})
+			}
+		case "/": // Duck vqd bootstrap
+			_, _ = w.Write([]byte(`<html><script>"vqd":"4-5555"</script></html>`))
+		case "/i.js": // Duck image API
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{{"title": "Duck Pic", "image": "https://duck.example/pic.jpg"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "adaptive"
+	cfg.Routing.SearchOrder = []string{"keenable", "tavily", "duck"}
+	cfg.Providers.Tavily.BaseURL = srv.URL
+	cfg.Providers.Tavily.APIKeys = []string{"tvly-img-123456"}
+	cfg.Providers.Duck.BaseURL = srv.URL
+
+	tv := provider.NewTavily(cfg.Providers.Tavily, srv.Client())
+	duck := provider.NewDuck(cfg.Providers.Duck, srv.Client())
+	r := NewWithProviders(cfg, []provider.Searcher{tv, duck}, nil)
+	defer func() { _ = r.Close() }()
+
+	// 1. Default routing follows web_search order: Tavily ahead of Duck fallback.
+	resp, err := r.ImageSearch(context.Background(), provider.ImageSearchRequest{Query: "cats", Count: 3})
+	if err != nil {
+		t.Fatalf("default ImageSearch failed: %v", err)
+	}
+	if resp.Provider != "tavily" || len(resp.Results) != 1 || resp.Results[0].ImageURL != "https://tavily.example/pic.png" {
+		t.Fatalf("expected tavily primary image response, got %+v", resp)
+	}
+
+	// 2. Empty Tavily response fails over to Duck.
+	tavilyMode.Store(1)
+	resp, err = r.ImageSearch(context.Background(), provider.ImageSearchRequest{Query: "cats", Count: 3})
+	if err != nil {
+		t.Fatalf("empty-failover ImageSearch failed: %v", err)
+	}
+	if resp.Provider != "duck" || len(resp.Results) != 1 || resp.Results[0].ImageURL != "https://duck.example/pic.jpg" {
+		t.Fatalf("expected duck failover on empty tavily images, got %+v", resp)
+	}
+
+	// 3. Upstream error fails over to Duck.
+	tavilyMode.Store(2)
+	resp, err = r.ImageSearch(context.Background(), provider.ImageSearchRequest{Query: "cats", Count: 3})
+	if err != nil {
+		t.Fatalf("error-failover ImageSearch failed: %v", err)
+	}
+	if resp.Provider != "duck" || len(resp.Results) != 1 {
+		t.Fatalf("expected duck failover on tavily error, got %+v", resp)
+	}
+
+	// 4. Explicit provider override routes directly.
+	tavilyMode.Store(0)
+	resp, err = r.ImageSearch(context.Background(), provider.ImageSearchRequest{Query: "cats", Provider: "duck"})
+	if err != nil {
+		t.Fatalf("explicit duck ImageSearch failed: %v", err)
+	}
+	if resp.Provider != "duck" {
+		t.Fatalf("expected explicit duck provider, got %q", resp.Provider)
+	}
+
+	// 5. Unsupported provider returns clear error listing available image providers.
+	_, err = r.ImageSearch(context.Background(), provider.ImageSearchRequest{Query: "cats", Provider: "keenable"})
+	if err == nil || !strings.Contains(err.Error(), "tavily") || !strings.Contains(err.Error(), "duck") {
+		t.Fatalf("expected unknown provider error listing tavily/duck, got %v", err)
 	}
 }

@@ -59,7 +59,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), or zhihu_global (Zhihu web-wide search)"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), exa, you, or duck"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -75,7 +75,8 @@ type webSearchInput struct {
 type imageSearchInput struct {
 	Query      string `json:"query" jsonschema:"Image search query"`
 	Count      int    `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
-	Region     string `json:"region,omitempty" jsonschema:"DuckDuckGo region, e.g. us-en"`
+	Provider   string `json:"provider,omitempty" jsonschema:"Optional provider override: auto, tavily, or duck (defaults to active web_search routing)"`
+	Region     string `json:"region,omitempty" jsonschema:"Optional region hint (e.g. us-en for DuckDuckGo)"`
 	SafeSearch string `json:"safe_search,omitempty" jsonschema:"off, moderate, or strict"`
 }
 
@@ -100,7 +101,7 @@ type webReadInput struct {
 }
 
 type providersStatusInput struct {
-	RefreshQuota bool `json:"refresh_quota,omitempty" jsonschema:"When true, live-sync Tavily GET /usage and Keenable GET /v1/billing before returning status"`
+	RefreshQuota bool `json:"refresh_quota,omitempty" jsonschema:"When true, live-sync Tavily GET /usage, Keenable GET /v1/billing, and Zhihu GET /api/v1/quota before returning status"`
 }
 
 // New creates a configured MCP server with all search/fetch/read tools registered.
@@ -137,7 +138,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "image_search",
-		Description: "Search images with DuckDuckGo and return direct image URLs plus source metadata.",
+		Description: "Search images using the active web_search routing order (e.g. Tavily with automatic failover to DuckDuckGo) and return direct image URLs plus source metadata.",
 		Annotations: readOnlyOpen,
 	}, s.handleImageSearch)
 
@@ -252,16 +253,17 @@ func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, 
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
-	results, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{
+	resp, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{
 		Query:      in.Query,
 		Count:      in.Count,
+		Provider:   in.Provider,
 		Region:     in.Region,
 		SafeSearch: in.SafeSearch,
 	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
-	raw, err := json.MarshalIndent(results, "", "  ")
+	raw, err := json.MarshalIndent(resp, "", "  ")
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}

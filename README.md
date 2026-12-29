@@ -30,10 +30,9 @@
 - **中英文查询 Hints 解析**：自动识别 `site:` / `-site:`、中英文时间词（`今天`/`最近一周`/`this week`/`latest` 等）与意图类型（`code_docs` / `fresh_news` / `academic` / `general`），显式工具参数永远优先。
 - **Singleflight 并发合并 + 双层缓存**：同一时刻并发发出相同 `web_search` 或 `web_fetch` 请求时自动合并为 1 次上游调用；`web_search` 默认 2m 短缓存（可 `no_cache=true` 绕过），`web_fetch` 默认 10m 缓存（`offset` 分页与 `web_read` 零重复扣费）。
 
-### 3. 4 个 MCP 工具与双传输
-- `web_search`：支持 `strategy`（`single`/`hedged`/`fused`/`auto`）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。
-- `web_search` 支持 `provider`：`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`。
-- `web_search` 的 `provider` 可选 `keenable`、`tavily`、`zhihu`（知乎站内搜索，`zhihu_search`，最多 10 条）、`zhihu_global`（知乎全网搜索，`global_search`，最多 20 条，支持域名/时间过滤）。默认 `search_order` 自动加入更便宜的 `zhihu_global`（已有配置显式写了 `search_order` 时需要自己加）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+### 3. 5 个 MCP 工具与双传输
+- `web_search`：支持 `provider`（`keenable`、`tavily`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`exa`、`you`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `zhihu_global`（已有配置显式写了 `search_order` 时需手动加入）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+- `image_search`：沿用当前 `web_search` 路由顺序与健康度（支持 `tavily` 自动故障转移至 `duck`，也可通过 `provider` 显式指定），返回图片直链与来源元数据。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
@@ -62,6 +61,3 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -ldflags="-s -w" -o bin/web-sea
 ```powershell
 go test -race ./...
 ```
-
-
-`search_context_size` is supported as a local snippet-budget hint (`low`/`medium`/`high`); it is not forwarded as a provider-native parameter.

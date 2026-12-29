@@ -449,3 +449,139 @@ func assertOversizedResponseError(t *testing.T, err error, providerName string) 
 		t.Fatalf("%s oversized response error = %+v", providerName, apiErr)
 	}
 }
+
+func TestTavilyImageSearchObjectsAndStrings(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != "/search" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer tvly-bad-1111" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"detail": "invalid key"})
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode Tavily image request: %v", err)
+		}
+		if body["include_images"] != true || body["include_image_descriptions"] != true {
+			t.Errorf("expected include_images & include_image_descriptions true, got %v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"query": "gopher",
+			"images": []any{
+				map[string]any{"url": "https://img.example/1.png", "description": "Blue gopher"},
+				"https://img.example/2.jpg",
+				map[string]any{"url": "https://img.example/1.png", "description": "Duplicate"},
+				"https://img.example/3.webp",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	tv := NewTavily(config.TavilyConfig{
+		Enabled:     true,
+		APIKeys:     []string{"tvly-bad-1111", "tvly-good-2222"},
+		KeyStrategy: "ordered",
+		BaseURL:     srv.URL,
+		SearchDepth: "basic",
+	}, srv.Client())
+
+	resp, err := tv.SearchImages(context.Background(), ImageSearchRequest{
+		Query: "gopher",
+		Count: 2,
+	})
+	if err != nil {
+		t.Fatalf("Tavily SearchImages failed: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected key failover (2 calls), got %d", calls.Load())
+	}
+	if resp.Provider != "tavily" || resp.KeyHint != config.MaskKey("tvly-good-2222") {
+		t.Fatalf("unexpected metadata: %+v", resp)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected 2 deduplicated capped results, got %+v", resp.Results)
+	}
+	if resp.Results[0].ImageURL != "https://img.example/1.png" || resp.Results[0].Title != "Blue gopher" {
+		t.Fatalf("unexpected first image: %+v", resp.Results[0])
+	}
+	if resp.Results[1].ImageURL != "https://img.example/2.jpg" || resp.Results[1].Title != "" {
+		t.Fatalf("unexpected second image: %+v", resp.Results[1])
+	}
+}
+
+func TestDuckImageSearchParsesVQDAndNormalizesHost(t *testing.T) {
+	initBase, apiURL, err := duckImageEndpoints("https://html.duckduckgo.com/html/")
+	if err != nil {
+		t.Fatalf("duckImageEndpoints error: %v", err)
+	}
+	if initBase != "https://duckduckgo.com" || apiURL != "https://duckduckgo.com/i.js" {
+		t.Fatalf("duckImageEndpoints normalized = (%q, %q)", initBase, apiURL)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			if r.URL.Query().Get("iax") != "images" || r.URL.Query().Get("ia") != "images" {
+				t.Errorf("missing image bootstrap params: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`<html><script>vqd='4-987654321';</script></html>`))
+		case "/i.js":
+			q := r.URL.Query()
+			if q.Get("vqd") != "4-987654321" || q.Get("o") != "json" || q.Get("l") != "jp-jp" || q.Get("p") != "-1" {
+				t.Errorf("unexpected /i.js query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"title":     "Mount Fuji",
+						"image":     "https://img.example/fuji.jpg",
+						"thumbnail": "https://thumb.example/fuji.jpg",
+						"url":       "https://src.example/fuji",
+						"width":     1200,
+						"height":    800,
+					},
+					{"title": "Empty", "image": ""},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	duck := NewDuck(config.DuckConfig{
+		Enabled:    true,
+		BaseURL:    srv.URL,
+		Region:     "jp-jp",
+		SafeSearch: "moderate",
+	}, srv.Client())
+
+	resp, err := duck.SearchImages(context.Background(), ImageSearchRequest{Query: "mount fuji", Count: 5})
+	if err != nil {
+		t.Fatalf("Duck SearchImages failed: %v", err)
+	}
+	if resp.Provider != "duck" || len(resp.Results) != 1 {
+		t.Fatalf("unexpected Duck image response: %+v", resp)
+	}
+	got := resp.Results[0]
+	if got.Title != "Mount Fuji" || got.ImageURL != "https://img.example/fuji.jpg" || got.SourceURL != "https://src.example/fuji" || got.Width != 1200 {
+		t.Fatalf("unexpected Duck image item: %+v", got)
+	}
+
+	challengeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><div class="anomaly-modal">bots use duckduckgo</div></html>`))
+	}))
+	defer challengeSrv.Close()
+
+	blockedDuck := NewDuck(config.DuckConfig{Enabled: true, BaseURL: challengeSrv.URL}, challengeSrv.Client())
+	_, err = blockedDuck.SearchImages(context.Background(), ImageSearchRequest{Query: "fuji"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 APIError on Duck image challenge, got %T: %v", err, err)
+	}
+}

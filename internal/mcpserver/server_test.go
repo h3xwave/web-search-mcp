@@ -24,7 +24,7 @@ type mockBackend struct {
 func (m *mockBackend) Name() string     { return m.name }
 func (m *mockBackend) Configured() bool { return true }
 func (m *mockBackend) Status() provider.ProviderStatus {
-	return provider.ProviderStatus{Name: m.name, Enabled: true, Configured: true, Supports: []string{"search", "fetch"}}
+	return provider.ProviderStatus{Name: m.name, Enabled: true, Configured: true, Supports: []string{"search", "fetch", "image_search"}}
 }
 func (m *mockBackend) Search(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	return &provider.SearchResponse{
@@ -33,6 +33,15 @@ func (m *mockBackend) Search(_ context.Context, req provider.SearchRequest) (*pr
 		Query:    req.Query,
 		Results: []provider.SearchResult{
 			{Title: "MCP Go SDK", URL: "https://github.com/modelcontextprotocol/go-sdk", Snippet: "Official Go SDK for MCP (" + m.name + ")."},
+		},
+	}, nil
+}
+func (m *mockBackend) SearchImages(_ context.Context, req provider.ImageSearchRequest) (*provider.ImageSearchResponse, error) {
+	return &provider.ImageSearchResponse{
+		Provider: m.name,
+		Query:    req.Query,
+		Results: []provider.ImageResult{
+			{Title: "Gopher (" + m.name + ")", ImageURL: "https://img.example/" + m.name + ".png"},
 		},
 	}, nil
 }
@@ -139,6 +148,22 @@ func TestInMemoryMCPToolsEndToEnd(t *testing.T) {
 	}
 	if _, ok := parsed["search_stats_24h"]; !ok {
 		t.Errorf("expected search_stats_24h in providers_status")
+	}
+
+	// 6. image_search routes through active web_search providers and supports provider override.
+	iRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "image_search",
+		Arguments: map[string]any{"query": "go gopher", "count": 3, "provider": "tavily"},
+	})
+	if err != nil || iRes.IsError {
+		t.Fatalf("image_search failed: err=%v isError=%v", err, iRes.IsError)
+	}
+	var imgResp provider.ImageSearchResponse
+	if err := json.Unmarshal([]byte(iRes.Content[0].(*mcp.TextContent).Text), &imgResp); err != nil {
+		t.Fatalf("image_search returned invalid JSON: %v", err)
+	}
+	if imgResp.Provider != "tavily" || len(imgResp.Results) != 1 || imgResp.Results[0].ImageURL != "https://img.example/tavily.png" {
+		t.Fatalf("unexpected image_search output: %+v", imgResp)
 	}
 }
 

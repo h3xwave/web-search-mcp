@@ -1290,14 +1290,102 @@ func applySearchContextSize(resp *provider.SearchResponse, size string) {
 	}
 }
 
-func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchRequest) ([]provider.ImageResult, error) {
-	for _, p := range r.registry.Providers() {
-		if !p.Configured() {
+// ImageSearch executes an image search following the active web_search routing order and policy
+// (with sequential failover across configured ImageSearcher providers).
+func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchRequest) (*provider.ImageSearchResponse, error) {
+	req.Query = strings.TrimSpace(req.Query)
+	if req.Query == "" {
+		return nil, errors.New("image query is required")
+	}
+	if req.Count <= 0 {
+		req.Count = 10
+	}
+	if req.Count > 20 {
+		req.Count = 20
+	}
+
+	chain, err := r.resolveImageSearchChain(req.Provider)
+	if err != nil {
+		return nil, err
+	}
+
+	var failures []string
+	var lastEmpty *provider.ImageSearchResponse
+	for _, p := range chain {
+		start := time.Now()
+		attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
+		resp, err := p.SearchImages(attemptCtx, req)
+		cancel()
+		elapsed := time.Since(start)
+
+		if err == nil && resp != nil {
+			r.searchStats.RecordSuccess(p.Name(), elapsed)
+			if len(resp.Results) > 0 {
+				return resp, nil
+			}
+			lastEmpty = resp
 			continue
 		}
-		if s, ok := p.(provider.ImageSearcher); ok {
-			return s.SearchImages(ctx, req)
+		if ctx.Err() == nil && provider.IsProviderFault(err) {
+			r.searchStats.RecordFailure(p.Name())
+		}
+		errMsg := "nil response"
+		if err != nil {
+			errMsg = err.Error()
+		}
+		failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), errMsg))
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	return nil, errors.New("no image search provider is configured")
+	if lastEmpty != nil {
+		return lastEmpty, nil
+	}
+	return nil, fmt.Errorf("all image search providers failed (%s)", strings.Join(failures, "; "))
+}
+
+func (r *Router) resolveImageSearchChain(requested string) ([]provider.ImageSearcher, error) {
+	var allNames []string
+	byName := make(map[string]provider.ImageSearcher)
+	for _, p := range r.registry.Providers() {
+		if img, ok := p.(provider.ImageSearcher); ok {
+			byName[p.Name()] = img
+			allNames = append(allNames, p.Name())
+		}
+	}
+
+	reqName := strings.ToLower(strings.TrimSpace(requested))
+	if reqName != "" && reqName != "auto" {
+		img, ok := byName[reqName]
+		if !ok {
+			return nil, fmt.Errorf("unknown image search provider %q (available: %s)", requested, strings.Join(allNames, ", "))
+		}
+		if !img.Configured() {
+			return nil, fmt.Errorf("image search provider %q is not configured (missing API key or disabled)", requested)
+		}
+		return []provider.ImageSearcher{img}, nil
+	}
+
+	var out []provider.ImageSearcher
+	if searchChain, err := r.resolveSearchChain(""); err == nil {
+		for _, s := range searchChain {
+			if img, ok := s.(provider.ImageSearcher); ok {
+				out = append(out, img)
+			}
+		}
+	}
+	if len(out) == 0 {
+		for _, p := range r.registry.Providers() {
+			if !p.Configured() {
+				continue
+			}
+			if img, ok := p.(provider.ImageSearcher); ok {
+				out = append(out, img)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no image search provider is configured")
+	}
+	return out, nil
 }

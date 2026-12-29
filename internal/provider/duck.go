@@ -34,6 +34,7 @@ type Duck struct {
 
 var (
 	_ Searcher         = (*Duck)(nil)
+	_ ImageSearcher    = (*Duck)(nil)
 	_ FallbackProvider = (*Duck)(nil)
 )
 
@@ -51,7 +52,7 @@ func (d *Duck) Status() ProviderStatus {
 		Name:       duckProviderName,
 		Enabled:    d.cfg.Enabled,
 		Configured: d.Configured(),
-		Supports:   []string{"search"},
+		Supports:   []string{"search", "image_search"},
 		BaseURL:    d.cfg.BaseURL,
 	}
 }
@@ -314,7 +315,7 @@ func normalizeHTMLText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-var duckVQDPattern = regexp.MustCompile(`(?i)(?:vqd=|"vqd"\s*:\s*")([0-9-]+)`)
+var duckVQDPattern = regexp.MustCompile(`(?i)(?:vqd=['"]?|"vqd"\s*:\s*")([0-9-]+)`)
 
 type duckImageResponse struct {
 	Results []struct {
@@ -327,7 +328,7 @@ type duckImageResponse struct {
 	} `json:"results"`
 }
 
-func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) ([]ImageResult, error) {
+func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
 	if !d.Configured() {
 		return nil, errors.New("duck image search is not configured")
 	}
@@ -342,45 +343,64 @@ func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) ([]Imag
 	if count > 20 {
 		count = 20
 	}
-	base := strings.TrimRight(d.cfg.BaseURL, "/")
-	initialURL := base + "/?q=" + url.QueryEscape(q) + "&iax=images&ia=images"
+	start := time.Now()
+	initialBase, apiURL, err := duckImageEndpoints(d.cfg.BaseURL)
+	if err != nil {
+		return nil, NewRequestError(duckProviderName, "parse image base URL", err)
+	}
+	initialURL := initialBase + "/?q=" + url.QueryEscape(q) + "&iax=images&ia=images"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, initialURL, nil)
 	if err != nil {
 		return nil, NewRequestError(duckProviderName, "create image request", err)
 	}
 	ua := strings.TrimSpace(d.cfg.UserAgent)
 	if ua == "" {
-		ua = "Mozilla/5.0"
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 	}
 	httpReq.Header.Set("User-Agent", ua)
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, NewTransportError(duckProviderName, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, NewTransportError(duckProviderName, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, NewAPIError(duckProviderName, resp.StatusCode, 0, extractErrorMessage(raw, resp.Status))
+		return nil, NewAPIError(duckProviderName, resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
 	match := duckVQDPattern.FindSubmatch(raw)
 	if len(match) < 2 {
+		if duckLooksLikeChallenge(raw) {
+			return nil, NewAPIError(duckProviderName, http.StatusTooManyRequests, 0, "DuckDuckGo returned an anti-bot challenge")
+		}
 		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "DuckDuckGo image search missing vqd token")
 	}
-	parsed, err := url.Parse(base)
-	if err != nil {
-		return nil, NewRequestError(duckProviderName, "parse image base URL", err)
-	}
-	apiURL := parsed.Scheme + "://" + parsed.Host + "/i.js"
 	params := url.Values{
 		"q":   []string{q},
 		"o":   []string{"json"},
 		"vqd": []string{string(match[1])},
 	}
-	if strings.TrimSpace(req.Region) != "" {
-		params.Set("l", strings.TrimSpace(req.Region))
+	region := strings.TrimSpace(req.Region)
+	if region == "" {
+		region = strings.TrimSpace(d.cfg.Region)
+	}
+	if region != "" {
+		params.Set("l", region)
+	}
+	safe := strings.TrimSpace(req.SafeSearch)
+	if safe == "" {
+		safe = d.cfg.SafeSearch
+	}
+	if p := duckSafeSearch(safe); p != "" {
+		params.Set("p", p)
 	}
 	apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"?"+params.Encode(), nil)
 	if err != nil {
@@ -390,18 +410,24 @@ func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) ([]Imag
 	apiReq.Header.Set("Referer", initialURL)
 	apiResp, err := d.client.Do(apiReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, NewTransportError(duckProviderName, err)
 	}
 	defer apiResp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(apiResp.Body, duckMaxResponseBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, NewTransportError(duckProviderName, err)
 	}
 	if len(body) > duckMaxResponseBytes {
 		return nil, NewAPIError(duckProviderName, http.StatusBadGateway, 0, "image response exceeds maximum size")
 	}
 	if apiResp.StatusCode < 200 || apiResp.StatusCode >= 300 {
-		return nil, NewAPIError(duckProviderName, apiResp.StatusCode, 0, extractErrorMessage(body, apiResp.Status))
+		return nil, NewAPIError(duckProviderName, apiResp.StatusCode, keypool.ParseRetryAfter(apiResp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(body, apiResp.Status))
 	}
 	var decoded duckImageResponse
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -424,5 +450,32 @@ func (d *Duck) SearchImages(ctx context.Context, req ImageSearchRequest) ([]Imag
 			break
 		}
 	}
-	return out, nil
+	elapsed := time.Since(start)
+	return &ImageSearchResponse{
+		Provider:  duckProviderName,
+		Query:     q,
+		Results:   out,
+		Elapsed:   elapsed,
+		ElapsedMs: elapsed.Milliseconds(),
+	}, nil
+}
+
+// duckImageEndpoints derives the vqd page base and /i.js endpoint from DuckConfig.BaseURL.
+// The default HTML search base (html.duckduckgo.com/html/) does not serve /i.js, so we
+// map it to duckduckgo.com while leaving custom/test base URLs intact.
+func duckImageEndpoints(baseURL string) (string, string, error) {
+	raw := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if raw == "" {
+		raw = "https://duckduckgo.com"
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.EqualFold(parsed.Hostname(), "html.duckduckgo.com") {
+		parsed.Host = "duckduckgo.com"
+		parsed.Path = ""
+		raw = strings.TrimRight(parsed.String(), "/")
+	}
+	return raw, parsed.Scheme + "://" + parsed.Host + "/i.js", nil
 }

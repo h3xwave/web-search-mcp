@@ -25,10 +25,11 @@ type Tavily struct {
 }
 
 var (
-	_ Searcher    = (*Tavily)(nil)
-	_ Fetcher     = (*Tavily)(nil)
-	_ PoolAware   = (*Tavily)(nil)
-	_ QuotaSyncer = (*Tavily)(nil)
+	_ Searcher      = (*Tavily)(nil)
+	_ ImageSearcher = (*Tavily)(nil)
+	_ Fetcher       = (*Tavily)(nil)
+	_ PoolAware     = (*Tavily)(nil)
+	_ QuotaSyncer   = (*Tavily)(nil)
 )
 
 // NewTavily constructs a Tavily provider with its own multi-key rotation pool.
@@ -73,7 +74,7 @@ func (t *Tavily) Status() ProviderStatus {
 		Name:        "tavily",
 		Enabled:     t.cfg.Enabled,
 		Configured:  t.Configured(),
-		Supports:    []string{"search", "fetch"},
+		Supports:    []string{"search", "fetch", "image_search"},
 		BaseURL:     t.cfg.BaseURL,
 		KeyStrategy: t.pool.Strategy(),
 		HealthyKeys: healthy,
@@ -183,18 +184,21 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 }
 
 type tavilySearchBody struct {
-	Query                string   `json:"query"`
-	SearchDepth          string   `json:"search_depth,omitempty"`
-	AutoParameters       bool     `json:"auto_parameters,omitempty"`
-	MaxResults           int      `json:"max_results,omitempty"`
-	IncludeDomains       []string `json:"include_domains,omitempty"`
-	ExcludeDomains       []string `json:"exclude_domains,omitempty"`
-	TimeRange            string   `json:"time_range,omitempty"`
-	IncludePublishedDate bool     `json:"include_published_date,omitempty"`
+	Query                    string   `json:"query"`
+	SearchDepth              string   `json:"search_depth,omitempty"`
+	AutoParameters           bool     `json:"auto_parameters,omitempty"`
+	MaxResults               int      `json:"max_results,omitempty"`
+	IncludeDomains           []string `json:"include_domains,omitempty"`
+	ExcludeDomains           []string `json:"exclude_domains,omitempty"`
+	TimeRange                string   `json:"time_range,omitempty"`
+	IncludePublishedDate     bool     `json:"include_published_date,omitempty"`
+	IncludeImages            bool     `json:"include_images,omitempty"`
+	IncludeImageDescriptions bool     `json:"include_image_descriptions,omitempty"`
 }
 
 type tavilySearchResp struct {
-	Query   string `json:"query"`
+	Query   string            `json:"query"`
+	Images  []json.RawMessage `json:"images"`
 	Results []struct {
 		Title         string  `json:"title"`
 		URL           string  `json:"url"`
@@ -263,6 +267,118 @@ func (t *Tavily) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 		t.pool.RecordFailure(cand.Index, 0, 0, err.Error())
 	}
 	return nil, lastErr
+}
+
+func (t *Tavily) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
+	if !t.Configured() {
+		return nil, errors.New("tavily is not configured (set TAVILY_API_KEY or providers.tavily.api_keys)")
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return nil, NewRequestError("tavily", "image query is required")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 10
+	}
+	if count > 20 {
+		count = 20
+	}
+
+	candidates, err := t.pool.PickOrder()
+	if err != nil {
+		return nil, err
+	}
+
+	body := buildTavilySearchBody(SearchRequest{Query: q, Count: count}, t.cfg.SearchDepth)
+	body.IncludeImages = true
+	body.IncludeImageDescriptions = true
+
+	var lastErr error
+	attempted := 0
+	defer func() { t.pool.ReleaseUnused(candidates, attempted) }()
+
+	for _, cand := range candidates {
+		attempted++
+		resp, err := t.doImageSearch(ctx, cand.Key, cand.Masked, body, count)
+		if err == nil {
+			t.pool.RecordSuccess(cand.Index, resp.Elapsed)
+			return resp, nil
+		}
+		lastErr = err
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			retryable := t.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
+			if !retryable {
+				return nil, err
+			}
+			continue
+		}
+		if ctx.Err() != nil {
+			t.pool.CancelAttempt(cand.Index)
+			return nil, ctx.Err()
+		}
+		t.pool.RecordFailure(cand.Index, 0, 0, err.Error())
+	}
+	return nil, lastErr
+}
+
+func (t *Tavily) doImageSearch(ctx context.Context, apiKey, keyHint string, body tavilySearchBody, limit int) (*ImageSearchResponse, error) {
+	start := time.Now()
+	raw, err := t.postJSON(ctx, t.cfg.BaseURL+"/search", apiKey, body)
+	if err != nil {
+		return nil, err
+	}
+	var parsed tavilySearchResp
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, NewAPIError("tavily", 0, 0, "decode image search response: "+err.Error(), err)
+	}
+	results := parseTavilyImages(parsed.Images, limit)
+	elapsed := time.Since(start)
+	return &ImageSearchResponse{
+		Provider:  "tavily",
+		KeyHint:   keyHint,
+		Query:     body.Query,
+		Results:   results,
+		Elapsed:   elapsed,
+		ElapsedMs: elapsed.Milliseconds(),
+	}, nil
+}
+
+func parseTavilyImages(rawItems []json.RawMessage, limit int) []ImageResult {
+	out := make([]ImageResult, 0, min(len(rawItems), limit))
+	seen := make(map[string]struct{}, len(rawItems))
+	for _, raw := range rawItems {
+		var imgURL, title string
+		var obj struct {
+			URL         string `json:"url"`
+			Description string `json:"description"`
+		}
+		if err := json.Unmarshal(raw, &obj); err == nil && strings.TrimSpace(obj.URL) != "" {
+			imgURL = strings.TrimSpace(obj.URL)
+			title = strings.TrimSpace(obj.Description)
+		} else {
+			var plain string
+			if err := json.Unmarshal(raw, &plain); err == nil {
+				imgURL = strings.TrimSpace(plain)
+			}
+		}
+		if imgURL == "" {
+			continue
+		}
+		if _, dup := seen[imgURL]; dup {
+			continue
+		}
+		seen[imgURL] = struct{}{}
+		out = append(out, ImageResult{
+			Title:    title,
+			ImageURL: imgURL,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func (t *Tavily) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
