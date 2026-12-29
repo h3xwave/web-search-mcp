@@ -363,6 +363,8 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 		}
 
 		trace := &provider.RoutingTrace{
+			RequestID:      req.RequestID,
+			DeadlineUnixMs: deadlineUnixMs(ctx),
 			Policy:         r.cfg.Routing.Policy,
 			Strategy:       strategy,
 			Intent:         string(hints.Intent),
@@ -400,6 +402,13 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 		}
 	}
 	return &out, nil
+}
+
+func deadlineUnixMs(ctx context.Context) int64 {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline.UnixMilli()
+	}
+	return 0
 }
 
 func (r *Router) resolveStrategy(override string, intent query.Intent, explicitProvider string) string {
@@ -443,7 +452,7 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 		}
 		errMsg := "nil response"
 		if err != nil {
-			errMsg = err.Error()
+			errMsg = provider.RedactAttemptError(err)
 		}
 		trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 			Provider:  p.Name(),
@@ -516,7 +525,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 			}
 			errMsg := "nil response"
 			if res.err != nil {
-				errMsg = res.err.Error()
+				errMsg = provider.RedactAttemptError(res.err)
 			}
 			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 				Provider:  res.name,
@@ -627,7 +636,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 				}
 				errMsg := "nil response"
 				if res.err != nil {
-					errMsg = res.err.Error()
+					errMsg = provider.RedactAttemptError(res.err)
 				}
 				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
 					Provider:  res.name,
