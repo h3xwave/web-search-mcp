@@ -1,8 +1,8 @@
 package keypool
 
 import (
-	"sync"
 	"errors"
+	"sync"
 	"net/http"
 	"testing"
 	"time"
