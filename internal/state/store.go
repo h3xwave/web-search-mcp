@@ -1,6 +1,8 @@
 package state
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +15,9 @@ import (
 
 const (
 	currentVersion   = 1
-	lockWait         = 5 * time.Second
-	lockStaleAfter   = 30 * time.Second
+	lockWait         = 2 * time.Second
+	lockStaleAfter   = 3 * time.Second
+	lockHeartbeat    = 500 * time.Millisecond
 	lockPollInterval = 25 * time.Millisecond
 )
 
@@ -22,6 +25,7 @@ var (
 	ErrUnsupportedVersion = errors.New("unsupported state file version")
 	ErrCorrupt            = errors.New("corrupt state file")
 	ErrLockTimeout        = errors.New("state file lock timeout")
+	ErrRecoveryRequired   = errors.New("state recovery required")
 )
 
 // KeySnapshot holds persisted non-secret telemetry for a single API key (keyed by SHA-256 hash).
@@ -33,7 +37,7 @@ type KeySnapshot struct {
 	Successes           int64     `json:"successes,omitempty"`
 	Failures            int64     `json:"failures,omitempty"`
 	LocalCallsMonth     int64     `json:"local_calls_month,omitempty"`
-	MonthKey            string    `json:"month_key,omitempty"` // YYYY-MM
+	MonthKey            string    `json:"month_key,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
 	QuotaUsed           int64     `json:"quota_used,omitempty"`
 	QuotaLimit          int64     `json:"quota_limit,omitempty"`
@@ -63,15 +67,16 @@ type ProviderStatsSnapshot struct {
 type File struct {
 	Version     int                               `json:"version"`
 	UpdatedAt   time.Time                         `json:"updated_at"`
-	Keys        map[string]map[string]KeySnapshot `json:"keys,omitempty"`         // provider -> keyHash -> snapshot
-	SearchStats map[string]ProviderStatsSnapshot  `json:"search_stats,omitempty"` // provider -> rolling stats
-	FetchStats  map[string]ProviderStatsSnapshot  `json:"fetch_stats,omitempty"`  // provider -> rolling stats
+	Keys        map[string]map[string]KeySnapshot `json:"keys,omitempty"`
+	SearchStats map[string]ProviderStatsSnapshot  `json:"search_stats,omitempty"`
+	FetchStats  map[string]ProviderStatsSnapshot  `json:"fetch_stats,omitempty"`
 }
 
 // Store handles atomic JSON persistence for key pools and rolling router statistics.
 type Store struct {
-	mu   sync.Mutex
-	path string
+	mu      sync.Mutex
+	path    string
+	blocked bool
 }
 
 // NewStore creates a Store for path (empty, "off", or "none" disables disk persistence).
@@ -84,12 +89,10 @@ func NewStore(path string) *Store {
 }
 
 // Path returns the backing file path (empty when disabled).
-func (s *Store) Path() string {
-	return s.path
-}
+func (s *Store) Path() string { return s.path }
 
-// Load reads persisted state from disk; returns an empty File if the file does not exist.
-// Invalid JSON and unsupported versions are moved aside before returning an error.
+// Load reads persisted state from disk. Invalid data is backed up and blocks future
+// writes until the caller explicitly repairs or removes the original state file.
 func (s *Store) Load() (*File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -119,18 +122,27 @@ func (s *Store) loadLocked() (*File, error) {
 		return f, err
 	}
 	if err := json.Unmarshal(raw, f); err != nil {
-		backup := s.backupCorrupt()
+		s.blocked = true
+		backup, backupErr := s.backupCorrupt(raw)
+		if backupErr != nil {
+			return emptyFile(), fmt.Errorf("%w: %v; backup failed: %w", ErrCorrupt, err, backupErr)
+		}
 		return emptyFile(), fmt.Errorf("%w: %v (backup=%s)", ErrCorrupt, err, backup)
 	}
 	if f.Version != currentVersion {
-		backup := s.backupCorrupt()
+		s.blocked = true
+		backup, backupErr := s.backupCorrupt(raw)
+		if backupErr != nil {
+			return emptyFile(), fmt.Errorf("%w: %d; backup failed: %w", ErrUnsupportedVersion, f.Version, backupErr)
+		}
 		return emptyFile(), fmt.Errorf("%w: %d (expected %d, backup=%s)", ErrUnsupportedVersion, f.Version, currentVersion, backup)
 	}
 	ensureMaps(f)
 	return f, nil
 }
 
-// Save atomically persists f to disk (temp file in same directory + rename).
+// Save atomically persists f to disk. A valid existing state is merged under the
+// same lock to prevent concurrent processes from losing disjoint key snapshots.
 func (s *Store) Save(f *File) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -138,7 +150,17 @@ func (s *Store) Save(f *File) error {
 	if s.path == "" || f == nil {
 		return nil
 	}
+	if s.blocked {
+		return ErrRecoveryRequired
+	}
 	return s.withFileLock(func() error {
+		existing, err := s.readCurrentLocked()
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			f = mergeFiles(existing, f)
+		}
 		f.Version = currentVersion
 		f.UpdatedAt = time.Now().UTC()
 
@@ -146,12 +168,10 @@ func (s *Store) Save(f *File) error {
 		if err != nil {
 			return err
 		}
-
 		dir := filepath.Dir(s.path)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-
 		tmp, err := os.CreateTemp(dir, ".web-search-mcp-state-*.tmp")
 		if err != nil {
 			return err
@@ -171,9 +191,6 @@ func (s *Store) Save(f *File) error {
 			_ = os.Remove(tmpName)
 			return err
 		}
-
-		// Replace destination (Windows os.Rename overwrites since Go 1.17+ on same volume;
-		// fallback remove+rename if needed).
 		if err := os.Rename(tmpName, s.path); err != nil {
 			_ = os.Remove(s.path)
 			if err2 := os.Rename(tmpName, s.path); err2 != nil {
@@ -183,6 +200,70 @@ func (s *Store) Save(f *File) error {
 		}
 		return nil
 	})
+}
+
+func (s *Store) readCurrentLocked() (*File, error) {
+	raw, err := os.ReadFile(s.path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := emptyFile()
+	if err := json.Unmarshal(raw, f); err != nil {
+		s.blocked = true
+		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	if f.Version != currentVersion {
+		s.blocked = true
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedVersion, f.Version)
+	}
+	ensureMaps(f)
+	return f, nil
+}
+
+func mergeFiles(existing, incoming *File) *File {
+	merged := &File{
+		Version:     currentVersion,
+		Keys:        cloneKeys(existing.Keys),
+		SearchStats: cloneStats(existing.SearchStats),
+		FetchStats:  cloneStats(existing.FetchStats),
+	}
+	for provider, snapshots := range incoming.Keys {
+		if merged.Keys[provider] == nil {
+			merged.Keys[provider] = make(map[string]KeySnapshot)
+		}
+		for key, snapshot := range snapshots {
+			merged.Keys[provider][key] = snapshot
+		}
+	}
+	for provider, snapshot := range incoming.SearchStats {
+		merged.SearchStats[provider] = snapshot
+	}
+	for provider, snapshot := range incoming.FetchStats {
+		merged.FetchStats[provider] = snapshot
+	}
+	return merged
+}
+
+func cloneKeys(in map[string]map[string]KeySnapshot) map[string]map[string]KeySnapshot {
+	out := make(map[string]map[string]KeySnapshot, len(in))
+	for provider, snapshots := range in {
+		out[provider] = make(map[string]KeySnapshot, len(snapshots))
+		for key, snapshot := range snapshots {
+			out[provider][key] = snapshot
+		}
+	}
+	return out
+}
+
+func cloneStats(in map[string]ProviderStatsSnapshot) map[string]ProviderStatsSnapshot {
+	out := make(map[string]ProviderStatsSnapshot, len(in))
+	for provider, snapshot := range in {
+		out[provider] = snapshot
+	}
+	return out
 }
 
 func emptyFile() *File {
@@ -206,13 +287,52 @@ func ensureMaps(f *File) {
 	}
 }
 
-func (s *Store) backupCorrupt() string {
+func (s *Store) backupCorrupt(raw []byte) (string, error) {
 	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
-	backup := s.path + ".corrupt-" + stamp
-	if err := os.Rename(s.path, backup); err == nil {
-		return backup
+	for i := 0; i < 100; i++ {
+		backup := fmt.Sprintf("%s.corrupt-%s-%02d", s.path, stamp, i)
+		file, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		_, writeErr := file.Write(raw)
+		syncErr := file.Sync()
+		closeErr := file.Close()
+		if writeErr != nil || syncErr != nil || closeErr != nil {
+			_ = os.Remove(backup)
+			if writeErr != nil {
+				return "", writeErr
+			}
+			if syncErr != nil {
+				return "", syncErr
+			}
+			return "", closeErr
+		}
+		if err := os.Remove(s.path); err != nil {
+			_ = os.Remove(backup)
+			return "", err
+		}
+		return backup, nil
 	}
-	return "<backup-failed>"
+	return "", fmt.Errorf("could not allocate unique backup name")
+}
+
+type fileLock struct {
+	path  string
+	token string
+	stop  chan struct{}
+	done  chan struct{}
+}
+
+func (l *fileLock) release() {
+	close(l.stop)
+	<-l.done
+	if token, err := readLockToken(l.path); err == nil && token == l.token {
+		_ = os.Remove(l.path)
+	}
 }
 
 func (s *Store) withFileLock(fn func() error) error {
@@ -226,18 +346,24 @@ func (s *Store) withFileLock(fn func() error) error {
 	lockPath := s.path + ".lock"
 	deadline := time.Now().Add(lockWait)
 	for {
+		token := newLockToken()
 		lock, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
-			_, _ = fmt.Fprintf(lock, "pid=%d\\ncreated=%s\\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
+			_, _ = fmt.Fprintf(lock, "token=%s\\npid=%d\\n", token, os.Getpid())
 			_ = lock.Close()
-			defer os.Remove(lockPath)
+			lease := &fileLock{path: lockPath, token: token, stop: make(chan struct{}), done: make(chan struct{})}
+			go lease.heartbeat()
+			defer lease.release()
 			return fn()
 		}
 		if !os.IsExist(err) {
 			return err
 		}
 		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > lockStaleAfter {
-			_ = os.Remove(lockPath)
+			reclaim := fmt.Sprintf("%s.reclaim-%s", lockPath, token)
+			if os.Rename(lockPath, reclaim) == nil {
+				_ = os.Remove(reclaim)
+			}
 			continue
 		}
 		if time.Now().After(deadline) {
@@ -245,4 +371,38 @@ func (s *Store) withFileLock(fn func() error) error {
 		}
 		time.Sleep(lockPollInterval)
 	}
+}
+
+func (l *fileLock) heartbeat() {
+	ticker := time.NewTicker(lockHeartbeat)
+	defer ticker.Stop()
+	defer close(l.done)
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-ticker.C:
+			if token, err := readLockToken(l.path); err != nil || token != l.token {
+				return
+			}
+			_ = os.Chtimes(l.path, time.Now(), time.Now())
+		}
+	}
+}
+
+func readLockToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	line := strings.SplitN(string(raw), "\n", 2)[0]
+	return strings.TrimPrefix(line, "token="), nil
+}
+
+func newLockToken() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err == nil {
+		return hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 }
