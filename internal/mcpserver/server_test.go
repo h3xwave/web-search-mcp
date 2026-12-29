@@ -72,7 +72,7 @@ func TestInMemoryMCPToolsEndToEnd(t *testing.T) {
 	// 1. tools/list exposes all 4 tools.
 	listResp, err := session.ListTools(ctx, nil)
 	if err != nil || len(listResp.Tools) != 4 {
-		t.Fatalf("ListTools expected 4 tools, got %d err=%v", len(listResp.Tools), err)
+		t.Fatalf("ListTools expected 5 tools, got %d err=%v", len(listResp.Tools), err)
 	}
 
 	// 2. web_search with fused strategy + explain trace.
