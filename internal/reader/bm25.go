@@ -18,11 +18,11 @@ const (
 
 // Section is a structural chunk of a Markdown page.
 type Section struct {
-	ID      string `json:"id"`
-	Heading string `json:"heading"`
-	Level   int    `json:"level"`
-	Text    string `json:"text"`
-	Chars   int    `json:"chars"`
+	ID      string  `json:"id"`
+	Heading string  `json:"heading"`
+	Level   int     `json:"level"`
+	Text    string  `json:"text"`
+	Chars   int     `json:"chars"`
 	Score   float64 `json:"score,omitempty"`
 }
 

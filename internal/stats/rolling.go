@@ -166,6 +166,7 @@ func (t *Tracker) AllSummaries(providers []string) map[string]Summary {
 //   - 24h Laplace-smoothed success rate (45%)
 //   - 24h P50/P90 latency responsiveness (30%)
 //   - live key/quota headroom ratio (25%)
+//
 // Cold providers with zero history receive neutral scores so configured search_order/fetch_order
 // serves as the natural tie-breaker.
 func (t *Tracker) AdaptiveScore(provider string, headroomRatio float64) float64 {
