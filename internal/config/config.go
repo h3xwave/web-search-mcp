@@ -43,6 +43,7 @@ type RoutingConfig struct {
 	HedgeDelay         time.Duration `yaml:"hedge_delay"`
 	FusionGrace        time.Duration `yaml:"fusion_grace"`
 	SearchCacheTTL     time.Duration `yaml:"search_cache_ttl"`
+	CacheMaxBytes      int64         `yaml:"cache_max_bytes"`
 	QueryHints         bool          `yaml:"query_hints"`
 	DefaultSearchCount int           `yaml:"default_search_count"`
 }
@@ -105,6 +106,7 @@ func Default() *Config {
 			HedgeDelay:         1200 * time.Millisecond,
 			FusionGrace:        2500 * time.Millisecond,
 			SearchCacheTTL:     2 * time.Minute,
+			CacheMaxBytes:      32 << 20,
 			QueryHints:         true,
 			DefaultSearchCount: 6,
 		},
@@ -276,6 +278,9 @@ func normalize(cfg *Config, configDir string) {
 	}
 	if cfg.Routing.SearchCacheTTL < 0 {
 		cfg.Routing.SearchCacheTTL = 0
+	}
+	if cfg.Routing.CacheMaxBytes <= 0 {
+		cfg.Routing.CacheMaxBytes = 32 << 20
 	}
 	if cfg.Routing.DefaultSearchCount <= 0 {
 		cfg.Routing.DefaultSearchCount = 6
