@@ -32,19 +32,21 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | zhihu_global | exa | you | duck | zhihu
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | zhihu_global | zhihu | jina | exa | you | duck
   search_order:
     - keenable
     - tavily
     - zhihu_global
+    - jina
     - exa
     - you
     - duck
     # - zhihu              # 可选知乎站内搜索（20 元/千次，对比 zhihu_global 为 5 元/千次）
-  # 抓取正文 provider 优先级：keenable | tavily | local（本地正文提取兜底）
+  # 抓取正文 provider 优先级：keenable | tavily | jina | local（本地正文提取兜底）
   fetch_order:
     - keenable
     - tavily
+    - jina
     - local
   # 路由策略：
   #   adaptive（默认）= 综合 24h 成功率、P50/P90 延迟和剩余 Key/配额水位
@@ -168,3 +170,11 @@ providers:
     region: ""                  # 可选地区，如 us-en / cn-zh
     safe_search: moderate       # off | moderate | strict
     user_agent: ""              # 留空使用内置浏览器 User-Agent
+
+
+  jina:
+    enabled: true
+    # Jina API key（也可通过 JINA_API_KEY 环境变量注入；本 provider 需配置 Key 才启用 Search 与 Reader）
+    api_key: ""
+    search_base_url: https://s.jina.ai
+    reader_base_url: https://r.jina.ai

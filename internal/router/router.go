@@ -80,12 +80,13 @@ func New(cfg *config.Config) *Router {
 	exa := provider.NewExa(cfg.Providers.Exa, apiClient, cfg.Providers.CooldownMax)
 	you := provider.NewYou(cfg.Providers.You, apiClient, cfg.Providers.CooldownMax)
 	duck := provider.NewDuck(cfg.Providers.Duck, apiClient)
+	jina := provider.NewJina(cfg.Providers.Jina, apiClient)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, exa, you, duck},
-		[]provider.Fetcher{keenable, tavily, local},
+		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, jina, exa, you, duck},
+		[]provider.Fetcher{keenable, tavily, jina, local},
 	)
 }
 
