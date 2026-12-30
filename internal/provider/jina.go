@@ -306,7 +306,7 @@ func parseJinaSearchText(raw string, limit int) []SearchResult {
 			default:
 				if value != "" {
 					snippet = append(snippet, value)
-			}
+				}
 			}
 			continue
 		}
