@@ -276,6 +276,9 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
+	if strings.TrimSpace(in.URL) != "" && len(in.URLs) > 0 {
+		return errorResult("provide either url or urls, not both"), nil, nil
+	}
 	urls := normalizeFetchURLs(in.URL, in.URLs)
 	if len(urls) == 0 {
 		return errorResult("url or urls is required"), nil, nil
@@ -615,11 +618,36 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int) 
 		}
 		b.WriteString(string(runeSlices[i][:limit]))
 		if rem := total - limit; rem > 0 {
-			fmt.Fprintf(&b, "\n\n[%d more characters cached: call web_read(url=%q, focus=\"...\") or web_fetch(url=%q, offset=%d) to read on]", rem, resp.URL, resp.URL, limit)
+			fmt.Fprintf(&b, "\n\n[%d more characters cached: %s]", rem, batchContinuationHint(item, limit))
 		}
 		b.WriteByte('\n')
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func batchContinuationHint(item provider.BatchFetchItem, offset int) string {
+	fetchArgs := []string{fmt.Sprintf("url=%q", item.URL)}
+	readArgs := []string{fmt.Sprintf("url=%q", item.URL)}
+	if item.Provider != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("provider=%q", item.Provider))
+		readArgs = append(readArgs, fmt.Sprintf("provider=%q", item.Provider))
+	}
+	if item.Prompt != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("prompt=%q", item.Prompt))
+	}
+	if item.ExtractDepth != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("extract_depth=%q", item.ExtractDepth))
+	}
+	if item.MaxAgeHours != nil {
+		value := fmt.Sprintf("%g", *item.MaxAgeHours)
+		fetchArgs = append(fetchArgs, "max_age_hours="+value)
+		readArgs = append(readArgs, "max_age_hours="+value)
+	}
+	fetch := fmt.Sprintf("web_fetch(%s, offset=%d)", strings.Join(fetchArgs, ", "), offset)
+	if item.Prompt == "" && item.ExtractDepth == "" {
+		return fmt.Sprintf("call web_read(%s) or %s to read on", strings.Join(readArgs, ", "), fetch)
+	}
+	return fmt.Sprintf("call %s to read on", fetch)
 }
 
 func formatBatchFetchErrors(items []provider.BatchFetchItem) string {
