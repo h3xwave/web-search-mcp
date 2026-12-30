@@ -43,9 +43,7 @@ func TestFirecrawlSearchAndFetch(t *testing.T) {
 			if body.URL != "https://example.com" || len(body.Formats) != 1 || body.Formats[0] != "markdown" {
 				t.Fatalf("scrape body = %+v", body)
 			}
-			_, _ = w.Write([]byte(`{"success":true,"data":{"markdown":"# Example
-
-content","metadata":{"title":"Example","sourceURL":"https://example.com"}}}`))
+			_, _ = w.Write([]byte(`{"success":true,"data":{"markdown":"# Example\\n\\ncontent","metadata":{"title":"Example","sourceURL":"https://example.com"}}}`))
 		default:
 			http.NotFound(w, r)
 		}
