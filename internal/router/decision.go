@@ -404,31 +404,17 @@ func (d *DecisionRouter) runFallbackModel(
 	res, reason := d.validateDecision(res, sortedCands)
 	if reason != "" {
 		d.fallbacks.Add(1)
-		if reason == "low_confidence" && d.cfg.CacheTTL > 0 {
-			d.putCache(cacheKey, decisionCacheEntry{
-				protocol:          d.fallback.protocol,
-				model:             d.fallback.model,
-				usedFallbackModel: true,
-				primaryError:      primaryErr,
-				fallback:          "low_confidence",
-				expiresAt:         d.now().Add(d.cfg.CacheTTL),
-			})
-		}
+		// Do not cache fallback-model results. A cache hit occurs before the
+		// primary cooldown probe, so caching here could hide recovery until the
+		// longer decision cache TTL expires.
 		return nil, d.buildTrace(d.fallback.protocol, d.fallback.model, res, reason, elapsedMs, false, true, primaryErr)
 	}
 
 	d.applied.Add(1)
 	d.fallbackModelApplied.Add(1)
-	if d.cfg.CacheTTL > 0 {
-		d.putCache(cacheKey, decisionCacheEntry{
-			result:            cloneDecisionResult(res),
-			protocol:          d.fallback.protocol,
-			model:             d.fallback.model,
-			usedFallbackModel: true,
-			primaryError:      primaryErr,
-			expiresAt:         d.now().Add(d.cfg.CacheTTL),
-		})
-	}
+	// Do not cache fallback-model decisions: cache lookup precedes the
+	// cooldown/half-open probe, and a cached fallback would prevent primary
+	// recovery for the full decision cache TTL.
 	return res, d.buildTrace(d.fallback.protocol, d.fallback.model, res, "", elapsedMs, false, true, primaryErr)
 }
 
