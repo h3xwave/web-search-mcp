@@ -296,7 +296,6 @@ func TestImageSearchAdaptiveFallbackOrderingAndNoCacheOnDegradedEmpty(t *testing
 	}
 }
 
-
 func TestImageFlightRefsKeepSharedContextForDelayedDoChan(t *testing.T) {
 	cfg := config.Default()
 	r := NewWithProviders(cfg, nil, nil)
