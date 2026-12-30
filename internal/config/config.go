@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +102,16 @@ type ProvidersConfig struct {
 	Duck                 DuckConfig      `yaml:"duck"`
 	Jina                 JinaConfig      `yaml:"jina"`
 	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
+	SearXNG              SearXNGConfig   `yaml:"searxng"`
+}
+
+type SearXNGConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	BaseURL    string   `yaml:"base_url"`
+	Categories string   `yaml:"categories"`
+	Engines    []string `yaml:"engines"`
+	Language   string   `yaml:"language"`
+	SafeSearch int      `yaml:"safesearch"`
 }
 
 type KeenableConfig struct {
@@ -201,7 +213,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "jina", "exa", "you", "duck"},
+			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "jina", "exa", "you", "searxng", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -263,6 +275,7 @@ func Default() *Config {
 			Duck:      DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
 			Jina:      JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
 			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
+			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 		},
 	}
 }
@@ -306,6 +319,26 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENABLED")); v != "" {
+		cfg.Providers.SearXNG.Enabled = parseBoolEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_BASE_URL")); v != "" {
+		cfg.Providers.SearXNG.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_CATEGORIES")); v != "" {
+		cfg.Providers.SearXNG.Categories = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENGINES")); v != "" {
+		cfg.Providers.SearXNG.Engines = dedupeKeys(strings.Split(v, ","))
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_LANGUAGE")); v != "" {
+		cfg.Providers.SearXNG.Language = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_SAFESEARCH")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Providers.SearXNG.SafeSearch = n
+		}
+	}
 	if v := firstEnv("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"); v != "" {
 		cfg.Providers.Firecrawl.APIKeys = SplitKeys(v)
 	}
@@ -472,6 +505,17 @@ func applyEnvOverrides(cfg *Config) {
 }
 
 func normalize(cfg *Config, configDir string) {
+	cfg.Providers.SearXNG.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.SearXNG.BaseURL), "/")
+	if cfg.Providers.SearXNG.BaseURL == "" {
+		cfg.Providers.SearXNG.BaseURL = "http://127.0.0.1:8888"
+	}
+	cfg.Providers.SearXNG.Categories = strings.TrimSpace(cfg.Providers.SearXNG.Categories)
+	cfg.Providers.SearXNG.Language = strings.TrimSpace(cfg.Providers.SearXNG.Language)
+	cfg.Providers.SearXNG.Engines = dedupeKeys(cfg.Providers.SearXNG.Engines)
+	if cfg.Providers.SearXNG.SafeSearch < 0 || cfg.Providers.SearXNG.SafeSearch > 2 {
+		cfg.Providers.SearXNG.SafeSearch = 1
+	}
+
 	cfg.Server.Transport = strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
 	if cfg.Server.Transport == "" {
 		cfg.Server.Transport = "stdio"
@@ -759,11 +803,17 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid providers.duck.safe_search %q", c.Providers.Duck.SafeSearch))
 	}
+	if c.Providers.SearXNG.Enabled {
+		u, err := url.Parse(c.Providers.SearXNG.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("invalid providers.searxng.base_url %q (want http:// or https:// URL)", c.Providers.SearXNG.BaseURL))
+		}
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "duck":
+		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "searxng", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, or duck)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {

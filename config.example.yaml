@@ -33,7 +33,7 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | zhihu | jina | exa | you | duck
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | zhihu | jina | exa | you | searxng | duck
   search_order:
     - keenable
     - tavily
@@ -42,6 +42,7 @@ routing:
     - jina
     - exa
     - you
+    - searxng
     - duck
     # - zhihu              # 可选知乎站内搜索（20 元/千次，对比 zhihu_global 为 5 元/千次）
   # 抓取正文 provider 优先级：keenable | tavily | firecrawl | jina | local（本地正文提取兜底）
@@ -198,3 +199,13 @@ providers:
     api_key: ""
     search_base_url: https://s.jina.ai
     reader_base_url: https://r.jina.ai
+
+  searxng:
+    enabled: false
+    # 自建 SearXNG 实例根地址（必须在 SearXNG settings.yml 的 search.formats 中启用 json，否则返回 403）
+    # 也可用环境变量 SEARXNG_ENABLED=true / SEARXNG_BASE_URL / SEARXNG_CATEGORIES / SEARXNG_ENGINES / SEARXNG_LANGUAGE / SEARXNG_SAFESEARCH
+    base_url: http://127.0.0.1:8888
+    categories: ""              # 可选，如 general / it / news
+    engines: []                 # 可选引擎 ID 列表（大小写敏感；与 categories 同时设置时为并集）
+    language: ""                # 可选语言，如 zh-CN / en-US
+    safesearch: 1               # 0（关闭）| 1（中等）| 2（严格）

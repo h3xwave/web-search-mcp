@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`firecrawl`、`zhihu_global`、`jina`、`exa`、`you`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`firecrawl`、`jina`、`local`。
+- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`firecrawl`、`zhihu_global`、`jina`、`exa`、`you`、`searxng`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`firecrawl`、`jina`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
@@ -106,9 +106,10 @@ providers:
 - `GET /api/v1/quota?APIIDs=zhihu_search`（或 `global_search`）用于同步当日免费剩余额度；该接口本身不消耗业务额度，每日额度按北京时间 00:00 重置。该额度只代表免费额度：同步后用于状态展示与路由加权，免费额度用完后不会直接禁用 Secret（账号有付费余额时仍可调用；余额不足时 API 返回 `30002`，程序按 402 触发冷却）。
 - 默认 `search_order` 为 `keenable, tavily, zhihu_global`；如果你的 `config.yaml` 显式写了 `search_order`，需要自行把 `zhihu_global` 加进去才会参与自动路由。`zhihu_global` 默认单价 5 元/千次，`zhihu` 站内搜索 20 元/千次，所以站内搜索默认不在自动路由链中；可用工具参数 `provider: "zhihu"` 调用，或把它手动加入 `search_order`（如放在 `zhihu_global` 之后）。免费额度用完后按实际成功调用次数计费，详情以开放平台价格页为准。
 
-### Jina / Exa / You.com / DuckDuckGo
+### Jina / Exa / You.com / SearXNG / DuckDuckGo
 
-- `jina` 使用 Jina Search 和 Reader API；Search 需要 `JINA_API_KEY`，Reader 适合 JS/PDF/清洁 Markdown。`exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
+- `jina` 使用 Jina Search 和 Reader API；Search 与 Reader 均需配置 `JINA_API_KEY`，Reader 适合 JS/PDF/清洁 Markdown。`exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
+- `searxng` 面向自建 SearXNG 实例，默认 `enabled: false`（需在配置文件设 `enabled: true` 或设环境变量 `SEARXNG_ENABLED=true`）。**前置条件**：必须在 SearXNG 的 `settings.yml` 中把 `json` 加入 `search.formats`，否则 `/search?format=json` 会返回 HTTP 403。`engines` 保留原始大小写；`web_search` 仅拉取第 1 页并在上游发送 `site:`/`-site:` 及本地兜底过滤。
 
 ## 2. 环境变量
 
@@ -154,6 +155,12 @@ JINA_READER_BASE_URL
 FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS
 FIRECRAWL_BASE_URL
 FIRECRAWL_KEY_STRATEGY
+SEARXNG_ENABLED
+SEARXNG_BASE_URL
+SEARXNG_CATEGORIES
+SEARXNG_ENGINES
+SEARXNG_LANGUAGE
+SEARXNG_SAFESEARCH
 ```
 
 多个 Key 可以使用逗号、换行或分号分隔。
@@ -240,7 +247,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`firecrawl`、`zhihu`、`zhihu_global`、`jina`、`exa`、`you`、`duck`）、策略、时间范围、域名过滤、`search_context_size` 和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`firecrawl`、`zhihu`、`zhihu_global`、`jina`、`exa`、`you`、`searxng`、`duck`）、策略、时间范围、域名过滤、`search_context_size` 和 explain。
 - `image_search`：图片搜索，默认沿用当前 `web_search` 路由顺序（如 `tavily` → `duck` 自动故障转移），也支持显式 `provider`（`tavily` / `duck`）、`region` 与 `safe_search`。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。

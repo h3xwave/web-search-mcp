@@ -137,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,duck"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,searxng,duck"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
@@ -373,5 +373,33 @@ func TestJinaEnvKeyEnablesDefaultProvider(t *testing.T) {
 	}
 	if !cfg.Providers.Jina.Enabled || cfg.Providers.Jina.APIKey != "jina-env-key" {
 		t.Fatalf("Jina should be enabled/configured from the environment: %+v", cfg.Providers.Jina)
+	}
+}
+
+func TestSearXNGConfigEnvAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEARXNG_ENABLED", "true")
+	t.Setenv("SEARXNG_BASE_URL", "https://searx.example:8888/")
+	t.Setenv("SEARXNG_ENGINES", "google, Torznab EZTV, google")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.Providers.SearXNG.Enabled || cfg.Providers.SearXNG.BaseURL != "https://searx.example:8888" {
+		t.Fatalf("unexpected SearXNG env config: %+v", cfg.Providers.SearXNG)
+	}
+	if got := strings.Join(cfg.Providers.SearXNG.Engines, ","); got != "google,Torznab EZTV" {
+		t.Fatalf("SearXNG engines should preserve case and dedupe, got %q", got)
+	}
+
+	bad := Default()
+	bad.Providers.SearXNG.Enabled = true
+	bad.Providers.SearXNG.BaseURL = "ftp://searx.local"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "providers.searxng.base_url") {
+		t.Fatalf("expected invalid searxng base_url error, got %v", err)
 	}
 }

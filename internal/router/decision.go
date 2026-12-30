@@ -109,6 +109,7 @@ var providerDescriptions = map[string]string{
 	"firecrawl":    "Web search and JavaScript-rendered page scraping with clean Markdown output and domain/recency filtering.",
 	"exa":          "Neural semantic search for research papers, niche technical blogs, company profiles, and conceptual discovery.",
 	"you":          "General web search with fresh news snippets and broad multilingual coverage.",
+	"searxng":      "Self-hosted meta-search instance aggregating multiple upstream engines; privacy-friendly and coverage depends on instance settings.",
 }
 
 func newDecisionRouter(cfg config.DecisionRouterConfig, proxyMode string, now func() time.Time) *DecisionRouter {
