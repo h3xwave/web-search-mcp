@@ -431,7 +431,6 @@ func TestBypassCacheDoesNotPolluteSharedCaches(t *testing.T) {
 	}
 }
 
-
 func TestFetchCacheSeparatesBudgetAndFreshnessWithoutSlidingTTL(t *testing.T) {
 	cfg := config.Default()
 	cfg.Routing.Policy = "ordered"
@@ -441,7 +440,9 @@ func TestFetchCacheSeparatesBudgetAndFreshnessWithoutSlidingTTL(t *testing.T) {
 	stub := &stubProvider{
 		name:       "keenable",
 		configured: true,
-		searchFn:   func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) { return nil, errors.New("unused") },
+		searchFn: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+			return nil, errors.New("unused")
+		},
 		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 			calls.Add(1)
 			return &provider.FetchResponse{Provider: "keenable", URL: req.URL, Content: fmt.Sprintf("fetch-%d", calls.Load())}, nil
