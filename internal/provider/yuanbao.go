@@ -113,9 +113,6 @@ func (y *Yuanbao) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	if query == "" {
 		return nil, NewRequestError(yuanbaoProviderName, "query is required")
 	}
-	if len(req.AllowedDomains) > 0 && len(req.BlockedDomains) > 0 {
-		return nil, NewRequestError(yuanbaoProviderName, "allowed_domains and blocked_domains cannot both be set for Yuanbao")
-	}
 	resultLimit := req.Count
 	if resultLimit <= 0 {
 		resultLimit = 10

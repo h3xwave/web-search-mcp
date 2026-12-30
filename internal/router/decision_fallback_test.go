@@ -16,7 +16,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/query"
 )
 
-func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
+func TestDecisionRouterFastFailoverCrossProtocolFallbackShortCache(t *testing.T) {
 	var primaryCalls, fallbackCalls atomic.Int64
 
 	// Primary (systemone) fails fast with HTTP 503.
@@ -101,21 +101,21 @@ func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
 		t.Fatalf("expected 1 primary + 1 fallback call, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
 	}
 
-	// A fallback result must not be cached: the next identical query must
-	// re-enter the primary path so cooldown recovery cannot be hidden by CacheTTL.
+	// A fallback result is cached only for a short TTL; the identical query
+	// should avoid a second primary + fallback call while that entry is fresh.
 	resp2, err := r.Search(context.Background(), provider.SearchRequest{Query: "could you explain golang context cancel best practices", Explain: true})
 	if err != nil {
 		t.Fatalf("Search 2 failed: %v", err)
 	}
-	if resp2.Provider != "tavily" || resp2.Trace == nil || resp2.Trace.Decision == nil || resp2.Trace.Decision.Cached || !resp2.Trace.Decision.UsedFallbackModel {
-		t.Fatalf("expected uncached fallback decision, got resp=%+v trace=%+v", resp2, resp2.Trace)
+	if resp2.Provider != "tavily" || resp2.Trace == nil || resp2.Trace.Decision == nil || !resp2.Trace.Decision.Cached || !resp2.Trace.Decision.UsedFallbackModel {
+		t.Fatalf("expected cached fallback decision, got resp=%+v trace=%+v", resp2, resp2.Trace)
 	}
-	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 2 {
-		t.Fatalf("expected a new primary + fallback call, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("expected cached fallback without new upstream calls, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
 	}
 
 	st := r.Status().DecisionRouter
-	if st == nil || st.FallbackProtocol != "openai" || st.FallbackModelCalls != 2 || st.FallbackModelApplied != 2 {
+	if st == nil || st.FallbackProtocol != "openai" || st.FallbackModelCalls != 1 || st.FallbackModelApplied != 1 {
 		t.Fatalf("unexpected decision router status: %+v", st)
 	}
 	rawStatus, _ := json.Marshal(st)

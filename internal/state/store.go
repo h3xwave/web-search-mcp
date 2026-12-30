@@ -25,7 +25,6 @@ var (
 	ErrUnsupportedVersion = errors.New("unsupported state file version")
 	ErrCorrupt            = errors.New("corrupt state file")
 	ErrLockTimeout        = errors.New("state file lock timeout")
-	ErrRecoveryRequired   = errors.New("state recovery required")
 )
 
 // KeySnapshot holds persisted non-secret telemetry for a single API key (keyed by SHA-256 hash).
@@ -75,9 +74,8 @@ type File struct {
 
 // Store handles atomic JSON persistence for key pools and rolling router statistics.
 type Store struct {
-	mu      sync.Mutex
-	path    string
-	blocked bool
+	mu   sync.Mutex
+	path string
 }
 
 // NewStore creates a Store for path (empty, "off", or "none" disables disk persistence).
@@ -92,8 +90,8 @@ func NewStore(path string) *Store {
 // Path returns the backing file path (empty when disabled).
 func (s *Store) Path() string { return s.path }
 
-// Load reads persisted state from disk. Invalid data is backed up and blocks future
-// writes until the caller explicitly repairs or removes the original state file.
+// Load reads persisted state from disk. Invalid data is backed up and an empty
+// current-version state is returned so later saves can rebuild the file.
 func (s *Store) Load() (*File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -145,9 +143,6 @@ func (s *Store) Save(f *File) error {
 
 	if s.path == "" || f == nil {
 		return nil
-	}
-	if s.blocked {
-		return ErrRecoveryRequired
 	}
 	return s.withFileLock(func() error {
 		existing, err := s.readCurrentLocked()

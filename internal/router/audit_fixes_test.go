@@ -132,6 +132,64 @@ func TestSingleflightWaiterTimeoutUnblocksImmediately(t *testing.T) {
 	}
 }
 
+func TestSingleflightAllCallersCancelStopsProviderWork(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.SearchOrder = []string{"keenable"}
+	cfg.Server.RequestTimeout = 5 * time.Second
+	cfg.Server.ProviderTimeout = 5 * time.Second
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	var once, cancelOnce sync.Once
+	p := &stubProvider{name: "keenable", configured: true, searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		cancelOnce.Do(func() { close(canceled) })
+		return nil, ctx.Err()
+	}}
+	r := NewWithProviders(cfg, []provider.Searcher{p}, nil)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh := make(chan error, 2)
+	go func() { _, err := r.Search(ctx1, provider.SearchRequest{Query: "shared"}); errCh <- err }()
+	<-started
+	go func() { _, err := r.Search(ctx2, provider.SearchRequest{Query: "shared"}); errCh <- err }()
+	time.Sleep(40 * time.Millisecond)
+	cancel1()
+	cancel2()
+	select {
+	case <-canceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("provider work continued after all callers canceled")
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-errCh:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("search caller did not unblock after cancellation")
+		}
+	}
+}
+
+func TestRouterSkipsIncompatibleAutoSearchers(t *testing.T) {
+	jina := &stubProvider{name: "jina", configured: true}
+	doubao := &stubProvider{name: "doubao", configured: true}
+	chain := []provider.Searcher{jina, doubao}
+	r := NewWithProviders(config.Default(), chain, nil)
+
+	filtered := r.filterSearchersForRequest(chain, provider.SearchRequest{Query: "go", AllowedDomains: []string{"go.dev"}}, "")
+	if len(filtered) != 1 || filtered[0].Name() != "doubao" {
+		t.Fatalf("Jina should be skipped for domain filters: %+v", filtered)
+	}
+	filtered = r.filterSearchersForRequest(chain, provider.SearchRequest{Query: strings.Repeat("x", 101)}, "")
+	if len(filtered) != 1 || filtered[0].Name() != "jina" {
+		t.Fatalf("Doubao should be skipped for queries over 100 runes: %+v", filtered)
+	}
+	explicit := r.filterSearchersForRequest(chain, provider.SearchRequest{Query: "go", AllowedDomains: []string{"go.dev"}}, "jina")
+	if len(explicit) != 2 {
+		t.Fatalf("explicit provider selection must not be filtered: %+v", explicit)
+	}
+}
+
 func TestStatusRedactsProxyAndDecisionURLCredentials(t *testing.T) {
 	cfg := config.Default()
 	cfg.Network.Proxy = "http://alice:topsecret@127.0.0.1:7897"

@@ -163,20 +163,16 @@ func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, err
 		return nil, err
 	}
 	var parsed jinaReaderResponse
-	content := string(raw)
-	title := ""
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		if strings.TrimSpace(parsed.Data.Content) == "" {
-			return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina Reader returned empty content")
-		}
-		content = parsed.Data.Content
-		title = strings.TrimSpace(parsed.Data.Title)
-		if parsed.Data.URL != "" {
-			target = parsed.Data.URL
-		}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, NewResponseError(jinaProviderName, "decode Jina Reader response: "+err.Error(), err)
 	}
+	content := parsed.Data.Content
 	if strings.TrimSpace(content) == "" {
 		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina Reader returned empty content")
+	}
+	title := strings.TrimSpace(parsed.Data.Title)
+	if parsed.Data.URL != "" {
+		target = parsed.Data.URL
 	}
 	if title == "" {
 		title = ExtractMarkdownTitle(content)

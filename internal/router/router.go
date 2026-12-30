@@ -56,6 +56,16 @@ type Router struct {
 	saveTimer *time.Timer
 
 	now func() time.Time
+
+	flightMu     sync.Mutex
+	searchFlight map[string]*flightRef
+	fetchFlight  map[string]*flightRef
+}
+
+type flightRef struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	refs   int
 }
 
 type fetchCacheEntry struct {
@@ -105,14 +115,16 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 		now = time.Now
 	}
 	r := &Router{
-		cfg:         cfg,
-		registry:    provider.NewRegistry(searchers, fetchers),
-		store:       state.NewStore(cfg.Server.StateFile),
-		searchStats: stats.NewTracker(now),
-		fetchStats:  stats.NewTracker(now),
-		fetchCache:  make(map[string]fetchCacheEntry),
-		searchCache: make(map[string]searchCacheEntry),
-		now:         now,
+		cfg:          cfg,
+		registry:     provider.NewRegistry(searchers, fetchers),
+		store:        state.NewStore(cfg.Server.StateFile),
+		searchStats:  stats.NewTracker(now),
+		fetchStats:   stats.NewTracker(now),
+		fetchCache:   make(map[string]fetchCacheEntry),
+		searchCache:  make(map[string]searchCacheEntry),
+		searchFlight: make(map[string]*flightRef),
+		fetchFlight:  make(map[string]*flightRef),
+		now:          now,
 	}
 
 	r.searchCoordinator = &SearchCoordinator{router: r}
@@ -415,8 +427,11 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	workCtx, flight, releaseFlight := r.acquireFlight(ctx, cacheKey, true)
+	defer releaseFlight()
 	var ranAsLeader atomic.Bool
 	ch := r.searchSF.DoChan(cacheKey, func() (result any, err error) {
+		defer r.finishFlight(cacheKey, true, flight)
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				result = nil
@@ -424,13 +439,6 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			}
 		}()
 		ranAsLeader.Store(true)
-		workTimeout := r.cfg.Server.RequestTimeout
-		if workTimeout <= 0 {
-			workTimeout = 45 * time.Second
-		}
-		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(ctx), workTimeout)
-		defer workCancel()
-
 		chain, err := r.resolveSearchChainWithHints(req.Provider, hints)
 		if err != nil {
 			return nil, err
@@ -438,6 +446,10 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 
 		effectiveReq := req
 		effectiveStrategy := strategy
+		chain = r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
+		if len(chain) == 0 {
+			return nil, errors.New("no search provider supports the requested constraints")
+		}
 		var decTrace *provider.DecisionTrace
 
 		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
@@ -528,6 +540,77 @@ func deadlineUnixMs(ctx context.Context) int64 {
 		return deadline.UnixMilli()
 	}
 	return 0
+}
+
+func (r *Router) acquireFlight(parent context.Context, key string, search bool) (context.Context, *flightRef, func()) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	flights := r.fetchFlight
+	if search {
+		flights = r.searchFlight
+	}
+	if flight, ok := flights[key]; ok {
+		flight.refs++
+		return flight.ctx, flight, func() { r.releaseFlight(key, search, flight) }
+	}
+	timeout := r.cfg.Server.RequestTimeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
+	flight := &flightRef{ctx: ctx, cancel: cancel, refs: 1}
+	flights[key] = flight
+	return ctx, flight, func() { r.releaseFlight(key, search, flight) }
+}
+
+func (r *Router) releaseFlight(key string, search bool, target *flightRef) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	flights := r.fetchFlight
+	if search {
+		flights = r.searchFlight
+	}
+	flight, ok := flights[key]
+	if !ok || flight != target {
+		return
+	}
+	flight.refs--
+	if flight.refs <= 0 {
+		delete(flights, key)
+		flight.cancel()
+	}
+}
+
+func (r *Router) finishFlight(key string, search bool, target *flightRef) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	flights := r.fetchFlight
+	if search {
+		flights = r.searchFlight
+	}
+	flight, ok := flights[key]
+	if !ok || flight != target {
+		return
+	}
+	delete(flights, key)
+	flight.cancel()
+}
+
+func (r *Router) filterSearchersForRequest(chain []provider.Searcher, req provider.SearchRequest, requested string) []provider.Searcher {
+	if requested != "" && !strings.EqualFold(requested, "auto") {
+		return chain
+	}
+	out := make([]provider.Searcher, 0, len(chain))
+	for _, p := range chain {
+		if p.Name() == "jina" && (len(req.AllowedDomains) > 0 || len(req.BlockedDomains) > 0 || req.RecencyDays > 0 || strings.TrimSpace(req.TimeRange) != "" || strings.TrimSpace(req.SearchDepth) != "" || strings.TrimSpace(req.Mode) != "") {
+			continue
+		}
+		if p.Name() == "doubao" && len([]rune(req.Query)) > 100 {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func (r *Router) resolveStrategy(override string, intent query.Intent, explicitProvider string) string {
@@ -816,8 +899,11 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	workCtx, flight, releaseFlight := r.acquireFlight(ctx, sfKey, false)
+	defer releaseFlight()
 	var ranAsLeader atomic.Bool
 	ch := r.fetchSF.DoChan(sfKey, func() (result any, err error) {
+		defer r.finishFlight(sfKey, false, flight)
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				result = nil
@@ -825,13 +911,6 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 			}
 		}()
 		ranAsLeader.Store(true)
-		workTimeout := r.cfg.Server.RequestTimeout
-		if workTimeout <= 0 {
-			workTimeout = 45 * time.Second
-		}
-		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(ctx), workTimeout)
-		defer workCancel()
-
 		chain, err := r.resolveFetchChain(req.Provider)
 		if err != nil {
 			return nil, err
@@ -959,7 +1038,7 @@ func (r *Router) resolveSearchChainWithHints(requested string, hints query.Hints
 
 	base := r.registry.Searchers(r.cfg.Routing.SearchOrder)
 	if len(base) == 0 {
-		return nil, errors.New("no search provider is configured (configure KEENABLE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, ZHIHU_ACCESS_SECRET, or enable duck in config.yaml or environment)")
+		return nil, errors.New("no search provider is configured (configure a provider API key or enable duck/searxng in config.yaml or environment)")
 	}
 	return r.rankSearchersWithHints(base, hints), nil
 }
@@ -1120,6 +1199,8 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 			return 0.04
 		case "zhihu_global":
 			return 0.12
+		case "doubao", "yuanbao":
+			return 0.10
 		default:
 			return 0
 		}

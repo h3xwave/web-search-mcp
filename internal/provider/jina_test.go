@@ -139,3 +139,14 @@ func TestJinaEmptySearchIsSuccessfulAndEmptyReaderJSONFails(t *testing.T) {
 		t.Fatal("expected empty Jina Reader JSON to fail")
 	}
 }
+
+func TestJinaReaderRejectsNonJSONSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("# raw markdown, not a JSON envelope"))
+	}))
+	defer srv.Close()
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
+		t.Fatal("expected non-JSON Jina Reader 200 to fail")
+	}
+}

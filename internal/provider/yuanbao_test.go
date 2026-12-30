@@ -50,11 +50,22 @@ func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
 	}
 }
 
-func TestYuanbaoRejectsConflictingDomainFilters(t *testing.T) {
-	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
-	_, err := p.Search(context.Background(), SearchRequest{Query: "go", AllowedDomains: []string{"go.dev"}, BlockedDomains: []string{"example.com"}})
-	if err == nil {
-		t.Fatalf("expected conflicting-domain error, got %v", err)
+func TestYuanbaoCombinesDomainFiltersLocally(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Response": map[string]any{"Pages": []any{
+			map[string]any{"title": "allowed", "url": "https://go.dev/a"},
+			map[string]any{"title": "blocked", "url": "https://example.com/b"},
+			map[string]any{"title": "other", "url": "https://other.example/c"},
+		}}})
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	resp, err := p.Search(context.Background(), SearchRequest{Query: "go", AllowedDomains: []string{"go.dev"}, BlockedDomains: []string{"example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].URL != "https://go.dev/a" {
+		t.Fatalf("combined domain filters = %+v", resp.Results)
 	}
 }
 
