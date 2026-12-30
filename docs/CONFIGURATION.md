@@ -256,8 +256,9 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 6. 安全边界
 
-- 状态文件只保存 Key 哈希、掩码、额度和性能数据，不保存原始 Key。
-- 默认拒绝 localhost、内网、链路本地和 metadata 地址。
+- 状态文件只保存 Key 哈希、掩码、额度和性能数据，不保存原始 Key；`providers_status` 与启动日志会对代理地址、决策路由与各 provider 的 `base_url` 剥离 userinfo 与 query 凭据。
+- HTTP 模式监听非回环地址（如 `0.0.0.0`）时强制要求配置 `server.bearer_token`，否则拒绝启动。
+- 本地抓取默认拒绝 localhost、内网、链路本地和 metadata 地址：直连模式下在 `DialContext` 执行严格公网 IP Pinning；代理模式下仅能做请求前本地 DNS 校验（best-effort，Clash Fake-IP `198.18.0.0/15` 或代理侧分流/DNS rebinding 仍依赖代理自身的出站 ACL，且仅代理可解析的域名需显式配置 `allow_private_urls=true`）。
 - `allow_private_urls=true` 会放宽本地抓取保护，应只在受控环境使用。
 - 不要把真实查询、Authorization、API Key 或状态文件提交到 benchmark 和 issue。
 - `routing.decision_router` 默认关闭；启用时会把查询文本发送到你配置的外部决策模型端点（可能产生模型费用并受其隐私策略约束），且 `decision_router.api_key` 不会写入状态文件或 `providers_status` 输出。

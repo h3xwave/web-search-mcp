@@ -242,38 +242,13 @@ func (k *Keenable) Search(ctx context.Context, req SearchRequest) (*SearchRespon
 		return k.doSearch(ctx, k.cfg.BaseURL+"/v1/search/public", "", "public", body)
 	}
 
-	candidates, err := k.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-
-	var lastErr error
-	attempted := 0
-	defer func() { k.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, k.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := k.doSearch(ctx, k.cfg.BaseURL+"/v1/search", cand.Key, cand.Masked, body)
-		if err == nil {
-			k.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := k.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			k.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		k.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (k *Keenable) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
@@ -298,38 +273,13 @@ func (k *Keenable) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse,
 		return k.doFetch(ctx, k.cfg.BaseURL+"/v1/fetch/public", "", "public", req.URL, body)
 	}
 
-	candidates, err := k.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-
-	var lastErr error
-	attempted := 0
-	defer func() { k.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, k.pool, func(cand keypool.Candidate) (*FetchResponse, time.Duration, error) {
 		resp, err := k.doFetch(ctx, k.cfg.BaseURL+"/v1/fetch", cand.Key, cand.Masked, req.URL, body)
-		if err == nil {
-			k.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := k.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			k.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		k.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (k *Keenable) doSearch(ctx context.Context, endpoint, apiKey, keyHint string, body keenableSearchBody) (*SearchResponse, error) {
@@ -340,7 +290,7 @@ func (k *Keenable) doSearch(ctx context.Context, endpoint, apiKey, keyHint strin
 	}
 	var parsed keenableSearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError("keenable", 0, 0, "decode search response: "+err.Error(), err)
+		return nil, NewResponseError("keenable", "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
@@ -373,7 +323,7 @@ func (k *Keenable) doFetch(ctx context.Context, endpoint, apiKey, keyHint, targe
 	}
 	var parsed keenableFetchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError("keenable", 0, 0, "decode fetch response: "+err.Error(), err)
+		return nil, NewResponseError("keenable", "decode fetch response: "+err.Error(), err)
 	}
 	if len(parsed.Results) == 0 {
 		return nil, NewAPIError("keenable", http.StatusBadRequest, 0, "empty results array")
@@ -430,8 +380,11 @@ func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payloa
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := ReadBodyLimited(resp.Body, 8<<20)
 	if err != nil {
+		if errors.Is(err, ErrResponseTooLarge) {
+			return nil, NewResponseError("keenable", err.Error(), err)
+		}
 		return nil, NewTransportError("keenable", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {

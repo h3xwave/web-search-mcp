@@ -229,14 +229,14 @@ func (p *Pool) Headroom() (healthy int, total int, quotaRatio float64) {
 	var sumRatio float64
 	for i := range p.slots {
 		s := &p.slots[i]
-		if isExhausted(s) {
+		if isExhausted(s, now) {
 			continue
 		}
 		if !s.coolingUntil.IsZero() && now.Before(s.coolingUntil) {
 			continue
 		}
 		healthy++
-		sumRatio += slotQuotaHeadroom(s)
+		sumRatio += slotQuotaHeadroom(s, now)
 	}
 	if healthy == 0 {
 		return 0, total, 0
@@ -284,7 +284,7 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	for i := 0; i < n; i++ {
 		s := &p.slots[i]
-		if isExhausted(s) {
+		if isExhausted(s, now) {
 			exhaustedCount++
 			continue
 		}
@@ -312,14 +312,14 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 			available = append(available, scoredSlot{
 				idx:      i,
 				halfOpen: true,
-				score:    p.scoreSlotLocked(s, true),
+				score:    p.scoreSlotLocked(s, true, now),
 			})
 			continue
 		}
 		available = append(available, scoredSlot{
 			idx:      i,
 			halfOpen: false,
-			score:    p.scoreSlotLocked(s, false),
+			score:    p.scoreSlotLocked(s, false, now),
 		})
 	}
 
@@ -359,7 +359,7 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 				return !available[i].halfOpen
 			}
 			si, sj := &p.slots[available[i].idx], &p.slots[available[j].idx]
-			hi, hj := slotQuotaHeadroom(si), slotQuotaHeadroom(sj)
+			hi, hj := slotQuotaHeadroom(si, now), slotQuotaHeadroom(sj, now)
 			if math.Abs(hi-hj) > 1e-6 {
 				return hi > hj
 			}
@@ -571,7 +571,7 @@ func (p *Pool) Snapshot() []KeyStatus {
 			st.QuotaSyncedAt = s.quotaSyncedAt.UTC().Format(time.RFC3339)
 		}
 		switch {
-		case isExhausted(s):
+		case isExhausted(s, now):
 			st.State = "exhausted"
 		case !s.coolingUntil.IsZero() && now.Before(s.coolingUntil):
 			st.State = "cooling"
@@ -651,9 +651,15 @@ func (p *Pool) ImportState(saved map[string]state.KeySnapshot) {
 	}
 }
 
-func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool) float64 {
+const defaultQuotaTTL = 24 * time.Hour
+
+func isQuotaStale(s *slot, now time.Time) bool {
+	return !s.quotaSyncedAt.IsZero() && now.Sub(s.quotaSyncedAt) >= defaultQuotaTTL
+}
+
+func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool, now time.Time) float64 {
 	// 1. Quota / usage headroom (55%): heavily favors keys with abundant remaining credits.
-	quotaScore := slotQuotaHeadroom(s)
+	quotaScore := slotQuotaHeadroom(s, now)
 
 	// 2. Latency score (25%): 0..1 where lower EMA latency scores higher (neutral 0.7 if unseen).
 	latencyScore := 0.7
@@ -673,32 +679,37 @@ func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool) float64 {
 	return total
 }
 
-func slotQuotaHeadroom(s *slot) float64 {
-	if s.quotaKnown {
-		if s.quotaLimit <= 0 {
-			return 0
+func slotQuotaHeadroom(s *slot, now time.Time) float64 {
+	if !isQuotaStale(s, now) {
+		if s.quotaKnown {
+			if s.quotaLimit <= 0 {
+				return 0
+			}
+			rem := float64(s.quotaLimit-s.quotaUsed) / float64(s.quotaLimit)
+			if rem < 0 {
+				return 0
+			}
+			if rem > 1 {
+				return 1
+			}
+			return rem
 		}
-		rem := float64(s.quotaLimit-s.quotaUsed) / float64(s.quotaLimit)
-		if rem < 0 {
-			return 0
+		if s.balanceKnown {
+			if s.balanceUSD <= 0 {
+				return 0
+			}
+			// Saturating curve approaching 1.0 as available USD grows.
+			return s.balanceUSD / (s.balanceUSD + 2.0)
 		}
-		if rem > 1 {
-			return 1
-		}
-		return rem
 	}
-	if s.balanceKnown {
-		if s.balanceUSD <= 0 {
-			return 0
-		}
-		// Saturating curve approaching 1.0 as available USD grows.
-		return s.balanceUSD / (s.balanceUSD + 2.0)
-	}
-	// When no live quota has been synced yet, prefer keys with fewer local calls this month.
+	// When no fresh live quota has been synced yet, prefer keys with fewer local calls this month.
 	return 1.0 / (1.0 + float64(s.localCallsMonth)/50.0)
 }
 
-func isExhausted(s *slot) bool {
+func isExhausted(s *slot, now time.Time) bool {
+	if isQuotaStale(s, now) {
+		return false
+	}
 	if s.quotaKnown && !s.quotaSoft && s.quotaLimit > 0 && s.quotaUsed >= s.quotaLimit {
 		return true
 	}

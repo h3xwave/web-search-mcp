@@ -253,3 +253,28 @@ func callMCPStatus(t *testing.T, url, token string, request map[string]any) (int
 	}
 	return resp.StatusCode, body
 }
+
+func TestBlackBoxHTTPNonLoopbackRefusesEmptyBearerToken(t *testing.T) {
+	binaryName := "web-search-mcp-auth-check"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binaryPath := filepath.Join(t.TempDir(), binaryName)
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), blackBoxBuildTimeout)
+	defer cancelBuild()
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", binaryPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build server: %v\n%s", err, out)
+	}
+
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelRun()
+	cmd := exec.CommandContext(runCtx, binaryPath, "--transport", "http", "--addr", "0.0.0.0:3430", "--state", "off", "--check")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected non-zero exit for 0.0.0.0 HTTP without bearer_token, got output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "bearer_token is required") {
+		t.Fatalf("expected bearer_token error message, got:\n%s", out)
+	}
+}

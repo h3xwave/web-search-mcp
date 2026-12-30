@@ -73,14 +73,16 @@ func newZhihu(cfg config.ZhihuConfig, client *http.Client, maxCooldown time.Dura
 	if scope == zhihuScopeGlobal {
 		name = zhihuGlobalProviderName
 	}
-	now := time.Now
-	return &Zhihu{
+	z := &Zhihu{
 		cfg:    cfg,
 		scope:  scope,
-		pool:   keypool.NewWithOptions(name, cfg.Secrets(), cfg.KeyStrategy, maxCooldown, now),
 		client: client,
-		now:    now,
+		now:    time.Now,
 	}
+	z.pool = keypool.NewWithOptions(name, cfg.Secrets(), cfg.KeyStrategy, maxCooldown, func() time.Time {
+		return z.now()
+	})
+	return z
 }
 
 func (z *Zhihu) Name() string {
@@ -262,39 +264,15 @@ func (z *Zhihu) Search(ctx context.Context, req SearchRequest) (*SearchResponse,
 		}
 	}
 
-	candidates, err := z.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
 	params := z.buildSearchParams(req)
 
-	var lastErr error
-	attempted := 0
-	defer func() { z.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, z.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := z.doSearch(ctx, cand.Key, cand.Masked, req, params)
-		if err == nil {
-			z.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := z.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			z.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		z.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req SearchRequest, params url.Values) (*SearchResponse, error) {
@@ -305,7 +283,7 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 	}
 	var parsed zhihuSearchResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("zhihu decode search response: %w", err)
+		return nil, NewResponseError(z.Name(), "zhihu decode search response: "+err.Error(), err)
 	}
 	if parsed.Code != 0 {
 		return nil, zhihuAPIError(z.Name(), parsed.Code, parsed.Message)
@@ -532,11 +510,7 @@ func (z *Zhihu) getJSON(ctx context.Context, path string, params url.Values, acc
 		return nil, err
 	}
 	if len(raw) > zhihuMaxResponseBytes {
-		return nil, &APIError{
-			Provider:   z.Name(),
-			StatusCode: http.StatusBadGateway,
-			Message:    "response exceeds maximum size",
-		}
+		return nil, NewAPIErrorWithPolicy(z.Name(), ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{
