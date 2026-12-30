@@ -106,6 +106,7 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	if count > 20 {
 		count = 20
 	}
+	start := time.Now()
 	body := jinaSearchBody{Query: q, Count: count}
 	raw, err := j.postJSON(ctx, j.searchBaseURL()+"/search", body, "text/plain")
 	if err != nil {
@@ -120,6 +121,7 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 		KeyHint:  config.MaskKey(j.cfg.APIKey),
 		Query:    q,
 		Results:  results,
+		Elapsed:  time.Since(start),
 	}, nil
 }
 
@@ -228,6 +230,29 @@ func (j *Jina) postJSON(ctx context.Context, endpoint string, payload any, accep
 	return raw, nil
 }
 
+func parseJinaNumberedField(line string) (string, string, bool) {
+	if !strings.HasPrefix(line, "[") {
+		return "", "", false
+	}
+	close := strings.IndexByte(line, ']')
+	if close <= 1 || close+1 >= len(line) {
+		return "", "", false
+	}
+	for _, r := range line[1:close] {
+		if r < '0' || r > '9' {
+			return "", "", false
+		}
+	}
+	rest := strings.TrimSpace(line[close+1:])
+	colon := strings.IndexByte(rest, ':')
+	if colon <= 0 {
+		return "", "", false
+	}
+	field := strings.ToLower(strings.TrimSpace(rest[:colon]))
+	value := strings.TrimSpace(rest[colon+1:])
+	return field, value, true
+}
+
 func parseJinaSearchText(raw string, limit int) []SearchResult {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	var out []SearchResult
@@ -258,6 +283,33 @@ func parseJinaSearchText(raw string, limit int) []SearchResult {
 			}
 			continue
 		}
+
+		// Current Jina text responses prefix each field with a result number,
+		// for example "[1] Title:", "[1] URL Source:" and "[1] Description:".
+		// Parse the labels before the generic URL fallback so labels never become
+		// result titles or snippets.
+		if field, value, ok := parseJinaNumberedField(line); ok {
+			switch field {
+			case "title":
+				if current.URL != "" {
+					flush()
+				}
+				current.Title = value
+			case "url", "url source":
+				current.URL = strings.TrimRight(value, ".,;:)]")
+			case "description", "snippet":
+				if value != "" {
+					snippet = append(snippet, value)
+			case "published", "published time", "date":
+				current.PublishedAt = value
+			default:
+				if value != "" {
+					snippet = append(snippet, value)
+			}
+			}
+			continue
+		}
+
 		if strings.HasPrefix(line, "## ") {
 			if current.URL != "" {
 				flush()
