@@ -688,7 +688,7 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck":
+		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck", "searxng":
 		default:
 			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
 		}
