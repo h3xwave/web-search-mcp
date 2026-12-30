@@ -38,8 +38,9 @@ type Hints struct {
 }
 
 var (
-	siteOpRe = regexp.MustCompile(`(?i)(^|\s)(-?)site:([^\s"']+)`)
-	yearRe   = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
+	siteOpRe   = regexp.MustCompile(`(?i)(^|\s)(-?)site:([^\s"']+)`)
+	yearRe     = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
+	codeWordRe = regexp.MustCompile(`(?i)\b(cli|mcp|sdk|rfc|api|rom|root|ssh|git|npm|pip|brew|curl|yaml|json|grpc|http|sql)\b`)
 )
 
 // ParseHints extracts explicit site:/-site: operators, bilingual (CN+EN) recency hints,
@@ -120,7 +121,8 @@ func ParseHints(raw string, now time.Time) Hints {
 	case containsAny(lower, "arxiv", "paper", "preprint", "doi", "benchmark", "论文", "综述", "学术") ||
 		hasDomainSuffix(h.AllowedDomains, "arxiv.org", "scholar.google.com", "semanticscholar.org", "ieee.org", "acm.org"):
 		h.Intent = IntentAcademic
-	case containsAny(lower, "github", "golang", "rust", "python", "typescript", "api reference", "sdk", "rfc", "kubectl", "docker", "postgres", "sqlite", "error", "exception", "文档", "源码", "报错", "接口") ||
+	case containsAny(lower, "github", "gitlab", "golang", "rust", "python", "typescript", "api reference", "kubectl", "kubernetes", "docker", "postgres", "sqlite", "linux", "openwrt", "bootloader", "magisk", "error", "exception", "文档", "源码", "报错", "接口", "开源", "刷机", "固件", "命令行", "插件", "脚本", "编译器") ||
+		codeWordRe.MatchString(lower) ||
 		hasDomainSuffix(h.AllowedDomains, "github.com", "pkg.go.dev", "docs.rs", "docs.python.org", "developer.mozilla.org"):
 		h.Intent = IntentCodeDocs
 	case h.FreshHint || containsAny(lower, "news", "price", "stock", "weather", "新闻", "行情", "股价", "发布"):
@@ -255,6 +257,9 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 			}
 			if cur.best.PublishedAt == "" && hit.PublishedAt != "" {
 				cur.best.PublishedAt = hit.PublishedAt
+			}
+			if cur.best.Meta == "" && hit.Meta != "" {
+				cur.best.Meta = hit.Meta
 			}
 		}
 	}

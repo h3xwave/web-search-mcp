@@ -60,7 +60,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, doubao, firecrawl, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), yuanbao, jina, exa, you, searxng, or duck"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, doubao, firecrawl, zhihu (Zhihu site Q&A/articles only), zhihu_global (Chinese web-wide search via Zhihu index; includes external Chinese media/blogs/GitHub, not limited to zhihu.com), yuanbao, jina, exa, you, searxng, or duck"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -137,7 +137,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_search",
-		Description: "Search the web with bilingual (CN/EN) intent-aware adaptive routing (optional decision model), smart quota-aware multi-key pooling, single/hedged/fused (RRF) strategies, and singleflight coalescing. Leave provider empty/auto for automatic routing, or pick explicitly (e.g. zhihu for Chinese community reviews/opinions, zhihu_global for Chinese web, keenable/tavily for English/global docs & research).",
+		Description: "Search the web with bilingual (CN/EN) intent-aware adaptive routing (optional decision model), smart quota-aware multi-key pooling, single/hedged/fused (RRF) strategies, and singleflight coalescing. Leave provider empty/auto for automatic routing, or pick explicitly (e.g. zhihu for Zhihu community reviews/opinions, zhihu_global for Chinese web-wide search including external Chinese media/blogs/GitHub, yuanbao/doubao for Chinese web, keenable/tavily/exa for English/global docs & research).",
 		Annotations: readOnlyOpen,
 	}, s.handleWebSearch)
 
@@ -462,6 +462,9 @@ func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
 				fmt.Fprintf(&b, " [%s]", strings.Join(r.Sources, "+"))
 			}
 			b.WriteByte('\n')
+			if r.Meta != "" {
+				fmt.Fprintf(&b, "[%s]\n", r.Meta)
+			}
 			if r.Snippet != "" {
 				b.WriteString(r.Snippet)
 				b.WriteByte('\n')

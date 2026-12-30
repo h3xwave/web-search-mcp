@@ -49,6 +49,7 @@ type SearchResult struct {
 	URL         string   `json:"url"`
 	Snippet     string   `json:"snippet"`
 	PublishedAt string   `json:"published_at,omitempty"`
+	Meta        string   `json:"meta,omitempty"`
 	Sources     []string `json:"sources,omitempty"`
 	RRFScore    float64  `json:"rrf_score,omitempty"`
 }

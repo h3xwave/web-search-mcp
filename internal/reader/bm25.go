@@ -453,6 +453,247 @@ func takeUpToRunes(sec Section, maxRunes int) Section {
 	return sec
 }
 
+// ExtractSnippet compresses an oversized search snippet to at most maxRunes runes
+// by BM25-ranking its paragraphs/sentences against query. When query has no matches
+// or the text cannot be split meaningfully, it falls back to a prefix slice.
+func ExtractSnippet(text, query string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return text
+	}
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	qTerms := dedupeQueryTerms(Tokenize(query))
+	chunks := splitSnippetChunks(text, maxRunes)
+	if len(qTerms) == 0 || len(chunks) <= 1 {
+		return string(runes[:maxRunes]) + "…"
+	}
+
+	n := len(chunks)
+	docTokens := make([][]string, n)
+	docFreq := make(map[string]int)
+	totalLen := 0
+	for i, c := range chunks {
+		toks := Tokenize(c)
+		docTokens[i] = toks
+		totalLen += len(toks)
+		seen := make(map[string]struct{}, len(toks))
+		for _, t := range toks {
+			seen[t] = struct{}{}
+		}
+		for t := range seen {
+			docFreq[t]++
+		}
+	}
+	avgDL := 1.0
+	if totalLen > 0 {
+		avgDL = float64(totalLen) / float64(n)
+	}
+
+	type scoredChunk struct {
+		idx   int
+		chars int
+		score float64
+	}
+	ranked := make([]scoredChunk, n)
+	bestScore := 0.0
+	for i := range chunks {
+		tf := make(map[string]float64)
+		for _, t := range docTokens[i] {
+			tf[t] += 1.0
+		}
+		effDL := math.Max(float64(len(docTokens[i])), 25.0)
+		score := 0.0
+		for _, qt := range qTerms {
+			freq := tf[qt]
+			if freq == 0 {
+				continue
+			}
+			df := float64(docFreq[qt])
+			idf := math.Log(1.0 + (float64(n)-df+0.5)/(df+0.5))
+			num := freq * (bm25K1 + 1.0)
+			den := freq + bm25K1*(1.0-bm25B+bm25B*(effDL/avgDL))
+			score += idf * (num / den)
+		}
+		cLen := len([]rune(chunks[i]))
+		if cLen < 40 {
+			score *= 0.35
+		}
+		if i == 0 && score > 0 {
+			score += 0.05 // keep natural intro on near-ties
+		}
+		if score > bestScore {
+			bestScore = score
+		}
+		ranked[i] = scoredChunk{idx: i, chars: cLen, score: score}
+	}
+	if bestScore <= 0 {
+		return string(runes[:maxRunes]) + "…"
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+
+	// Reserve small room for ellipsis markers so final length stays within budget.
+	budget := maxRunes
+	var chosen []int
+	used := 0
+	for _, rc := range ranked {
+		if len(chosen) > 0 && rc.score <= 0 {
+			break
+		}
+		sepCost := 0
+		if len(chosen) > 0 {
+			sepCost = 3 // "\n…\n"
+		}
+		if len(chosen) > 0 && used+sepCost+rc.chars > budget {
+			continue
+		}
+		chosen = append(chosen, rc.idx)
+		if rc.chars > budget-used-sepCost {
+			used = budget
+			break
+		}
+		used += sepCost + rc.chars
+	}
+	sort.Ints(chosen)
+
+	var b strings.Builder
+	if chosen[0] > 0 {
+		b.WriteString("…")
+	}
+	for i, idx := range chosen {
+		if i > 0 {
+			if idx == chosen[i-1]+1 {
+				b.WriteString("\n\n")
+			} else {
+				b.WriteString("\n…\n")
+			}
+		}
+		chunkText := chunks[idx]
+		if len(chosen) == 1 {
+			cr := []rune(chunkText)
+			if len(cr) > maxRunes {
+				chunkText = string(cr[:maxRunes])
+			}
+		}
+		b.WriteString(chunkText)
+	}
+	if chosen[len(chosen)-1] < n-1 || len([]rune(chunks[chosen[len(chosen)-1]])) > maxRunes {
+		b.WriteString("…")
+	}
+	return b.String()
+}
+
+func dedupeQueryTerms(terms []string) []string {
+	if len(terms) <= 1 {
+		return terms
+	}
+	seen := make(map[string]struct{}, len(terms))
+	out := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func splitSnippetChunks(text string, maxRunes int) []string {
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	rawParts := splitNonEmpty(norm, "\n\n")
+	if len(rawParts) < 2 {
+		rawParts = splitNonEmpty(norm, "\n")
+	}
+	if len(rawParts) < 2 {
+		rawParts = splitSentences(norm, 260)
+	}
+	if len(rawParts) < 2 {
+		return rawParts
+	}
+
+	// Merge tiny leading/heading fragments into neighboring paragraphs so headings stay with content.
+	var merged []string
+	for _, p := range rawParts {
+		if len(merged) > 0 && len([]rune(merged[len(merged)-1])) < 60 && len([]rune(merged[len(merged)-1]))+len([]rune(p))+2 <= maxRunes {
+			merged[len(merged)-1] = merged[len(merged)-1] + "\n" + p
+			continue
+		}
+		merged = append(merged, p)
+	}
+
+	// Split any single oversized chunk at sentence boundaries so BM25 can target relevant passages.
+	out := make([]string, 0, len(merged))
+	for _, p := range merged {
+		if len([]rune(p)) <= maxRunes {
+			out = append(out, p)
+			continue
+		}
+		sub := splitSentences(p, maxRunes/2)
+		if len(sub) > 1 {
+			out = append(out, sub...)
+		} else {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func splitNonEmpty(s, sep string) []string {
+	parts := strings.Split(s, sep)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func splitSentences(s string, targetRunes int) []string {
+	if targetRunes < 80 {
+		targetRunes = 80
+	}
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) == 0 {
+		return nil
+	}
+	var out []string
+	start := 0
+	for i := 0; i < len(runes); i++ {
+		if i-start+1 < targetRunes {
+			continue
+		}
+		switch runes[i] {
+		case '。', '！', '？', '\n':
+			if seg := strings.TrimSpace(string(runes[start : i+1])); seg != "" {
+				out = append(out, seg)
+			}
+			start = i + 1
+		case '.', '!', '?':
+			if i+1 == len(runes) || unicode.IsSpace(runes[i+1]) {
+				if seg := strings.TrimSpace(string(runes[start : i+1])); seg != "" {
+					out = append(out, seg)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if start < len(runes) {
+		if seg := strings.TrimSpace(string(runes[start:])); seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
 func isStopWord(w string) bool {
 	switch w {
 	case "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "not", "but", "can", "all", "your", "you", "into", "about", "how", "what", "when", "where", "why":

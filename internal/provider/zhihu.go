@@ -241,13 +241,17 @@ type zhihuSearchResponse struct {
 }
 
 type zhihuSearchItem struct {
-	Title       string `json:"Title"`
-	ContentType string `json:"ContentType"`
-	ContentID   string `json:"ContentID"`
-	ContentText string `json:"ContentText"`
-	URL         string `json:"Url"`
-	CreateTime  int64  `json:"CreateTime"`
-	EditTime    int64  `json:"EditTime"`
+	Title           string `json:"Title"`
+	ContentType     string `json:"ContentType"`
+	ContentID       string `json:"ContentID"`
+	ContentText     string `json:"ContentText"`
+	URL             string `json:"Url"`
+	CreateTime      int64  `json:"CreateTime"`
+	EditTime        int64  `json:"EditTime"`
+	VoteUpCount     int64  `json:"VoteUpCount"`
+	CommentCount    int64  `json:"CommentCount"`
+	AuthorName      string `json:"AuthorName"`
+	AuthorBadgeText string `json:"AuthorBadgeText"`
 }
 
 // Search runs zhihu_search (site scope) or global_search (global scope), trying keys in
@@ -308,6 +312,7 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 			URL:         strings.TrimSpace(item.URL),
 			Snippet:     cleanZhihuText(item.ContentText),
 			PublishedAt: zhihuTimestamp(ts),
+			Meta:        formatZhihuMeta(item),
 			Sources:     []string{z.Name()},
 		})
 	}
@@ -325,6 +330,49 @@ func zhihuItemTimestamp(item zhihuSearchItem) int64 {
 		return item.EditTime
 	}
 	return item.CreateTime
+}
+
+func isZhihuContentURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "zhihu.com" || strings.HasSuffix(host, ".zhihu.com")
+}
+
+// formatZhihuMeta surfaces engagement and author quality signals for Zhihu items
+// while keeping external web pages returned by global_search free of meaningless zero counts.
+func formatZhihuMeta(item zhihuSearchItem) string {
+	ct := strings.TrimSpace(item.ContentType)
+	isZhihu := ct != "" || isZhihuContentURL(item.URL)
+	if !isZhihu {
+		return ""
+	}
+	var parts []string
+	switch strings.ToLower(ct) {
+	case "answer":
+		parts = append(parts, "知乎回答")
+	case "article":
+		parts = append(parts, "知乎专栏")
+	default:
+		if ct != "" {
+			parts = append(parts, ct)
+		}
+	}
+	parts = append(parts, fmt.Sprintf("赞同 %d", item.VoteUpCount), fmt.Sprintf("评论 %d", item.CommentCount))
+	if author := cleanZhihuText(item.AuthorName); author != "" {
+		if badge := cleanZhihuText(item.AuthorBadgeText); badge != "" {
+			parts = append(parts, fmt.Sprintf("作者：%s（%s）", author, badge))
+		} else {
+			parts = append(parts, fmt.Sprintf("作者：%s", author))
+		}
+	}
+	// Highlight long-lived answers or SEO-refreshed old articles when EditTime is >180d after CreateTime.
+	if item.CreateTime > 0 && item.EditTime > 0 && item.EditTime-item.CreateTime > 180*86400 {
+		parts = append(parts, "初发："+time.Unix(item.CreateTime, 0).UTC().Format("2006-01-02"))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func zhihuGlobalDomainFilterUnsupported(req SearchRequest) bool {
