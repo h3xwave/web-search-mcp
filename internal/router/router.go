@@ -613,11 +613,10 @@ func (r *Router) finishFlight(key string, search bool, target *flightRef) {
 	if !ok || flight != target {
 		return
 	}
-	if search {
-		r.searchSF.Forget(key)
-	} else {
-		r.fetchSF.Forget(key)
-	}
+	// DoChan broadcasts and removes the completed call only after this callback
+	// returns. Do not call Group.Forget on the normal completion path here: doing
+	// so opens a window where a new caller can start a duplicate upstream request.
+	// releaseFlight retains Forget for the explicit all-waiters-cancelled path.
 	delete(flights, key)
 	flight.cancel()
 }
