@@ -12,6 +12,7 @@ import (
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/provider"
+	"github.com/h3xwave/web-search-mcp/internal/query"
 )
 
 func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
@@ -484,5 +485,30 @@ func TestDecisionRouterGeminiDecisionsFailoverAndEndpoints(t *testing.T) {
 	dec := resp.Trace.Decision
 	if dec == nil || !dec.UsedFallbackModel || dec.Protocol != "gemini" || dec.Model != "gemini-decision-1" || !dec.Fresh {
 		t.Fatalf("unexpected gemini decision trace: %+v", dec)
+	}
+}
+
+
+func TestDecisionRouterCallerCancellationDoesNotTripCooldown(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.SearchOrder = []string{"keenable", "tavily"}
+	cfg.Routing.DecisionRouter = config.DecisionRouterConfig{
+		Enabled:                 true,
+		Protocol:                "systemone",
+		BaseURL:                 "http://127.0.0.1:1",
+		Model:                   "drex-latest",
+		Timeout:                 time.Second,
+		PrimaryFailureThreshold: 1,
+		PrimaryCooldown:         5 * time.Minute,
+	}
+	r := NewWithProviders(cfg, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, trace := r.decisionRouter.Decide(ctx, provider.SearchRequest{Query: "cancelled"}, query.Hints{}, []string{"keenable", "tavily"})
+	if trace == nil || trace.Fallback == "" {
+		t.Fatalf("expected cancellation fallback trace, got %+v", trace)
+	}
+	if r.decisionRouter.Status().PrimaryCoolingDown {
+		t.Fatal("caller cancellation must not trip primary cooldown")
 	}
 }
