@@ -31,10 +31,11 @@
 - **Singleflight 并发合并 + 双层缓存**：同一时刻并发发出相同 `web_search` 或 `web_fetch` 请求时自动合并为 1 次上游调用；`web_search` 默认 2m 短缓存（可 `no_cache=true` 绕过），`web_fetch` 默认 10m 缓存（`offset` 分页与 `web_read` 零重复扣费）。
 
 ### 3. 5 个 MCP 工具与双传输
-- `web_search`：支持 `provider`（`keenable`、`tavily`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`exa`、`you`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `zhihu_global`（已有配置显式写了 `search_order` 时需手动加入）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+- `web_search`：支持 `provider`（`keenable`、`tavily`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`exa`、`you`、`duck`、`firecrawl`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `zhihu_global` 和 `firecrawl`（已有配置显式写了 `search_order` 时需手动加入）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `image_search`：沿用当前 `web_search` 路由顺序与健康度（支持 `tavily` 自动故障转移至 `duck`，也可通过 `provider` 显式指定），返回图片直链与来源元数据。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
+- `web_fetch` / `web_read`：可通过 `provider=firecrawl` 使用 Firecrawl v2 Scrape，返回 JavaScript 渲染后的 Markdown（需配置 `FIRECRAWL_API_KEY`）。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
 
 ## 构建与运行
