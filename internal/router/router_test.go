@@ -391,3 +391,41 @@ func TestSearchContextSizeTruncatesLocalSnippetBudget(t *testing.T) {
 		t.Fatalf("snippet was not truncated: %q", resp.Results[0].Snippet)
 	}
 }
+
+func TestBypassCacheDoesNotPolluteSharedCaches(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchOrder = []string{"keenable"}
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	var searchCalls, fetchCalls atomic.Int32
+	stub := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			searchCalls.Add(1)
+			return &provider.SearchResponse{Provider: "keenable", Query: req.Query, Results: []provider.SearchResult{{Title: "live", URL: "https://example.com/live"}}}, nil
+		},
+		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			fetchCalls.Add(1)
+			return &provider.FetchResponse{Provider: "keenable", URL: req.URL, Content: "live content"}, nil
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{stub}, []provider.Fetcher{stub})
+	live, err := r.Search(context.Background(), provider.SearchRequest{Query: "live", NoCache: true})
+	if err != nil || live.Cached {
+		t.Fatalf("no_cache search should be live: %+v err=%v", live, err)
+	}
+	normal, err := r.Search(context.Background(), provider.SearchRequest{Query: "live"})
+	if err != nil || normal.Cached || searchCalls.Load() != 2 {
+		t.Fatalf("normal search must not hit no_cache result: %+v err=%v calls=%d", normal, err, searchCalls.Load())
+	}
+	zero := 0.0
+	fetchLive, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/live", MaxAgeHours: &zero})
+	if err != nil || fetchLive.Cached {
+		t.Fatalf("max_age_hours=0 fetch should be live: %+v err=%v", fetchLive, err)
+	}
+	fetchNormal, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/live"})
+	if err != nil || fetchNormal.Cached || fetchCalls.Load() != 2 {
+		t.Fatalf("normal fetch must not hit live result: %+v err=%v calls=%d", fetchNormal, err, fetchCalls.Load())
+	}
+}

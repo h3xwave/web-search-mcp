@@ -178,7 +178,7 @@ func TestKnownZeroQuotaHasZeroHeadroomAndRanksBelowAvailableKey(t *testing.T) {
 	pool.UpdateQuota(0, QuotaInfo{Used: 0, Limit: 0, QuotaKnown: true, Soft: true, SyncedAt: now})
 	pool.UpdateQuota(1, QuotaInfo{Used: 0, Limit: 100, QuotaKnown: true, Soft: true, SyncedAt: now})
 
-	if got := slotQuotaHeadroom(&pool.slots[0]); got != 0 {
+	if got := slotQuotaHeadroom(&pool.slots[0], now); got != 0 {
 		t.Fatalf("known zero quota headroom = %v, want 0", got)
 	}
 	if healthy, total, ratio := pool.Headroom(); healthy != 2 || total != 2 || ratio <= 0 || ratio >= 1 {
@@ -280,4 +280,30 @@ func TestHalfOpenLeaseReleaseAndCancel(t *testing.T) {
 	if got := pool.Snapshot()[0].State; got != "healthy" {
 		t.Fatalf("successful half-open probe left key in state %q", got)
 	}
+}
+
+func TestQuotaExhaustedExpiresAfterTTL(t *testing.T) {
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	pool := NewWithClock("test", []string{"key-a", "key-b"}, StrategySmart, func() time.Time { return now })
+
+	pool.UpdateQuota(0, QuotaInfo{QuotaKnown: true, Used: 100, Limit: 100, SyncedAt: now})
+	pool.UpdateQuota(1, QuotaInfo{BalanceKnown: true, BalanceUSD: 0, SyncedAt: now})
+
+	if healthy, total, _ := pool.Headroom(); healthy != 0 || total != 2 {
+		t.Fatalf("expected both keys exhausted immediately, got healthy=%d total=%d", healthy, total)
+	}
+	if _, err := pool.PickOrder(); err == nil {
+		t.Fatalf("expected AllCoolingError while both keys exhausted")
+	}
+
+	// After defaultQuotaTTL (24h), stale exhausted snapshots expire so keys can be retried/re-synced.
+	now = now.Add(25 * time.Hour)
+	if healthy, total, _ := pool.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("expected stale exhausted quota to expire after 24h, got healthy=%d total=%d", healthy, total)
+	}
+	cands, err := pool.PickOrder()
+	if err != nil || len(cands) != 2 {
+		t.Fatalf("expected 2 eligible keys after quota TTL expiry, got %+v err=%v", cands, err)
+	}
+	pool.ReleaseUnused(cands, 0)
 }

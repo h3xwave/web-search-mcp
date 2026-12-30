@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -305,6 +306,74 @@ func NewRequestError(provider, message string, causes ...error) *APIError {
 		cause = causes[0]
 	}
 	return NewAPIErrorWithPolicy(provider, ErrorScopeRequest, false, 0, 0, message, cause)
+}
+
+// NewResponseError marks a corrupt or oversized HTTP 200 upstream response as
+// non-retryable across keys so broken payloads do not cool down healthy API keys.
+func NewResponseError(provider, message string, cause error) *APIError {
+	return NewAPIErrorWithPolicy(provider, ErrorScopeProvider, false, 0, 0, message, cause)
+}
+
+// ReadBodyLimited reads up to maxBytes from r and returns an explicit error if the
+// stream exceeds maxBytes rather than silently truncating JSON mid-payload.
+func ReadBodyLimited(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return io.ReadAll(r)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeded %d bytes", maxBytes)
+	}
+	return raw, nil
+}
+
+// runKeyedPool executes fn across keypool candidates, prioritizing caller cancellation
+// before error classification so timeouts and hedged/fused cancellations never cool down keys.
+func runKeyedPool[T any](
+	ctx context.Context,
+	pool *keypool.Pool,
+	fn func(cand keypool.Candidate) (T, time.Duration, error),
+) (T, error) {
+	var zero T
+	candidates, err := pool.PickOrder()
+	if err != nil {
+		return zero, err
+	}
+
+	var lastErr error
+	attempted := 0
+	defer func() { pool.ReleaseUnused(candidates, attempted) }()
+
+	for _, cand := range candidates {
+		attempted++
+		resp, elapsed, err := fn(cand)
+		if err == nil {
+			pool.RecordSuccess(cand.Index, elapsed)
+			return resp, nil
+		}
+		if ctx.Err() != nil {
+			pool.CancelAttempt(cand.Index)
+			return zero, ctx.Err()
+		}
+		lastErr = err
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			if !apiErr.IsRetryable() {
+				pool.CancelAttempt(cand.Index)
+				return zero, err
+			}
+			retryable := pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
+			if !retryable {
+				return zero, err
+			}
+			continue
+		}
+		pool.RecordFailure(cand.Index, 0, 0, err.Error())
+	}
+	return zero, lastErr
 }
 
 // EffectiveScope returns the explicit scope or a conservative status-based default.

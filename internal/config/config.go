@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -732,6 +734,9 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid server.transport %q (want stdio or http)", c.Server.Transport))
 	}
+	if c.Server.Transport == "http" && strings.TrimSpace(c.Server.BearerToken) == "" && !isLoopbackListenAddr(c.Server.Addr) {
+		errs = append(errs, fmt.Errorf("server.bearer_token is required when server.transport is %q and server.addr (%q) listens on a non-loopback address", c.Server.Transport, c.Server.Addr))
+	}
 	switch c.Routing.Policy {
 	case "adaptive", "ordered", "round_robin", "fastest", "cheapest":
 	default:
@@ -840,6 +845,23 @@ func SplitCSV(raw string) []string {
 }
 
 // MaskKey returns a safe redacted preview of an API key for logs and status output.
+func isLoopbackListenAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = trimmed
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return host != ""
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func MaskKey(key string) string {
 	k := strings.TrimSpace(key)
 	if len(k) == 0 {
