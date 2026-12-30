@@ -124,15 +124,6 @@ type SearXNGConfig struct {
 	SafeSearch int      `yaml:"safesearch"`
 }
 
-type YuanbaoConfig struct {
-	Enabled     bool     `yaml:"enabled"`
-	APIKeys     []string `yaml:"api_keys"`
-	KeyStrategy string   `yaml:"key_strategy"`
-	BaseURL     string   `yaml:"base_url"`
-	VersionID   string   `yaml:"version_id"`
-	Switch      string   `yaml:"switch"`
-}
-
 type KeenableConfig struct {
 	Enabled     bool     `yaml:"enabled"`
 	APIKeys     []string `yaml:"api_keys"`
