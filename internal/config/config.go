@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,16 +54,32 @@ type RoutingConfig struct {
 // DecisionRouterConfig configures an optional external decision model (System One
 // /v1/systemone or OpenAI-compatible /v1/chat/completions) that classifies queries
 // across healthy search providers and silently falls back to local rules on timeout/error.
+type DecisionRouterFallbackConfig struct {
+	Protocol string        `yaml:"protocol"` // openai (default) | systemone | gemini
+	BaseURL  string        `yaml:"base_url"` // e.g. http://127.0.0.1:3000, https://generativelanguage.googleapis.com, or https://api.siliconflow.com/v1
+	APIKey   string        `yaml:"api_key"`  // optional API key / Bearer token (never logged/exported)
+	Model    string        `yaml:"model"`    // e.g. gemini-decision-1 or Qwen/Qwen2.5-7B-Instruct
+	Timeout  time.Duration `yaml:"timeout"`  // defaults to primary decision_router.timeout
+}
+
+// Configured reports whether a fallback decision endpoint has been configured.
+func (f DecisionRouterFallbackConfig) Configured() bool {
+	return strings.TrimSpace(f.BaseURL) != "" || strings.TrimSpace(f.Model) != ""
+}
+
 type DecisionRouterConfig struct {
-	Enabled       bool          `yaml:"enabled"`
-	Protocol      string        `yaml:"protocol"`       // systemone (default) | openai
-	BaseURL       string        `yaml:"base_url"`       // e.g. http://127.0.0.1:3000
-	APIKey        string        `yaml:"api_key"`        // optional Bearer token (never logged/exported)
-	Model         string        `yaml:"model"`          // e.g. drex-latest
-	Timeout       time.Duration `yaml:"timeout"`        // hard ceiling before silent fallback to rules
-	CacheTTL      time.Duration `yaml:"cache_ttl"`      // decision cache TTL (0 disables decision cache)
-	MinConfidence float64       `yaml:"min_confidence"` // minimum confidence to override rule ranking (0..1)
-	AllowStrategy bool          `yaml:"allow_strategy"` // allow upgrading single -> fused/hedged when strategy unset/auto
+	Enabled                 bool                         `yaml:"enabled"`
+	Protocol                string                       `yaml:"protocol"`                  // systemone (default) | gemini | openai
+	BaseURL                 string                       `yaml:"base_url"`                  // e.g. http://127.0.0.1:3000 or https://generativelanguage.googleapis.com
+	APIKey                  string                       `yaml:"api_key"`                   // optional API key / Bearer token (never logged/exported)
+	Model                   string                       `yaml:"model"`                     // e.g. drex-latest or gemini-decision-1
+	Timeout                 time.Duration                `yaml:"timeout"`                   // hard ceiling before silent fallback to rules
+	CacheTTL                time.Duration                `yaml:"cache_ttl"`                 // decision cache TTL (0 disables decision cache)
+	MinConfidence           float64                      `yaml:"min_confidence"`            // minimum confidence to override rule ranking (0..1)
+	AllowStrategy           bool                         `yaml:"allow_strategy"`            // allow upgrading single -> fused/hedged when strategy unset/auto
+	PrimaryFailureThreshold int                          `yaml:"primary_failure_threshold"` // consecutive primary failures before entering cooldown (default 3)
+	PrimaryCooldown         time.Duration                `yaml:"primary_cooldown"`          // cooldown duration to route directly to fallback (default 5m)
+	Fallback                DecisionRouterFallbackConfig `yaml:"fallback"`                  // optional cross-protocol backup decision model
 }
 
 type FetchConfig struct {
@@ -75,15 +92,17 @@ type FetchConfig struct {
 }
 
 type ProvidersConfig struct {
-	QuotaRefreshInterval time.Duration  `yaml:"quota_refresh_interval"`
-	CooldownMax          time.Duration  `yaml:"cooldown_max"`
-	Keenable             KeenableConfig `yaml:"keenable"`
-	Tavily               TavilyConfig   `yaml:"tavily"`
-	Zhihu                ZhihuConfig    `yaml:"zhihu"`
-	Exa                  ExaConfig      `yaml:"exa"`
-	You                  YouConfig      `yaml:"you"`
-	Duck                 DuckConfig     `yaml:"duck"`
-	SearXNG              SearXNGConfig  `yaml:"searxng"`
+	QuotaRefreshInterval time.Duration   `yaml:"quota_refresh_interval"`
+	CooldownMax          time.Duration   `yaml:"cooldown_max"`
+	Keenable             KeenableConfig  `yaml:"keenable"`
+	Tavily               TavilyConfig    `yaml:"tavily"`
+	Zhihu                ZhihuConfig     `yaml:"zhihu"`
+	Exa                  ExaConfig       `yaml:"exa"`
+	You                  YouConfig       `yaml:"you"`
+	Duck                 DuckConfig      `yaml:"duck"`
+	Jina                 JinaConfig      `yaml:"jina"`
+	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
+	SearXNG              SearXNGConfig   `yaml:"searxng"`
 }
 
 type SearXNGConfig struct {
@@ -155,12 +174,26 @@ type YouConfig struct {
 	SafeSearch  string   `yaml:"safe_search"`
 }
 
+type FirecrawlConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+}
+
 type DuckConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	BaseURL    string `yaml:"base_url"`
 	Region     string `yaml:"region"`
 	SafeSearch string `yaml:"safe_search"`
 	UserAgent  string `yaml:"user_agent"`
+}
+
+type JinaConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	APIKey        string `yaml:"api_key"`
+	SearchBaseURL string `yaml:"search_base_url"`
+	ReaderBaseURL string `yaml:"reader_base_url"`
 }
 
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
@@ -180,8 +213,8 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "searxng", "zhihu_global", "exa", "you", "duck"},
-			FetchOrder:         []string{"keenable", "tavily", "local"},
+			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "jina", "exa", "you", "searxng", "duck"},
+			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
 			AdaptiveHedge:      true,
@@ -192,12 +225,17 @@ func Default() *Config {
 			QueryHints:         true,
 			DefaultSearchCount: 6,
 			DecisionRouter: DecisionRouterConfig{
-				Enabled:       false,
-				Protocol:      "systemone",
-				Timeout:       1500 * time.Millisecond,
-				CacheTTL:      10 * time.Minute,
-				MinConfidence: 0.55,
-				AllowStrategy: true,
+				Enabled:                 false,
+				Protocol:                "systemone",
+				Timeout:                 1500 * time.Millisecond,
+				CacheTTL:                10 * time.Minute,
+				MinConfidence:           0.55,
+				AllowStrategy:           true,
+				PrimaryFailureThreshold: 3,
+				PrimaryCooldown:         5 * time.Minute,
+				Fallback: DecisionRouterFallbackConfig{
+					Protocol: "openai",
+				},
 			},
 		},
 		Fetch: FetchConfig{
@@ -232,10 +270,12 @@ func Default() *Config {
 				BaseURL:     "https://developer.zhihu.com",
 				SearchDB:    "all",
 			},
-			Exa:     ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
-			You:     YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
-			Duck:    DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
-			SearXNG: SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
+			Exa:       ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
+			You:       YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
+			Duck:      DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Jina:      JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
+			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
+			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 		},
 	}
 }
@@ -279,6 +319,9 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENABLED")); v != "" {
+		cfg.Providers.SearXNG.Enabled = parseBoolEnv(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_BASE_URL")); v != "" {
 		cfg.Providers.SearXNG.BaseURL = v
 	}
@@ -286,7 +329,7 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Providers.SearXNG.Categories = v
 	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENGINES")); v != "" {
-		cfg.Providers.SearXNG.Engines = SplitCSV(v)
+		cfg.Providers.SearXNG.Engines = dedupeKeys(strings.Split(v, ","))
 	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_LANGUAGE")); v != "" {
 		cfg.Providers.SearXNG.Language = v
@@ -295,6 +338,15 @@ func applyEnvOverrides(cfg *Config) {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Providers.SearXNG.SafeSearch = n
 		}
+	}
+	if v := firstEnv("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"); v != "" {
+		cfg.Providers.Firecrawl.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_BASE_URL")); v != "" {
+		cfg.Providers.Firecrawl.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Firecrawl.KeyStrategy = v
 	}
 
 	if v := firstEnv("KEENABLE_API_KEYS", "KEENABLE_API_KEY"); v != "" {
@@ -371,6 +423,15 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" {
 		cfg.Providers.Duck.UserAgent = v
 	}
+	if v := strings.TrimSpace(os.Getenv("JINA_API_KEY")); v != "" {
+		cfg.Providers.Jina.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_SEARCH_BASE_URL")); v != "" {
+		cfg.Providers.Jina.SearchBaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_READER_BASE_URL")); v != "" {
+		cfg.Providers.Jina.ReaderBaseURL = v
+	}
 	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
 		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
 	}
@@ -424,6 +485,23 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Routing.DecisionRouter.Timeout = d
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_PROTOCOL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.Protocol = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Routing.DecisionRouter.Fallback.Timeout = d
+		}
+	}
 }
 
 func normalize(cfg *Config, configDir string) {
@@ -433,7 +511,7 @@ func normalize(cfg *Config, configDir string) {
 	}
 	cfg.Providers.SearXNG.Categories = strings.TrimSpace(cfg.Providers.SearXNG.Categories)
 	cfg.Providers.SearXNG.Language = strings.TrimSpace(cfg.Providers.SearXNG.Language)
-	cfg.Providers.SearXNG.Engines = normalizeProviderList(cfg.Providers.SearXNG.Engines)
+	cfg.Providers.SearXNG.Engines = dedupeKeys(cfg.Providers.SearXNG.Engines)
 	if cfg.Providers.SearXNG.SafeSearch < 0 || cfg.Providers.SearXNG.SafeSearch > 2 {
 		cfg.Providers.SearXNG.SafeSearch = 1
 	}
@@ -497,10 +575,7 @@ func normalize(cfg *Config, configDir string) {
 	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
 
 	dr := &cfg.Routing.DecisionRouter
-	dr.Protocol = strings.ToLower(strings.TrimSpace(dr.Protocol))
-	if dr.Protocol == "" || dr.Protocol == "typesafe" {
-		dr.Protocol = "systemone"
-	}
+	dr.Protocol = normalizeDecisionProtocol(dr.Protocol, "systemone")
 	dr.BaseURL = strings.TrimRight(strings.TrimSpace(dr.BaseURL), "/")
 	dr.APIKey = strings.TrimSpace(dr.APIKey)
 	dr.Model = strings.TrimSpace(dr.Model)
@@ -515,6 +590,20 @@ func normalize(cfg *Config, configDir string) {
 	}
 	if dr.MinConfidence > 1 {
 		dr.MinConfidence = 1
+	}
+	if dr.PrimaryFailureThreshold <= 0 {
+		dr.PrimaryFailureThreshold = 3
+	}
+	if dr.PrimaryCooldown <= 0 {
+		dr.PrimaryCooldown = 5 * time.Minute
+	}
+	fb := &dr.Fallback
+	fb.Protocol = normalizeDecisionProtocol(fb.Protocol, "openai")
+	fb.BaseURL = strings.TrimRight(strings.TrimSpace(fb.BaseURL), "/")
+	fb.APIKey = strings.TrimSpace(fb.APIKey)
+	fb.Model = strings.TrimSpace(fb.Model)
+	if fb.Timeout <= 0 {
+		fb.Timeout = dr.Timeout
 	}
 
 	if cfg.Fetch.DefaultMaxChars <= 0 {
@@ -603,6 +692,13 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.You.SafeSearch == "" {
 		cfg.Providers.You.SafeSearch = "moderate"
 	}
+	cfg.Providers.Firecrawl.APIKeys = dedupeKeys(cfg.Providers.Firecrawl.APIKeys)
+	cfg.Providers.Firecrawl.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Firecrawl.BaseURL), "/")
+	if cfg.Providers.Firecrawl.BaseURL == "" {
+		cfg.Providers.Firecrawl.BaseURL = "https://api.firecrawl.dev/v2"
+	}
+	cfg.Providers.Firecrawl.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Firecrawl.KeyStrategy)
+
 	cfg.Providers.Duck.BaseURL = strings.TrimSpace(cfg.Providers.Duck.BaseURL)
 	if cfg.Providers.Duck.BaseURL == "" {
 		cfg.Providers.Duck.BaseURL = "https://html.duckduckgo.com/html/"
@@ -616,6 +712,15 @@ func normalize(cfg *Config, configDir string) {
 		cfg.Providers.Duck.UserAgent = defaultDuckUserAgent
 	} else {
 		cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent)
+	}
+	cfg.Providers.Jina.APIKey = strings.TrimSpace(cfg.Providers.Jina.APIKey)
+	cfg.Providers.Jina.SearchBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.SearchBaseURL), "/")
+	if cfg.Providers.Jina.SearchBaseURL == "" {
+		cfg.Providers.Jina.SearchBaseURL = "https://s.jina.ai"
+	}
+	cfg.Providers.Jina.ReaderBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.ReaderBaseURL), "/")
+	if cfg.Providers.Jina.ReaderBaseURL == "" {
+		cfg.Providers.Jina.ReaderBaseURL = "https://r.jina.ai"
 	}
 }
 
@@ -638,9 +743,9 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid routing.search_strategy %q (want single, hedged, fused, or auto)", c.Routing.SearchStrategy))
 	}
 	switch c.Routing.DecisionRouter.Protocol {
-	case "systemone", "openai":
+	case "systemone", "gemini", "openai":
 	default:
-		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone or openai)", c.Routing.DecisionRouter.Protocol))
+		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Protocol))
 	}
 	if c.Routing.DecisionRouter.Enabled {
 		if c.Routing.DecisionRouter.BaseURL == "" {
@@ -648,6 +753,19 @@ func (c *Config) Validate() error {
 		}
 		if c.Routing.DecisionRouter.Model == "" {
 			errs = append(errs, errors.New("routing.decision_router.model is required when decision_router is enabled"))
+		}
+		if c.Routing.DecisionRouter.Fallback.Configured() {
+			switch c.Routing.DecisionRouter.Fallback.Protocol {
+			case "systemone", "gemini", "openai":
+			default:
+				errs = append(errs, fmt.Errorf("invalid routing.decision_router.fallback.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Fallback.Protocol))
+			}
+			if c.Routing.DecisionRouter.Fallback.BaseURL == "" {
+				errs = append(errs, errors.New("routing.decision_router.fallback.base_url is required when decision_router.fallback is configured"))
+			}
+			if c.Routing.DecisionRouter.Fallback.Model == "" {
+				errs = append(errs, errors.New("routing.decision_router.fallback.model is required when decision_router.fallback is configured"))
+			}
 		}
 	}
 	switch c.Providers.Keenable.SearchMode {
@@ -685,15 +803,21 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid providers.duck.safe_search %q", c.Providers.Duck.SafeSearch))
 	}
+	if c.Providers.SearXNG.Enabled {
+		u, err := url.Parse(c.Providers.SearXNG.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("invalid providers.searxng.base_url %q (want http:// or https:// URL)", c.Providers.SearXNG.BaseURL))
+		}
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck", "searxng":
+		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "searxng", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
-		if p != "keenable" && p != "tavily" && p != "local" {
+		if p != "keenable" && p != "tavily" && p != "firecrawl" && p != "jina" && p != "local" {
 			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
 		}
 	}
@@ -745,6 +869,19 @@ func parseBoolEnv(v string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func normalizeDecisionProtocol(raw, defaultProto string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return defaultProto
+	case "typesafe":
+		return "systemone"
+	case "gemini_decisions", "gemini-decisions":
+		return "gemini"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
 	}
 }
 

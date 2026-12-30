@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadFromYAMLAndEnvOverrides(t *testing.T) {
@@ -136,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,searxng,zhihu_global,exa,you,duck"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,searxng,duck"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
@@ -282,6 +283,72 @@ func TestNewSearchProviderValidation(t *testing.T) {
 	}
 }
 
+func TestDecisionRouterFallbackConfigAndEnv(t *testing.T) {
+	t.Setenv("WEB_SEARCH_MCP_DECISION_ENABLED", "true")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_PROTOCOL", "systemone")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_BASE_URL", "http://127.0.0.1:3000/")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_MODEL", "drex-latest")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_PROTOCOL", "openai")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL", "https://api.siliconflow.com/v1/")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY", "sk-fb-test")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT", "1800ms")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	dr := cfg.Routing.DecisionRouter
+	if !dr.Fallback.Configured() || dr.Fallback.Protocol != "openai" || dr.Fallback.BaseURL != "https://api.siliconflow.com/v1" || dr.Fallback.APIKey != "sk-fb-test" || dr.Fallback.Model != "Qwen/Qwen2.5-7B-Instruct" || dr.Fallback.Timeout != 1800*time.Millisecond {
+		t.Fatalf("unexpected fallback config: %+v", dr.Fallback)
+	}
+	if dr.PrimaryFailureThreshold != 3 || dr.PrimaryCooldown != 5*time.Minute {
+		t.Fatalf("unexpected primary cooldown defaults: threshold=%d cooldown=%v", dr.PrimaryFailureThreshold, dr.PrimaryCooldown)
+	}
+
+	// Partial fallback config (base_url without model) must fail validation.
+	bad := Default()
+	bad.Routing.DecisionRouter.Enabled = true
+	bad.Routing.DecisionRouter.BaseURL = "http://127.0.0.1:3000"
+	bad.Routing.DecisionRouter.Model = "drex-latest"
+	bad.Routing.DecisionRouter.Fallback.BaseURL = "https://api.siliconflow.com/v1"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "fallback.model") {
+		t.Fatalf("expected fallback.model validation error, got %v", err)
+	}
+
+	// Alias gemini_decisions must normalize to gemini and pass validation for both primary and fallback.
+	gem := Default()
+	gem.Routing.DecisionRouter.Enabled = true
+	gem.Routing.DecisionRouter.Protocol = "gemini_decisions"
+	gem.Routing.DecisionRouter.BaseURL = "https://generativelanguage.googleapis.com/"
+	gem.Routing.DecisionRouter.Model = "gemini-decision-1"
+	gem.Routing.DecisionRouter.Fallback.Protocol = "systemone"
+	gem.Routing.DecisionRouter.Fallback.BaseURL = "http://127.0.0.1:3000/"
+	gem.Routing.DecisionRouter.Fallback.Model = "drex-latest"
+	normalize(gem, "")
+	if err := gem.Validate(); err != nil {
+		t.Fatalf("expected gemini decision config to validate, got %v", err)
+	}
+	if gem.Routing.DecisionRouter.Protocol != "gemini" {
+		t.Fatalf("expected normalized protocol gemini, got %q", gem.Routing.DecisionRouter.Protocol)
+	}
+
+	// Invalid fallback protocol must fail validation when fallback is configured.
+	badProto := Default()
+	badProto.Routing.DecisionRouter.Enabled = true
+	badProto.Routing.DecisionRouter.BaseURL = "http://127.0.0.1:3000"
+	badProto.Routing.DecisionRouter.Model = "drex-latest"
+	badProto.Routing.DecisionRouter.Fallback.Protocol = "bogus"
+	badProto.Routing.DecisionRouter.Fallback.BaseURL = "https://api.siliconflow.com/v1"
+	badProto.Routing.DecisionRouter.Fallback.Model = "Qwen/Qwen2.5-7B-Instruct"
+	if err := badProto.Validate(); err == nil || !strings.Contains(err.Error(), "fallback.protocol") {
+		t.Fatalf("expected fallback.protocol validation error, got %v", err)
+	}
+}
+
 func containsString(items []string, want string) bool {
 	for _, item := range items {
 		if item == want {
@@ -289,4 +356,50 @@ func containsString(items []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestJinaEnvKeyEnablesDefaultProvider(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JINA_API_KEY", "jina-env-key")
+	t.Setenv("JINA_SEARCH_BASE_URL", "")
+	t.Setenv("JINA_READER_BASE_URL", "")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.Providers.Jina.Enabled || cfg.Providers.Jina.APIKey != "jina-env-key" {
+		t.Fatalf("Jina should be enabled/configured from the environment: %+v", cfg.Providers.Jina)
+	}
+}
+
+func TestSearXNGConfigEnvAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEARXNG_ENABLED", "true")
+	t.Setenv("SEARXNG_BASE_URL", "https://searx.example:8888/")
+	t.Setenv("SEARXNG_ENGINES", "google, Torznab EZTV, google")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.Providers.SearXNG.Enabled || cfg.Providers.SearXNG.BaseURL != "https://searx.example:8888" {
+		t.Fatalf("unexpected SearXNG env config: %+v", cfg.Providers.SearXNG)
+	}
+	if got := strings.Join(cfg.Providers.SearXNG.Engines, ","); got != "google,Torznab EZTV" {
+		t.Fatalf("SearXNG engines should preserve case and dedupe, got %q", got)
+	}
+
+	bad := Default()
+	bad.Providers.SearXNG.Enabled = true
+	bad.Providers.SearXNG.BaseURL = "ftp://searx.local"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "providers.searxng.base_url") {
+		t.Fatalf("expected invalid searxng base_url error, got %v", err)
+	}
 }

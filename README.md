@@ -1,6 +1,6 @@
 # web-search-mcp
 
-轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、知乎开放平台、Exa、You.com、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
+轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、Firecrawl、知乎开放平台、Jina、Exa、You.com、SearXNG、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
 
 ## 核心能力
 
@@ -27,14 +27,15 @@
   - `hedged`：默认启用 **Adaptive P90 动态竞速**（按主引擎 24h P90 延迟动态计算触发阈值，夹紧在 `400ms..3000ms`），主源慢于 P90 才拉起备源，先回胜出并立即取消慢请求。
   - `fused`：双引擎并行扇出 + **`fusion_grace` 宽限窗**（主源返回后最多等 2.5s，防慢源拖死）+ **URL 规范化 + 中英文标题 Jaccard 相似度去重**（去 `utm_*`/`fbclid`/`spm`/`#fragment`/`www.`，自动折叠 CSDN/掘金/Medium 等不同 URL 的同标题搬运镜像）+ **加权 RRF（`k=60`）+ 多源共识加权**（两家同时命中自动加分并标注 `[keenable+tavily]`）。
   - `auto`：自动识别查询意图，时效/新闻类走 `hedged`，普通查询走 `single`。
-- **中英文意图感知路由 + 可选决策模型（`routing.decision_router`）**：自动识别 `site:` / `-site:`、中英文时间词（`今天`/`最近一周`/`this week`/`latest` 等）、语言（`zh`/`en`/`mixed`）与意图类型（`code_docs` / `fresh_news` / `academic` / `general`），在 `adaptive` 策略下自动按语种/意图加权；并可选接入外置决策模型（支持 System One `/v1/systemone` 如 `drex-latest`，以及 OpenAI 兼容 `/v1/chat/completions` JSON 改写），带硬超时静默回退本地规则与决策缓存，显式工具参数永远优先。
+- **中英文意图感知路由 + 可选三层决策模型（`routing.decision_router`）**：自动识别 `site:` / `-site:`、中英文时间词（`今天`/`最近一周`/`this week`/`latest` 等）、语言（`zh`/`en`/`mixed`）与意图类型（`code_docs` / `fresh_news` / `academic` / `general`），在 `adaptive` 策略下自动按语种/意图加权；并可选接入外置决策模型（支持 System One `/v1/systemone` 如 `drex-latest`、Google Gemini Decisions `/v1beta/decisions` 如 `gemini-decision-1`（支持 Google AI Studio 直连或兼容 `/v1beta/decisions` 的自建网关），以及 OpenAI 兼容 `/v1/chat/completions` JSON 改写），支持可选跨协议 `fallback` 备选模型（主模型快速失败即刻切备、超时直接退本地规则避免双倍等待、连续失败自动冷却直切备并单飞半开探测），最终无感兜底至 0ms 本地规则，显式工具参数永远优先。
 - **Singleflight 并发合并 + 双层缓存**：同一时刻并发发出相同 `web_search` 或 `web_fetch` 请求时自动合并为 1 次上游调用；`web_search` 默认 2m 短缓存（可 `no_cache=true` 绕过），`web_fetch` 默认 10m 缓存（`offset` 分页与 `web_read` 零重复扣费）。
 
 ### 3. 5 个 MCP 工具与双传输
-- `web_search`：支持 `provider`（`keenable`、`tavily`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`exa`、`you`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `zhihu_global`（已有配置显式写了 `search_order` 时需手动加入）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+- `web_search`：支持 `provider`（`keenable`、`tavily`、`firecrawl`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`jina`、`exa`、`you`、`searxng`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `firecrawl`、`zhihu_global`、`jina` 与 `searxng`（`searxng` 默认 `enabled: false`，启用前需在实例 `settings.yml` 的 `search.formats` 中开启 `json`）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `image_search`：沿用当前 `web_search` 路由顺序与健康度（支持 `tavily` 自动故障转移至 `duck`，也可通过 `provider` 显式指定），返回图片直链与来源元数据。
-- `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
+- `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → Firecrawl Scrape → Jina Reader → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别），支持单页 `url` 分页（`offset`）及 `urls` 批量并发抓取（最多 5 个 URL，受控并发 + 部分成功容错 + 水桶字数预算分配，全量正文自动缓存供 `web_read`/`offset` 零费用续读）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
+- `web_fetch` / `web_read`：可通过 `provider=firecrawl` 使用 Firecrawl v2 Scrape，返回 JavaScript 渲染后的 Markdown（需配置 `FIRECRAWL_API_KEY`）。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
 
 ## 构建与运行
@@ -61,3 +62,8 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -ldflags="-s -w" -o bin/web-sea
 ```powershell
 go test -race ./...
 ```
+
+
+### Jina Search / Reader
+
+配置 `JINA_API_KEY` 后，`jina` provider 可同时提供网页搜索和 JS/PDF 页面清洁 Markdown。它默认加入搜索与抓取候选链，但未配置 Key 时不会参与路由。Reader 返回内容后仍经过现有 `web_read` 的本地 BM25 分段阅读。

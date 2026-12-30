@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/keypool"
 )
 
 const (
@@ -39,7 +40,7 @@ func (s *SearXNG) Configured() bool {
 		return false
 	}
 	parsed, err := url.Parse(s.baseURL())
-	return err == nil && parsed.Scheme != "" && parsed.Host != ""
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
 }
 
 func (s *SearXNG) Status() ProviderStatus {
@@ -48,8 +49,19 @@ func (s *SearXNG) Status() ProviderStatus {
 		Enabled:    s.cfg.Enabled,
 		Configured: s.Configured(),
 		Supports:   []string{"search"},
-		BaseURL:    s.baseURL(),
+		BaseURL:    redactSearXNGURL(s.baseURL()),
 	}
+}
+
+func redactSearXNGURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func (s *SearXNG) baseURL() string {
@@ -62,13 +74,15 @@ func (s *SearXNG) baseURL() string {
 
 type searxngSearchResponse struct {
 	Results []struct {
-		URL           string `json:"url"`
-		Title         string `json:"title"`
-		Content       string `json:"content"`
-		PublishedDate string `json:"publishedDate"`
-		Engine        string `json:"engine"`
+		URL           string   `json:"url"`
+		Title         string   `json:"title"`
+		Content       string   `json:"content"`
+		PublishedDate string   `json:"publishedDate"`
+		Engine        string   `json:"engine"`
+		Engines       []string `json:"engines"`
 	} `json:"results"`
-	Error string `json:"error"`
+	UnresponsiveEngines []json.RawMessage `json:"unresponsive_engines"`
+	Error               string            `json:"error"`
 }
 
 // Search queries the configured SearXNG instance and normalizes its JSON results.
@@ -96,6 +110,9 @@ func (s *SearXNG) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	if strings.TrimSpace(parsed.Error) != "" {
 		return nil, NewAPIError(searxngProviderName, http.StatusBadGateway, 0, strings.TrimSpace(parsed.Error))
 	}
+	if len(parsed.Results) == 0 && len(parsed.UnresponsiveEngines) > 0 {
+		return nil, NewAPIError(searxngProviderName, http.StatusServiceUnavailable, 0, summarizeUnresponsiveEngines(parsed.UnresponsiveEngines))
+	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, item := range parsed.Results {
 		target := strings.TrimSpace(item.URL)
@@ -107,6 +124,12 @@ func (s *SearXNG) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		sources := []string{searxngProviderName}
 		if engine := strings.TrimSpace(item.Engine); engine != "" {
 			sources = append(sources, engine)
+		} else {
+			for _, eng := range item.Engines {
+				if eng = strings.TrimSpace(eng); eng != "" {
+					sources = append(sources, eng)
+				}
+			}
 		}
 		results = append(results, SearchResult{
 			Title:       strings.TrimSpace(item.Title),
@@ -127,13 +150,61 @@ func (s *SearXNG) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	}, nil
 }
 
+func summarizeUnresponsiveEngines(rawList []json.RawMessage) string {
+	var parts []string
+	for _, item := range rawList {
+		var pair []any
+		if json.Unmarshal(item, &pair) == nil && len(pair) > 0 {
+			name := strings.TrimSpace(strings.Trim(string(mustJSONString(pair[0])), `"`))
+			if len(pair) > 1 {
+				reason := strings.TrimSpace(strings.Trim(string(mustJSONString(pair[1])), `"`))
+				if name != "" && reason != "" {
+					parts = append(parts, name+": "+reason)
+					continue
+				}
+			}
+			if name != "" {
+				parts = append(parts, name)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "all SearXNG upstream engines were unresponsive"
+	}
+	return "SearXNG upstream engines failed (" + strings.Join(parts, "; ") + ")"
+}
+
+func mustJSONString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
 func (s *SearXNG) searchURL(req SearchRequest) (string, error) {
 	parsed, err := url.Parse(s.baseURL() + "/search")
 	if err != nil {
 		return "", err
 	}
+	q := strings.TrimSpace(req.Query)
+	allowed := cleanSearchValues(req.AllowedDomains)
+	blocked := cleanSearchValues(req.BlockedDomains)
+	if len(allowed) == 1 {
+		q += " site:" + allowed[0]
+	} else if len(allowed) > 1 {
+		sites := make([]string, 0, len(allowed))
+		for _, d := range allowed {
+			sites = append(sites, "site:"+d)
+		}
+		q += " (" + strings.Join(sites, " OR ") + ")"
+	}
+	for _, d := range blocked {
+		q += " -site:" + d
+	}
+
 	values := parsed.Query()
-	values.Set("q", strings.TrimSpace(req.Query))
+	values.Set("q", q)
 	values.Set("format", "json")
 	values.Set("pageno", "1")
 	if s.cfg.Categories != "" {
@@ -148,31 +219,11 @@ func (s *SearXNG) searchURL(req SearchRequest) (string, error) {
 	if s.cfg.SafeSearch >= 0 && s.cfg.SafeSearch <= 2 {
 		values.Set("safesearch", strconv.Itoa(s.cfg.SafeSearch))
 	}
-	timeRange := strings.ToLower(strings.TrimSpace(req.TimeRange))
-	if timeRange == "" {
-		timeRange = searxngTimeRange(searchRecencyDays(req))
-	}
-	switch timeRange {
-	case "day", "week", "month", "year":
+	if timeRange := normalizeTavilyTimeRange(req.TimeRange, req.RecencyDays); timeRange != "" {
 		values.Set("time_range", timeRange)
 	}
 	parsed.RawQuery = values.Encode()
 	return parsed.String(), nil
-}
-
-func searxngTimeRange(days int) string {
-	switch {
-	case days <= 0:
-		return ""
-	case days <= 1:
-		return "day"
-	case days <= 7:
-		return "week"
-	case days <= 31:
-		return "month"
-	default:
-		return "year"
-	}
 }
 
 func (s *SearXNG) doGet(ctx context.Context, endpoint string) ([]byte, error) {
@@ -200,14 +251,23 @@ func (s *SearXNG) doGet(ctx context.Context, endpoint string) ([]byte, error) {
 		return nil, NewAPIError(searxngProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, NewAPIError(searxngProviderName, resp.StatusCode, 0, extractErrorMessage(raw, resp.Status))
+		msg := extractErrorMessage(raw, resp.Status)
+		if resp.StatusCode == http.StatusForbidden {
+			msg += " (check that SearXNG settings.yml search.formats includes json)"
+		}
+		return nil, NewAPIError(
+			searxngProviderName,
+			resp.StatusCode,
+			keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			msg,
+		)
 	}
 	return raw, nil
 }
 
 func searxngDomainAllowed(rawURL string, allowed, blocked []string) bool {
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Hostname() == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return false
 	}
 	host := normalizeSearchHost(parsed.Hostname())
