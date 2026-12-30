@@ -291,7 +291,6 @@ func containsString(items []string, want string) bool {
 	return false
 }
 
-
 func TestJinaEnvKeyEnablesDefaultProvider(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
