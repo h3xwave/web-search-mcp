@@ -1,0 +1,25 @@
+name: temporary gofmt searxng
+on:
+  push:
+    branches: [feat/searxng-provider]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/searxng-provider
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: gofmt -w internal/config/config.go internal/config/config_test.go internal/provider/searxng.go internal/provider/searxng_test.go
+      - uses: actions/upload-artifact@v4
+        with:
+          name: searxng-gofmt-round2
+          path: |
+            internal/config/config.go
+            internal/config/config_test.go
+            internal/provider/searxng.go
+            internal/provider/searxng_test.go
