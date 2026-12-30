@@ -105,7 +105,6 @@ func TestJinaSearchRejectsUnsupportedConstraints(t *testing.T) {
 	}
 }
 
-
 func TestParseJinaSearchNumberedFields(t *testing.T) {
 	raw := "[1] Title: Go Context\n[1] URL Source: https://go.dev/doc/context\n[1] Description: Context package docs.\n[1] Published Time: 2025-01-02\n\n[2] Title: Another\n[2] URL Source: https://example.com/other\n[2] Description: Other result.\n"
 	got := parseJinaSearchText(raw, 2)
