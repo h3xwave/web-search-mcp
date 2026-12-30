@@ -19,6 +19,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
 	"github.com/h3xwave/web-search-mcp/internal/provider"
 	"github.com/h3xwave/web-search-mcp/internal/query"
+	"github.com/h3xwave/web-search-mcp/internal/reader"
 	"github.com/h3xwave/web-search-mcp/internal/state"
 	"github.com/h3xwave/web-search-mcp/internal/stats"
 )
@@ -523,7 +524,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		keepDecisionPrimary := false
 
 		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
-			candProviders, candNames := r.decisionCandidates(chain)
+			candProviders, candNames := r.decisionCandidates(chain, effectiveHints)
 			dec, tr := r.decisionRouter.Decide(workCtx, effectiveReq, hints, candNames)
 			decTrace = tr
 			if dec != nil {
@@ -607,7 +608,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			return nil, err
 		}
 		stripUTMParams(resp)
-		applySearchContextSize(resp, req.ContextSize)
+		applySearchContextSize(resp, effectiveReq.Query, req.ContextSize)
 		resp.Trace = trace
 		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 && (len(resp.Results) > 0 || !traceHasAttemptErrors(trace)) {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
@@ -1601,8 +1602,9 @@ func traceHasAttemptErrors(trace *provider.RoutingTrace) bool {
 }
 
 // decisionCandidates returns healthy primary searchers eligible for decision-model routing,
-// including configured Zhihu site search so the decision model can opt into it on community queries.
-func (r *Router) decisionCandidates(ruleChain []provider.Searcher) (map[string]provider.Searcher, []string) {
+// including configured Zhihu site search for general/community queries (not code/docs,
+// academic, or global-domain-locked queries).
+func (r *Router) decisionCandidates(ruleChain []provider.Searcher, hints query.Hints) (map[string]provider.Searcher, []string) {
 	byName := make(map[string]provider.Searcher, len(ruleChain)+1)
 	var names []string
 	add := func(p provider.Searcher) {
@@ -1621,8 +1623,13 @@ func (r *Router) decisionCandidates(ruleChain []provider.Searcher) (map[string]p
 	for _, p := range ruleChain {
 		add(p)
 	}
-	if zh, ok := r.registry.Searcher("zhihu"); ok {
-		add(zh)
+	allowZhihuSite := hints.Intent != query.IntentCodeDocs &&
+		hints.Intent != query.IntentAcademic &&
+		!prefersGlobalOverChinese(hints.AllowedDomains)
+	if allowZhihuSite {
+		if zh, ok := r.registry.Searcher("zhihu"); ok {
+			add(zh)
+		}
 	}
 	return byName, names
 }
@@ -2199,7 +2206,7 @@ func stripURLUTMParams(raw string) string {
 	return u.String()
 }
 
-func applySearchContextSize(resp *provider.SearchResponse, size string) {
+func applySearchContextSize(resp *provider.SearchResponse, queryText, size string) {
 	if resp == nil {
 		return
 	}
@@ -2214,11 +2221,12 @@ func applySearchContextSize(resp *provider.SearchResponse, size string) {
 	default:
 		return
 	}
+	q := strings.TrimSpace(queryText)
+	if q == "" {
+		q = strings.TrimSpace(resp.Query)
+	}
 	for i := range resp.Results {
-		runes := []rune(resp.Results[i].Snippet)
-		if len(runes) > maxSnippet {
-			resp.Results[i].Snippet = string(runes[:maxSnippet]) + "…"
-		}
+		resp.Results[i].Snippet = reader.ExtractSnippet(resp.Results[i].Snippet, q, maxSnippet)
 	}
 }
 

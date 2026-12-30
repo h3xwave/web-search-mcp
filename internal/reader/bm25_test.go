@@ -89,3 +89,25 @@ func TestParseChineseHeadingsWithoutSpace(t *testing.T) {
 		t.Fatalf("single-# tags must not be parsed as headings, got: %s", joined)
 	}
 }
+
+func TestExtractSnippetRanksRelevantPassageOverFluffIntro(t *testing.T) {
+	intro := strings.Repeat("近年来随着智能家居行业蓬勃发展，消费升级趋势明显，各大品牌纷纷布局全屋生态并加大线下渠道推广力度。", 10)
+	mid := "真实用户长期避坑反馈：这款智能门锁在冬季低温下指纹识别率明显下降，而且售后上门维修排队超过一周，电池仓续航也只有两个月。"
+	tail := strings.Repeat("总体来看选购家电产品需要根据家庭成员结构、装修风格以及物业安装条件综合权衡，切忌盲目跟风下单。", 8)
+	full := intro + "\n\n" + mid + "\n\n" + tail
+
+	got := ExtractSnippet(full, "智能门锁 指纹识别 售后 避坑", 300)
+	if !strings.Contains(got, "指纹识别率明显下降") || !strings.Contains(got, "售后上门维修") {
+		t.Fatalf("ExtractSnippet should pull relevant middle passage, got: %s", got)
+	}
+	if len([]rune(got)) > 304 {
+		t.Fatalf("ExtractSnippet exceeded budget: len=%d got=%s", len([]rune(got)), got)
+	}
+
+	// Fallback when no query terms match: clean prefix slice.
+	raw := strings.Repeat("汉", 900)
+	fb := ExtractSnippet(raw, "unmatched_token", 600)
+	if len([]rune(fb)) != 601 || !strings.HasSuffix(fb, "…") {
+		t.Fatalf("fallback snippet len=%d suffix=%q", len([]rune(fb)), fb[len(fb)-3:])
+	}
+}
