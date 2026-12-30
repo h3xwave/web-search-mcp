@@ -182,39 +182,13 @@ func (f *Firecrawl) Search(ctx context.Context, req SearchRequest) (*SearchRespo
 	if days := searchRecencyDays(req); days > 0 {
 		body.TBS = firecrawlTBS(days)
 	}
-	candidates, err := f.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	attempted := 0
-	defer func() { f.pool.ReleaseUnused(candidates, attempted) }()
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, f.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := f.doSearch(ctx, cand.Key, cand.Masked, body)
-		if err == nil {
-			f.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			f.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				f.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			if !f.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
-				return nil, err
-			}
-			continue
-		}
-		f.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func firecrawlTBS(days int) string {
@@ -266,6 +240,7 @@ func (f *Firecrawl) doSearch(ctx context.Context, apiKey, keyHint string, body f
 			PublishedAt: published, Sources: []string{firecrawlProviderName},
 		})
 	}
+	results = filterResultsByDomains(results, body.IncludeDomains, body.ExcludeDomains)
 	return &SearchResponse{
 		Provider: firecrawlProviderName, KeyHint: keyHint, Query: strings.TrimSpace(body.Query),
 		Results: results, Elapsed: time.Since(start),
@@ -293,39 +268,13 @@ func (f *Firecrawl) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse
 		return nil, NewRequestError(firecrawlProviderName, "url is required")
 	}
 	body := firecrawlScrapeBody{URL: target, Formats: []string{"markdown"}, OnlyMainContent: true}
-	candidates, err := f.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	attempted := 0
-	defer func() { f.pool.ReleaseUnused(candidates, attempted) }()
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, f.pool, func(cand keypool.Candidate) (*FetchResponse, time.Duration, error) {
 		resp, err := f.doFetch(ctx, cand.Key, cand.Masked, body, target)
-		if err == nil {
-			f.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			f.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				f.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			if !f.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
-				return nil, err
-			}
-			continue
-		}
-		f.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (f *Firecrawl) doFetch(ctx context.Context, apiKey, keyHint string, body firecrawlScrapeBody, fallbackURL string) (*FetchResponse, error) {

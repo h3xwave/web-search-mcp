@@ -16,7 +16,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/query"
 )
 
-func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
+func TestDecisionRouterFastFailoverCrossProtocolFallbackShortCache(t *testing.T) {
 	var primaryCalls, fallbackCalls atomic.Int64
 
 	// Primary (systemone) fails fast with HTTP 503.
@@ -61,7 +61,7 @@ func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
 		CacheTTL:                5 * time.Minute,
 		MinConfidence:           0.55,
 		AllowStrategy:           true,
-		PrimaryFailureThreshold: 3,
+		PrimaryFailureThreshold: 1,
 		PrimaryCooldown:         5 * time.Minute,
 		Fallback: config.DecisionRouterFallbackConfig{
 			Protocol: "openai",
@@ -101,26 +101,96 @@ func TestDecisionRouterFastFailoverCrossProtocolNoFallbackCache(t *testing.T) {
 		t.Fatalf("expected 1 primary + 1 fallback call, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
 	}
 
-	// A fallback result must not be cached: the next identical query must
-	// re-enter the primary path so cooldown recovery cannot be hidden by CacheTTL.
+	// A fallback result is cached only for a short TTL; the identical query
+	// should avoid a second primary + fallback call while that entry is fresh.
 	resp2, err := r.Search(context.Background(), provider.SearchRequest{Query: "could you explain golang context cancel best practices", Explain: true})
 	if err != nil {
 		t.Fatalf("Search 2 failed: %v", err)
 	}
-	if resp2.Provider != "tavily" || resp2.Trace == nil || resp2.Trace.Decision == nil || resp2.Trace.Decision.Cached || !resp2.Trace.Decision.UsedFallbackModel {
-		t.Fatalf("expected uncached fallback decision, got resp=%+v trace=%+v", resp2, resp2.Trace)
+	if resp2.Provider != "tavily" || resp2.Trace == nil || resp2.Trace.Decision == nil || !resp2.Trace.Decision.Cached || !resp2.Trace.Decision.UsedFallbackModel {
+		t.Fatalf("expected cached fallback decision, got resp=%+v trace=%+v", resp2, resp2.Trace)
 	}
-	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 2 {
-		t.Fatalf("expected a new primary + fallback call, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
+	if resp2.Trace.Decision.Fallback != "" {
+		t.Fatalf("cached fallback decision must keep empty Fallback marker, got %q", resp2.Trace.Decision.Fallback)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("expected cached fallback without new upstream calls, got %d / %d", primaryCalls.Load(), fallbackCalls.Load())
 	}
 
 	st := r.Status().DecisionRouter
-	if st == nil || st.FallbackProtocol != "openai" || st.FallbackModelCalls != 2 || st.FallbackModelApplied != 2 {
+	if st == nil || st.FallbackProtocol != "openai" || st.FallbackModelCalls != 1 || st.FallbackModelApplied != 1 {
 		t.Fatalf("unexpected decision router status: %+v", st)
 	}
 	rawStatus, _ := json.Marshal(st)
 	if strings.Contains(string(rawStatus), "secret-key") {
 		t.Fatalf("status leaked API key: %s", string(rawStatus))
+	}
+}
+
+func TestDecisionRouterFallbackCacheExpiresWithPrimaryCooldown(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int64
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryCalls.Add(1) == 1 {
+			http.Error(w, "primary unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "primary-model",
+			"answers": map[string]any{"provider": map[string]any{"choice": "keenable", "confidence": 0.9}},
+		})
+	}))
+	defer primarySrv.Close()
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "fallback-model",
+			"choices": []map[string]any{{"message": map[string]string{"content": "{\"provider\":\"tavily\",\"confidence\":0.9}"}}},
+		})
+	}))
+	defer fallbackSrv.Close()
+
+	now := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	cfg := config.DecisionRouterConfig{
+		Enabled:                 true,
+		Protocol:                "systemone",
+		BaseURL:                 primarySrv.URL,
+		Model:                   "primary-model",
+		Timeout:                 time.Second,
+		CacheTTL:                5 * time.Minute,
+		MinConfidence:           0.55,
+		PrimaryFailureThreshold: 1,
+		PrimaryCooldown:         10 * time.Second,
+		Fallback: config.DecisionRouterFallbackConfig{
+			Protocol: "openai",
+			BaseURL:  fallbackSrv.URL,
+			Model:    "fallback-model",
+			Timeout:  time.Second,
+		},
+	}
+	dr := newDecisionRouter(cfg, "", func() time.Time { return now })
+	req := provider.SearchRequest{Query: "cooldown cache probe"}
+	res1, tr1 := dr.Decide(context.Background(), req, query.Hints{}, []string{"keenable", "tavily"})
+	if res1 == nil || tr1 == nil || !tr1.UsedFallbackModel || tr1.Fallback != "" {
+		t.Fatalf("first fallback decision trace = %+v result=%+v", tr1, res1)
+	}
+	res2, tr2 := dr.Decide(context.Background(), req, query.Hints{}, []string{"keenable", "tavily"})
+	if res2 == nil || tr2 == nil || !tr2.Cached || !tr2.UsedFallbackModel || tr2.Fallback != "" {
+		t.Fatalf("cached fallback decision trace = %+v result=%+v", tr2, res2)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("unexpected calls before cooldown expiry: primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// At the exact cooldown deadline the fallback cache must be expired so the primary half-open probe runs.
+	now = now.Add(10 * time.Second)
+	res3, tr3 := dr.Decide(context.Background(), req, query.Hints{}, []string{"keenable", "tavily"})
+	if res3 == nil || res3.Provider != "keenable" || tr3 == nil || tr3.UsedFallbackModel || tr3.Cached {
+		t.Fatalf("primary probe was hidden by fallback cache: result=%+v trace=%+v", res3, tr3)
+	}
+	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 1 {
+		t.Fatalf("unexpected calls after cooldown expiry: primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
 	}
 }
 

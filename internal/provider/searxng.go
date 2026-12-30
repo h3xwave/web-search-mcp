@@ -13,6 +13,7 @@ import (
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/keypool"
+	"github.com/h3xwave/web-search-mcp/internal/netutil"
 )
 
 const (
@@ -49,19 +50,8 @@ func (s *SearXNG) Status() ProviderStatus {
 		Enabled:    s.cfg.Enabled,
 		Configured: s.Configured(),
 		Supports:   []string{"search"},
-		BaseURL:    redactSearXNGURL(s.baseURL()),
+		BaseURL:    netutil.RedactURL(s.baseURL()),
 	}
-}
-
-func redactSearXNGURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "<redacted>"
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
 }
 
 func (s *SearXNG) baseURL() string {

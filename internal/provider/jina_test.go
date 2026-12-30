@@ -120,3 +120,50 @@ func TestParseJinaSearchNumberedFields(t *testing.T) {
 		t.Fatalf("unexpected second result: %+v", got[1])
 	}
 }
+
+func TestJinaEmptySearchIsSuccessfulAndEmptyReaderJSONFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/search" {
+			_, _ = w.Write([]byte("no results"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": ""}})
+	}))
+	defer srv.Close()
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	got, err := j.Search(context.Background(), SearchRequest{Query: "missing"})
+	if err != nil || got == nil || len(got.Results) != 0 {
+		t.Fatalf("empty Jina search = %+v, err=%v", got, err)
+	}
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
+		t.Fatal("expected empty Jina Reader JSON to fail")
+	}
+}
+
+func TestJinaReaderRejectsNonJSONSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("# raw markdown, not a JSON envelope"))
+	}))
+	defer srv.Close()
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
+		t.Fatal("expected non-JSON Jina Reader 200 to fail")
+	}
+}
+
+func TestJinaSearchRejectsSuccessfulHTMLAndJSONErrors(t *testing.T) {
+	for _, body := range []string{
+		"\ufeff <!doctype html><html><title>Just a moment...</title></html>",
+		"{\"error\":{\"message\":\"rate limited\"}}",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+		_, err := j.Search(context.Background(), SearchRequest{Query: "error response"})
+		srv.Close()
+		if err == nil || !IsProviderFault(err) {
+			t.Errorf("body %q should be a provider fault, got %v", body, err)
+		}
+	}
+}

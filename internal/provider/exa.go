@@ -112,42 +112,14 @@ func (e *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 		return nil, errors.New("exa is not configured (set EXA_API_KEY or providers.exa.api_keys)")
 	}
 
-	candidates, err := e.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
 	body := e.buildSearchBody(req)
-
-	var lastErr error
-	attempted := 0
-	defer func() { e.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, e.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := e.doSearch(ctx, cand.Key, cand.Masked, body)
-		if err == nil {
-			e.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			e.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				e.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			// The typed retry policy is authoritative; RecordFailure may still apply
-			// its own status-based cooldown (and returns false for some retryable codes).
-			_ = e.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			continue
-		}
-		e.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (e *Exa) buildSearchBody(req SearchRequest) exaSearchBody {

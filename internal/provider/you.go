@@ -114,10 +114,6 @@ func (y *You) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 		return nil, errors.New("you is not configured (set YOU_API_KEY/YDC_API_KEY or providers.you.api_keys)")
 	}
 
-	candidates, err := y.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
 	body := y.buildSearchBody(req)
 	// The You.com API rejects requests that combine include_domains and
 	// exclude_domains. When both are present we send the allowlist and apply
@@ -128,34 +124,13 @@ func (y *You) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 		body.ExcludeDomains = nil
 	}
 
-	var lastErr error
-	attempted := 0
-	defer func() { y.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, y.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := y.doSearch(ctx, cand.Key, cand.Masked, body, localBlocked)
-		if err == nil {
-			y.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			y.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				y.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			_ = y.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			continue
-		}
-		y.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (y *You) buildSearchBody(req SearchRequest) youSearchBody {

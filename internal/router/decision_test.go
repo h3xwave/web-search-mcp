@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -495,5 +496,53 @@ func TestDecisionRouterValidatesBoundsEnumsAndRewriteSafety(t *testing.T) {
 		if resp.Trace != nil && resp.Trace.Decision != nil && resp.Trace.Decision.Rewritten != "" {
 			t.Fatalf("badRewrite %q leaked into DecisionTrace: %q", badRewrite, resp.Trace.Decision.Rewritten)
 		}
+	}
+}
+
+func TestDecisionRouterReFiltersAfterEffectiveRequestMutation(t *testing.T) {
+	var payload atomic.Value
+	decSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload.Load().(string)))
+	}))
+	defer decSrv.Close()
+
+	var jinaCalls, doubaoCalls atomic.Int64
+	jina := &stubProvider{name: "jina", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		jinaCalls.Add(1)
+		return &provider.SearchResponse{Provider: "jina", Query: req.Query, Results: []provider.SearchResult{{Title: "jina", URL: "https://jina.example"}}}, nil
+	}}
+	doubao := &stubProvider{name: "doubao", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		doubaoCalls.Add(1)
+		return &provider.SearchResponse{Provider: "doubao", Query: req.Query, Results: []provider.SearchResult{{Title: "doubao", URL: "https://doubao.example"}}}, nil
+	}}
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.SearchOrder = []string{"jina", "doubao"}
+	cfg.Routing.DecisionRouter = config.DecisionRouterConfig{
+		Enabled:       true,
+		Protocol:      "openai",
+		BaseURL:       decSrv.URL,
+		Model:         "test-model",
+		Timeout:       time.Second,
+		CacheTTL:      0,
+		MinConfidence: 0.55,
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{jina, doubao}, nil)
+	rewrite := strings.Repeat("x", 101)
+	inner, _ := json.Marshal(map[string]any{"provider": "doubao", "confidence": 0.95, "rewritten_query": rewrite})
+	outer, _ := json.Marshal(map[string]any{
+		"model":   "test-model",
+		"choices": []map[string]any{{"message": map[string]any{"content": string(inner)}}},
+	})
+	payload.Store(string(outer))
+
+	resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "short query", Explain: true})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if resp.Provider != "jina" || jinaCalls.Load() != 1 || doubaoCalls.Load() != 0 {
+		t.Fatalf("incompatible Doubao selection was not filtered: provider=%q jina=%d doubao=%d trace=%+v", resp.Provider, jinaCalls.Load(), doubaoCalls.Load(), resp.Trace)
 	}
 }

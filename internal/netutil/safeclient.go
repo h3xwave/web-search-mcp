@@ -117,27 +117,13 @@ func IsPublicAddr(addr netip.Addr) bool {
 	return true
 }
 
-// isAllowedProxyResolvedAddr permits globally routable IPs plus RFC 2544 benchmark
-// addresses (198.18.0.0/15) used by Clash Fake-IP DNS when forwarding a domain name
-// through a configured proxy, while still blocking loopback, RFC 1918 LAN, link-local/
-// metadata (169.254/16), CGNAT (100.64/10), IPv6 ULA/loopback, and reserved ranges.
-func isAllowedProxyResolvedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	unmapped := addr.Unmap()
-	if IsPublicAddr(unmapped) {
-		return true
-	}
-	return unmapped.Is4() && benchPrefix.Contains(unmapped)
-}
-
+// validateTargetURLWithLookup validates the URL and, when requested, all resolved addresses
+// against the public-address policy before a request is allowed to proceed.
 func validateTargetURLWithLookup(
 	ctx context.Context,
 	rawURL string,
 	allowPrivate bool,
 	resolveDNS bool,
-	allowProxyFakeIP bool,
 	lookup func(context.Context, string, string) ([]netip.Addr, error),
 ) (*url.URL, []netip.Addr, error) {
 	trimmed := strings.TrimSpace(rawURL)
@@ -197,11 +183,7 @@ func validateTargetURLWithLookup(
 	allowedAddrs := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		unmapped := a.Unmap()
-		ok := IsPublicAddr(unmapped)
-		if !ok && allowProxyFakeIP {
-			ok = isAllowedProxyResolvedAddr(unmapped)
-		}
-		if !ok {
+		if !IsPublicAddr(unmapped) {
 			return nil, nil, fmt.Errorf("blocked host %q resolving to non-public IP %s", host, unmapped)
 		}
 		allowedAddrs = append(allowedAddrs, unmapped)
@@ -213,7 +195,7 @@ func validateTargetURLWithLookup(
 // is true, refuses loopback, private/LAN, link-local, metadata, and internal hostnames.
 // When resolveDNS is true and host is a domain name, all resolved A/AAAA records must be public.
 func ValidateTargetURL(ctx context.Context, rawURL string, allowPrivate bool, resolveDNS bool) (*url.URL, []netip.Addr, error) {
-	return validateTargetURLWithLookup(ctx, rawURL, allowPrivate, resolveDNS, false, nil)
+	return validateTargetURLWithLookup(ctx, rawURL, allowPrivate, resolveDNS, nil)
 }
 
 // NewAPIClient creates an HTTP client configured for upstream search/extract APIs.
@@ -236,22 +218,17 @@ func NewAPIClient(proxyMode string, timeout time.Duration) *http.Client {
 
 type safeFetchRoundTripper struct {
 	base         http.RoundTripper
-	proxyFn      func(*http.Request) (*url.URL, error)
 	allowPrivate bool
 	lookup       func(context.Context, string, string) ([]netip.Addr, error)
 }
 
 func (rt *safeFetchRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !rt.allowPrivate {
-		viaProxy := false
-		if rt.proxyFn != nil {
-			if pu, err := rt.proxyFn(req); err == nil && pu != nil {
-				viaProxy = true
-			}
-		}
 		// Always validate the target URL and resolve domain names via DNS before dialing,
 		// including when routing through a proxy (where DialContext sees only the proxy address).
-		if _, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), false, true, viaProxy, rt.lookup); err != nil {
+		// A proxy may resolve the hostname differently from the local resolver. Do not
+		// treat Clash Fake-IP ranges as trusted; private-address access must be explicit.
+		if _, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), false, true, rt.lookup); err != nil {
 			return nil, err
 		}
 	}
@@ -342,7 +319,6 @@ func newSafeFetchClientWithLookup(
 	return &http.Client{
 		Transport: &safeFetchRoundTripper{
 			base:         tr,
-			proxyFn:      proxyFn,
 			allowPrivate: allowPrivate,
 			lookup:       lookup,
 		},
@@ -351,13 +327,7 @@ func newSafeFetchClientWithLookup(
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
-			viaProxy := false
-			if proxyFn != nil {
-				if pu, err := proxyFn(req); err == nil && pu != nil {
-					viaProxy = true
-				}
-			}
-			_, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), allowPrivate, true, viaProxy, lookup)
+			_, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), allowPrivate, true, lookup)
 			return err
 		},
 	}

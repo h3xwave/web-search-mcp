@@ -25,6 +25,7 @@ import (
 )
 
 const decisionMaxCacheEntries = 512
+const fallbackDecisionCacheTTL = 30 * time.Second
 
 // DecisionRouterStatus summarizes runtime metrics for the optional decision router (strictly redacted).
 type DecisionRouterStatus struct {
@@ -58,11 +59,12 @@ type DecisionResult struct {
 }
 
 type decisionCacheEntry struct {
-	result    *DecisionResult
-	protocol  string
-	model     string
-	fallback  string
-	expiresAt time.Time
+	result            *DecisionResult
+	protocol          string
+	model             string
+	fallback          string
+	usedFallbackModel bool
+	expiresAt         time.Time
 }
 
 type decisionEndpoint struct {
@@ -223,21 +225,6 @@ func isLoopbackURL(raw string) bool {
 	return false
 }
 
-func redactDecisionURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "<redacted>"
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
-}
-
 func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d == nil {
 		return nil
@@ -246,7 +233,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 		Enabled:            d.cfg.Enabled,
 		Protocol:           d.primary.protocol,
 		Model:              d.primary.model,
-		BaseURL:            redactDecisionURL(d.primary.baseURL),
+		BaseURL:            netutil.RedactURL(d.primary.baseURL),
 		PrimaryCoolingDown: d.isPrimaryCoolingDown(d.now()),
 		Calls:              d.calls.Load(),
 		Applied:            d.applied.Load(),
@@ -256,7 +243,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d.fallback != nil {
 		st.FallbackProtocol = d.fallback.protocol
 		st.FallbackModel = d.fallback.model
-		st.FallbackBaseURL = redactDecisionURL(d.fallback.baseURL)
+		st.FallbackBaseURL = netutil.RedactURL(d.fallback.baseURL)
 		st.FallbackModelCalls = d.fallbackModelCalls.Load()
 		st.FallbackModelApplied = d.fallbackModelApplied.Load()
 	}
@@ -349,7 +336,7 @@ func (d *DecisionRouter) Decide(
 	if d.cfg.CacheTTL > 0 {
 		if entry, ok := d.getCache(cacheKey); ok {
 			d.cacheHits.Add(1)
-			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, false, "")
+			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, entry.usedFallbackModel, "")
 			if entry.result != nil {
 				d.applied.Add(1)
 				return cloneDecisionResult(entry.result), trace
@@ -367,7 +354,7 @@ func (d *DecisionRouter) Decide(
 	allowPrimary, isProbe := d.acquirePrimarySlot(d.now())
 	if !allowPrimary {
 		if d.fallback != nil {
-			return d.runFallbackModel(ctx, req.Query, sortedCands, allowStrategy, needFresh, start, "primary_cooldown")
+			return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, "primary_cooldown")
 		}
 		d.fallbacks.Add(1)
 		baseTrace.Fallback = "primary_cooldown"
@@ -447,7 +434,7 @@ func (d *DecisionRouter) Decide(
 	// connection error, malformed JSON). If primary already timed out (burned its full
 	// timeout budget), fall back immediately to Tier 3 local 0ms rules to avoid stacking timeouts.
 	if d.fallback != nil && !primTimedOut && ctx.Err() == nil {
-		return d.runFallbackModel(ctx, req.Query, sortedCands, allowStrategy, needFresh, start, redactedErr)
+		return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, redactedErr)
 	}
 
 	// Tier 3: silent fallback to local rule routing (0ms).
@@ -459,6 +446,7 @@ func (d *DecisionRouter) Decide(
 
 func (d *DecisionRouter) runFallbackModel(
 	ctx context.Context,
+	cacheKey string,
 	queryText string,
 	sortedCands []string,
 	allowStrategy bool,
@@ -479,17 +467,23 @@ func (d *DecisionRouter) runFallbackModel(
 	res, reason := d.validateDecision(res, sortedCands)
 	if reason != "" {
 		d.fallbacks.Add(1)
-		// Do not cache fallback-model results. A cache hit occurs before the
-		// primary cooldown probe, so caching here could hide recovery until the
-		// longer decision cache TTL expires.
 		return nil, d.buildTrace(d.fallback.protocol, d.fallback.model, res, reason, elapsedMs, false, true, primaryErr)
 	}
 
 	d.applied.Add(1)
 	d.fallbackModelApplied.Add(1)
-	// Do not cache fallback-model decisions: cache lookup precedes the
-	// cooldown/half-open probe, and a cached fallback would prevent primary
-	// recovery for the full decision cache TTL.
+	if d.cfg.CacheTTL > 0 {
+		ttl := d.cfg.CacheTTL
+		if ttl > fallbackDecisionCacheTTL {
+			ttl = fallbackDecisionCacheTTL
+		}
+		if cooldownRemaining := d.primaryCooldownRemaining(d.now()); cooldownRemaining > 0 {
+			if ttl > cooldownRemaining {
+				ttl = cooldownRemaining
+			}
+			d.putCache(cacheKey, decisionCacheEntry{result: cloneDecisionResult(res), protocol: d.fallback.protocol, model: d.fallback.model, usedFallbackModel: true, expiresAt: d.now().Add(ttl)})
+		}
+	}
 	return res, d.buildTrace(d.fallback.protocol, d.fallback.model, res, "", elapsedMs, false, true, primaryErr)
 }
 
@@ -903,11 +897,20 @@ func (d *DecisionRouter) getCache(key string) (decisionCacheEntry, bool) {
 	if !ok {
 		return decisionCacheEntry{}, false
 	}
-	if d.now().After(entry.expiresAt) {
+	if !d.now().Before(entry.expiresAt) {
 		delete(d.cache, key)
 		return decisionCacheEntry{}, false
 	}
 	return entry, true
+}
+
+func (d *DecisionRouter) primaryCooldownRemaining(now time.Time) time.Duration {
+	d.primaryMu.Lock()
+	defer d.primaryMu.Unlock()
+	if d.primaryCooldown.IsZero() || !now.Before(d.primaryCooldown) {
+		return 0
+	}
+	return d.primaryCooldown.Sub(now)
 }
 
 func (d *DecisionRouter) putCache(key string, entry decisionCacheEntry) {
