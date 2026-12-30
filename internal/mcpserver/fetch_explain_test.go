@@ -32,6 +32,7 @@ func TestHandleWebFetchExplainFlagOutputsRoutingTrace(t *testing.T) {
 	cfg.Server.StateFile = ""
 	cfg.Routing.Policy = "ordered"
 	cfg.Routing.FetchOrder = []string{"keenable", "jina"}
+	cfg.Fetch.AllowPrivateURLs = true
 
 	p1 := &stubFetchProvider{
 		name: "keenable",

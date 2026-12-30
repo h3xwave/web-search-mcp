@@ -12,6 +12,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/keypool"
 	"github.com/h3xwave/web-search-mcp/internal/provider"
+	"github.com/h3xwave/web-search-mcp/internal/query"
 )
 
 func TestSearchZeroHitsFailsOverToNextProvider(t *testing.T) {
@@ -103,7 +104,7 @@ func TestChineseQueryWithGlobalAllowedDomainSkipsZhihuBoost(t *testing.T) {
 
 	r := NewWithProviders(cfg, []provider.Searcher{zh, tv}, nil)
 	resp, err := r.Search(context.Background(), provider.SearchRequest{
-		Query:          "开源向量数据库源码",
+		Query:          "开源向量数据库评价",
 		AllowedDomains: []string{"github.com"},
 		Explain:        true,
 	})
@@ -116,7 +117,7 @@ func TestChineseQueryWithGlobalAllowedDomainSkipsZhihuBoost(t *testing.T) {
 
 	// Locking to zhihu.com should still prefer zhihu_global for Chinese queries.
 	respCN, err := r.Search(context.Background(), provider.SearchRequest{
-		Query:          "开源向量数据库评价",
+		Query:          "开源向量数据库源码",
 		AllowedDomains: []string{"zhihu.com"},
 	})
 	if err != nil {
@@ -169,6 +170,7 @@ func TestFetchBlockPageTriggersFailoverWithoutCachingOrSuccessStat(t *testing.T)
 	cfg.Server.StateFile = ""
 	cfg.Routing.Policy = "ordered"
 	cfg.Routing.FetchOrder = []string{"keenable", "jina"}
+	cfg.Fetch.AllowPrivateURLs = true
 
 	p1 := &stubProvider{
 		name:       "keenable",
@@ -441,5 +443,97 @@ func TestBlockedFetchPageIsNotCachedOrCountedAsSuccess(t *testing.T) {
 	st := r.Status()
 	if st.FetchCache != 0 || st.FetchStats24h["keenable"].Successes != 0 {
 		t.Fatalf("blocked response affected cache or stats: cache=%d stats=%+v", st.FetchCache, st.FetchStats24h["keenable"])
+	}
+}
+
+func TestIntentAffinityDomainLockOverridesCodeIntentAndIncludesFirecrawl(t *testing.T) {
+	cnCode := query.Hints{Language: "zh", Intent: query.IntentCodeDocs, AllowedDomains: []string{"zhihu.com"}}
+	if got := intentAffinityBonus("zhihu_global", cnCode); got != 0.12 {
+		t.Fatalf("zhihu_global affinity with Chinese domain lock = %v, want 0.12", got)
+	}
+	globalCode := query.Hints{Language: "zh", Intent: query.IntentCodeDocs, AllowedDomains: []string{"github.com"}}
+	if got := intentAffinityBonus("firecrawl", globalCode); got != 0.08 {
+		t.Fatalf("firecrawl affinity with global domain lock = %v, want 0.08", got)
+	}
+}
+
+func TestSearchFusedGraceStartsOnlyAfterNonEmptyResult(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchStrategy = "fused"
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.QueryHints = false
+	cfg.Routing.SearchOrder = []string{"zhihu_global", "tavily"}
+	cfg.Routing.FusionGrace = 10 * time.Millisecond
+	emptyDone := make(chan struct{})
+	release := make(chan struct{})
+	p1 := &stubProvider{name: "zhihu_global", configured: true, searchFn: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+		close(emptyDone)
+		return &provider.SearchResponse{Provider: "zhihu_global"}, nil
+	}}
+	p2 := &stubProvider{name: "tavily", configured: true, searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		select {
+		case <-release:
+			return &provider.SearchResponse{Provider: "tavily", Query: req.Query, Results: []provider.SearchResult{{Title: "Slow Result", URL: "https://example.com/slow"}}}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	r := NewWithProviders(cfg, []provider.Searcher{p1, p2}, nil)
+	type searchResult struct {
+		resp *provider.SearchResponse
+		err  error
+	}
+	ch := make(chan searchResult, 1)
+	go func() {
+		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "fusion grace"})
+		ch <- searchResult{resp: resp, err: err}
+	}()
+	<-emptyDone
+	// The empty primary must not start the fusion grace countdown; wait longer
+	// than FusionGrace and ensure the slow, result-bearing sibling is still awaited.
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case got := <-ch:
+		t.Fatalf("fused search returned before slow provider result: resp=%+v err=%v", got.resp, got.err)
+	default:
+	}
+	close(release)
+	select {
+	case got := <-ch:
+		if got.err != nil || got.resp == nil || len(got.resp.Results) != 1 || got.resp.Results[0].Title != "Slow Result" {
+			t.Fatalf("unexpected fused result: resp=%+v err=%v", got.resp, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fused search did not return after releasing the slow provider")
+	}
+}
+
+func TestSearchZeroHitPartialFailureIsNotCached(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchCacheTTL = time.Minute
+	cfg.Routing.QueryHints = false
+	cfg.Routing.SearchOrder = []string{"zhihu_global", "tavily"}
+	var p1Calls, p2Calls atomic.Int32
+	p1 := &stubProvider{name: "zhihu_global", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		p1Calls.Add(1)
+		return &provider.SearchResponse{Provider: "zhihu_global", Query: req.Query}, nil
+	}}
+	p2 := &stubProvider{name: "tavily", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		p2Calls.Add(1)
+		return nil, errors.New("tavily down")
+	}}
+	r := NewWithProviders(cfg, []provider.Searcher{p1, p2}, nil)
+	for i := 0; i < 2; i++ {
+		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "degraded zero-hit"})
+		if err != nil || resp == nil || len(resp.Results) != 0 || resp.Cached {
+			t.Fatalf("call %d: unexpected resp=%+v err=%v", i+1, resp, err)
+		}
+	}
+	if p1Calls.Load() != 2 || p2Calls.Load() != 2 {
+		t.Fatalf("degraded zero-hit response was cached: p1=%d p2=%d", p1Calls.Load(), p2Calls.Load())
 	}
 }

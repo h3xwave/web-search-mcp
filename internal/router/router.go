@@ -579,7 +579,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		stripUTMParams(resp)
 		applySearchContextSize(resp, req.ContextSize)
 		resp.Trace = trace
-		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
+		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 && (len(resp.Results) > 0 || !traceHasAttemptErrors(trace)) {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
 		}
 		return resp, nil
@@ -934,8 +934,8 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 				if len(res.resp.Results) == 0 && emptyResp == nil {
 					emptyResp = res.resp
 				}
-				// Once the first provider succeeds, bound waiting for stragglers by fusion_grace.
-				if len(good) == 1 && received < fanout && r.cfg.Routing.FusionGrace > 0 {
+				// Once the first provider returns results, bound waiting for stragglers by fusion_grace.
+				if len(res.resp.Results) > 0 && graceTimer == nil && received < fanout && r.cfg.Routing.FusionGrace > 0 {
 					graceTimer = time.NewTimer(r.cfg.Routing.FusionGrace)
 					graceCh = graceTimer.C
 				}
@@ -1367,10 +1367,11 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 		return 0
 	}
 	globalDomainLocked := prefersGlobalOverChinese(hints.AllowedDomains)
+	chineseDomainLocked := locksChineseDomains(hints.AllowedDomains)
 	isChinese := !globalDomainLocked &&
-		hints.Intent != query.IntentCodeDocs &&
-		hints.Intent != query.IntentAcademic &&
-		(hints.Language == "zh" || hints.Language == "mixed")
+		(chineseDomainLocked || (hints.Intent != query.IntentCodeDocs &&
+			hints.Intent != query.IntentAcademic &&
+			(hints.Language == "zh" || hints.Language == "mixed")))
 	if isChinese {
 		switch providerName {
 		case "zhihu":
@@ -1386,9 +1387,9 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 			return 0
 		}
 	}
-	if globalDomainLocked || hints.Language == "en" || hints.Intent == query.IntentCodeDocs || hints.Intent == query.IntentAcademic {
+	if globalDomainLocked || (!chineseDomainLocked && (hints.Language == "en" || hints.Intent == query.IntentCodeDocs || hints.Intent == query.IntentAcademic)) {
 		switch providerName {
-		case "keenable", "tavily", "exa":
+		case "keenable", "tavily", "exa", "firecrawl":
 			return 0.08
 		case "zhihu_global", "zhihu":
 			return -0.08
@@ -1401,7 +1402,17 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 // non-Chinese sites (for example github.com or docs.python.org) where Zhihu
 // indices are sparse and global engines should lead even for Chinese queries.
 func prefersGlobalOverChinese(domains []string) bool {
-	hasDomain := false
+	hasDomain, hasChinese := domainAffinity(domains)
+	return hasDomain && !hasChinese
+}
+
+// locksChineseDomains reports whether allowed_domains includes a known Chinese site.
+func locksChineseDomains(domains []string) bool {
+	_, hasChinese := domainAffinity(domains)
+	return hasChinese
+}
+
+func domainAffinity(domains []string) (hasDomain, hasChinese bool) {
 	for _, raw := range domains {
 		d := strings.ToLower(strings.TrimSpace(raw))
 		d = strings.TrimPrefix(d, "www.")
@@ -1409,26 +1420,42 @@ func prefersGlobalOverChinese(domains []string) bool {
 			continue
 		}
 		hasDomain = true
-		if strings.HasSuffix(d, ".cn") ||
-			d == "zhihu.com" || strings.HasSuffix(d, ".zhihu.com") ||
-			d == "csdn.net" || strings.HasSuffix(d, ".csdn.net") ||
-			d == "cnblogs.com" || strings.HasSuffix(d, ".cnblogs.com") ||
-			d == "jianshu.com" || strings.HasSuffix(d, ".jianshu.com") ||
-			d == "oschina.net" || strings.HasSuffix(d, ".oschina.net") ||
-			d == "segmentfault.com" || strings.HasSuffix(d, ".segmentfault.com") ||
-			d == "bilibili.com" || strings.HasSuffix(d, ".bilibili.com") ||
-			d == "weibo.com" || strings.HasSuffix(d, ".weibo.com") ||
-			d == "baidu.com" || strings.HasSuffix(d, ".baidu.com") ||
-			d == "douban.com" || strings.HasSuffix(d, ".douban.com") ||
-			d == "qq.com" || strings.HasSuffix(d, ".qq.com") ||
-			d == "163.com" || strings.HasSuffix(d, ".163.com") ||
-			d == "gitee.com" || strings.HasSuffix(d, ".gitee.com") ||
-			d == "aliyun.com" || strings.HasSuffix(d, ".aliyun.com") ||
-			d == "tencent.com" || strings.HasSuffix(d, ".tencent.com") {
-			return false
+		if isChineseSiteDomain(d) {
+			hasChinese = true
 		}
 	}
-	return hasDomain
+	return hasDomain, hasChinese
+}
+
+func isChineseSiteDomain(d string) bool {
+	return strings.HasSuffix(d, ".cn") ||
+		d == "zhihu.com" || strings.HasSuffix(d, ".zhihu.com") ||
+		d == "csdn.net" || strings.HasSuffix(d, ".csdn.net") ||
+		d == "cnblogs.com" || strings.HasSuffix(d, ".cnblogs.com") ||
+		d == "jianshu.com" || strings.HasSuffix(d, ".jianshu.com") ||
+		d == "oschina.net" || strings.HasSuffix(d, ".oschina.net") ||
+		d == "segmentfault.com" || strings.HasSuffix(d, ".segmentfault.com") ||
+		d == "bilibili.com" || strings.HasSuffix(d, ".bilibili.com") ||
+		d == "weibo.com" || strings.HasSuffix(d, ".weibo.com") ||
+		d == "baidu.com" || strings.HasSuffix(d, ".baidu.com") ||
+		d == "douban.com" || strings.HasSuffix(d, ".douban.com") ||
+		d == "qq.com" || strings.HasSuffix(d, ".qq.com") ||
+		d == "163.com" || strings.HasSuffix(d, ".163.com") ||
+		d == "gitee.com" || strings.HasSuffix(d, ".gitee.com") ||
+		d == "aliyun.com" || strings.HasSuffix(d, ".aliyun.com") ||
+		d == "tencent.com" || strings.HasSuffix(d, ".tencent.com")
+}
+
+func traceHasAttemptErrors(trace *provider.RoutingTrace) bool {
+	if trace == nil {
+		return false
+	}
+	for _, attempt := range trace.Attempts {
+		if attempt.Error != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // decisionCandidates returns healthy primary searchers eligible for decision-model routing,
