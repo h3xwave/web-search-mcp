@@ -96,6 +96,9 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	if q == "" {
 		return nil, NewRequestError(jinaProviderName, "query is required")
 	}
+	if err := validateJinaSearchConstraints(req); err != nil {
+		return nil, err
+	}
 	count := req.Count
 	if count <= 0 {
 		count = 10
@@ -121,6 +124,32 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 }
 
 // Fetch reads a URL as LLM-friendly Markdown through r.jina.ai.
+func validateJinaSearchConstraints(req SearchRequest) error {
+	unsupported := make([]string, 0, 6)
+	if len(req.AllowedDomains) > 0 {
+		unsupported = append(unsupported, "allowed_domains")
+	}
+	if len(req.BlockedDomains) > 0 {
+		unsupported = append(unsupported, "blocked_domains")
+	}
+	if req.RecencyDays > 0 {
+		unsupported = append(unsupported, "recency_days")
+	}
+	if strings.TrimSpace(req.TimeRange) != "" {
+		unsupported = append(unsupported, "time_range")
+	}
+	if strings.TrimSpace(req.SearchDepth) != "" {
+		unsupported = append(unsupported, "search_depth")
+	}
+	if strings.TrimSpace(req.Mode) != "" {
+		unsupported = append(unsupported, "mode")
+	}
+	if len(unsupported) > 0 {
+		return NewRequestError(jinaProviderName, "unsupported search options for explicit Jina provider: "+strings.Join(unsupported, ", "))
+	}
+	return nil
+}
+
 func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
 	if !j.Configured() {
 		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")
