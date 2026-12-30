@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -509,5 +510,175 @@ func TestDecisionRouterCallerCancellationDoesNotTripCooldown(t *testing.T) {
 	}
 	if r.decisionRouter.Status().PrimaryCoolingDown {
 		t.Fatal("caller cancellation must not trip primary cooldown")
+	}
+}
+
+func TestDecisionRouterStatusRedactsURLCredentials(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.DecisionRouter = config.DecisionRouterConfig{
+		Enabled:  true,
+		Protocol: "gemini",
+		BaseURL:  "https://user:prim-pass@gateway.example/v1beta?key=prim-query-secret",
+		APIKey:   "prim-header-secret",
+		Model:    "gemini-decision-1",
+		Fallback: config.DecisionRouterFallbackConfig{
+			Protocol: "openai",
+			BaseURL:  "https://fbuser:fb-pass@api.example/v1?api_key=fb-query-secret",
+			APIKey:   "fb-header-secret",
+			Model:    "Qwen/Qwen2.5-7B-Instruct",
+		},
+	}
+	dr := newDecisionRouter(cfg.Routing.DecisionRouter, "direct", time.Now)
+	st := dr.Status()
+	raw, _ := json.Marshal(st)
+	for _, secret := range []string{"prim-pass", "prim-query-secret", "prim-header-secret", "fb-pass", "fb-query-secret", "fb-header-secret"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("status leaked secret %q: %s", secret, string(raw))
+		}
+	}
+	if st.BaseURL != "https://gateway.example/v1beta" || st.FallbackBaseURL != "https://api.example/v1" {
+		t.Fatalf("unexpected redacted URLs: primary=%q fallback=%q", st.BaseURL, st.FallbackBaseURL)
+	}
+}
+
+func TestDecisionRouterHTTP400DoesNotTripCooldownAndNoFallbackCooldownSkipsPrimary(t *testing.T) {
+	var calls atomic.Int64
+	var status atomic.Int32
+	status.Store(http.StatusBadRequest)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "err", int(status.Load()))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	dr := newDecisionRouter(config.DecisionRouterConfig{
+		Enabled:                 true,
+		Protocol:                "systemone",
+		BaseURL:                 srv.URL,
+		Model:                   "drex-latest",
+		Timeout:                 time.Second,
+		PrimaryFailureThreshold: 1,
+		PrimaryCooldown:         5 * time.Minute,
+	}, "direct", func() time.Time { return now })
+
+	// 1. HTTP 400 (request/safety error) must NOT trip primary cooldown.
+	_, tr := dr.Decide(context.Background(), provider.SearchRequest{Query: "bad input"}, query.Hints{}, []string{"keenable", "tavily"})
+	if tr == nil || !strings.Contains(tr.Fallback, "400") || dr.Status().PrimaryCoolingDown {
+		t.Fatalf("HTTP 400 must not trip cooldown: trace=%+v cooling=%v", tr, dr.Status().PrimaryCoolingDown)
+	}
+
+	// 2. HTTP 503 trips cooldown; even with no fallback model, next call skips primary -> local 0ms rules.
+	status.Store(http.StatusServiceUnavailable)
+	_, _ = dr.Decide(context.Background(), provider.SearchRequest{Query: "outage"}, query.Hints{}, []string{"keenable", "tavily"})
+	if !dr.Status().PrimaryCoolingDown {
+		t.Fatal("expected HTTP 503 to trip primary cooldown")
+	}
+	before := calls.Load()
+	_, tr2 := dr.Decide(context.Background(), provider.SearchRequest{Query: "during cooldown"}, query.Hints{}, []string{"keenable", "tavily"})
+	if calls.Load() != before || tr2 == nil || tr2.Fallback != "primary_cooldown" {
+		t.Fatalf("expected primary skipped during cooldown without fallback: delta=%d trace=%+v", calls.Load()-before, tr2)
+	}
+}
+
+func TestDecisionRouterHalfOpenAllowsOnlySingleConcurrentProbe(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int64
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	siblingHit := make(chan struct{}, 10)
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := primaryCalls.Add(1)
+		if failFirst.Load() {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		if n == 2 {
+			close(probeEntered)
+			<-releaseProbe
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "drex-latest",
+			"answers": map[string]any{"provider": map[string]any{"choice": "keenable", "confidence": 0.9}},
+		})
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		if !failFirst.Load() {
+			siblingHit <- struct{}{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "Qwen/Qwen2.5-7B-Instruct",
+			"choices": []map[string]any{{"message": map[string]string{"content": `{"provider":"tavily","confidence":0.85}`}}},
+		})
+	}))
+	defer fallbackSrv.Close()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	dr := newDecisionRouter(config.DecisionRouterConfig{
+		Enabled:                 true,
+		Protocol:                "systemone",
+		BaseURL:                 primarySrv.URL,
+		Model:                   "drex-latest",
+		Timeout:                 2 * time.Second,
+		PrimaryFailureThreshold: 1,
+		PrimaryCooldown:         5 * time.Minute,
+		Fallback: config.DecisionRouterFallbackConfig{
+			Protocol: "openai",
+			BaseURL:  fallbackSrv.URL,
+			Model:    "Qwen/Qwen2.5-7B-Instruct",
+			Timeout:  2 * time.Second,
+		},
+	}, "direct", clock)
+
+	// Trip cooldown.
+	_, _ = dr.Decide(context.Background(), provider.SearchRequest{Query: "trip"}, query.Hints{}, []string{"keenable", "tavily"})
+	failFirst.Store(false)
+	nowMu.Lock()
+	now = now.Add(6 * time.Minute)
+	nowMu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = dr.Decide(context.Background(), provider.SearchRequest{Query: "probe-1"}, query.Hints{}, []string{"keenable", "tavily"})
+	}()
+	<-probeEntered
+
+	// While the single half-open probe is in flight, concurrent callers must bypass primary and hit fallback.
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, tr := dr.Decide(context.Background(), provider.SearchRequest{Query: "sibling"}, query.Hints{}, []string{"keenable", "tavily"})
+			if res == nil || res.Provider != "tavily" || tr == nil || !tr.UsedFallbackModel {
+				t.Errorf("sibling %d expected fallback during half-open probe, got res=%+v tr=%+v", idx, res, tr)
+			}
+		}(i)
+	}
+	for i := 0; i < 3; i++ {
+		<-siblingHit
+	}
+	close(releaseProbe)
+	wg.Wait()
+
+	if primaryCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 primary calls (1 trip + 1 single half-open probe), got %d", primaryCalls.Load())
+	}
+	if fallbackCalls.Load() < 4 {
+		t.Fatalf("expected fallback calls for initial failover + 3 siblings, got %d", fallbackCalls.Load())
 	}
 }

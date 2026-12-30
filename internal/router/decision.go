@@ -58,13 +58,11 @@ type DecisionResult struct {
 }
 
 type decisionCacheEntry struct {
-	result            *DecisionResult
-	protocol          string
-	model             string
-	usedFallbackModel bool
-	primaryError      string
-	fallback          string
-	expiresAt         time.Time
+	result    *DecisionResult
+	protocol  string
+	model     string
+	fallback  string
+	expiresAt time.Time
 }
 
 type decisionEndpoint struct {
@@ -86,9 +84,10 @@ type DecisionRouter struct {
 	fallback *decisionEndpoint
 	now      func() time.Time
 
-	primaryMu       sync.Mutex
-	primaryFailures int
-	primaryCooldown time.Time
+	primaryMu            sync.Mutex
+	primaryFailures      int
+	primaryCooldown      time.Time
+	primaryProbeInFlight bool
 
 	cacheMu sync.Mutex
 	cache   map[string]decisionCacheEntry
@@ -221,6 +220,21 @@ func isLoopbackURL(raw string) bool {
 	return false
 }
 
+func redactDecisionURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d == nil {
 		return nil
@@ -229,7 +243,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 		Enabled:            d.cfg.Enabled,
 		Protocol:           d.primary.protocol,
 		Model:              d.primary.model,
-		BaseURL:            d.primary.baseURL,
+		BaseURL:            redactDecisionURL(d.primary.baseURL),
 		PrimaryCoolingDown: d.isPrimaryCoolingDown(d.now()),
 		Calls:              d.calls.Load(),
 		Applied:            d.applied.Load(),
@@ -239,7 +253,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d.fallback != nil {
 		st.FallbackProtocol = d.fallback.protocol
 		st.FallbackModel = d.fallback.model
-		st.FallbackBaseURL = d.fallback.baseURL
+		st.FallbackBaseURL = redactDecisionURL(d.fallback.baseURL)
 		st.FallbackModelCalls = d.fallbackModelCalls.Load()
 		st.FallbackModelApplied = d.fallbackModelApplied.Load()
 	}
@@ -252,16 +266,40 @@ func (d *DecisionRouter) isPrimaryCoolingDown(now time.Time) bool {
 	return !d.primaryCooldown.IsZero() && now.Before(d.primaryCooldown)
 }
 
+func (d *DecisionRouter) acquirePrimarySlot(now time.Time) (allowPrimary bool, isHalfOpenProbe bool) {
+	d.primaryMu.Lock()
+	defer d.primaryMu.Unlock()
+	if d.primaryCooldown.IsZero() {
+		return true, false
+	}
+	if now.Before(d.primaryCooldown) {
+		return false, false
+	}
+	if d.primaryProbeInFlight {
+		return false, false
+	}
+	d.primaryProbeInFlight = true
+	return true, true
+}
+
+func (d *DecisionRouter) releasePrimaryProbe() {
+	d.primaryMu.Lock()
+	d.primaryProbeInFlight = false
+	d.primaryMu.Unlock()
+}
+
 func (d *DecisionRouter) recordPrimarySuccess() {
 	d.primaryMu.Lock()
 	d.primaryFailures = 0
 	d.primaryCooldown = time.Time{}
+	d.primaryProbeInFlight = false
 	d.primaryMu.Unlock()
 }
 
 func (d *DecisionRouter) recordPrimaryFailure(now time.Time) {
 	d.primaryMu.Lock()
 	d.primaryFailures++
+	d.primaryProbeInFlight = false
 	if d.primaryFailures >= d.cfg.PrimaryFailureThreshold {
 		d.primaryCooldown = now.Add(d.cfg.PrimaryCooldown)
 	}
@@ -308,7 +346,7 @@ func (d *DecisionRouter) Decide(
 	if d.cfg.CacheTTL > 0 {
 		if entry, ok := d.getCache(cacheKey); ok {
 			d.cacheHits.Add(1)
-			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, entry.usedFallbackModel, entry.primaryError)
+			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, false, "")
 			if entry.result != nil {
 				d.applied.Add(1)
 				return cloneDecisionResult(entry.result), trace
@@ -320,10 +358,25 @@ func (d *DecisionRouter) Decide(
 	d.calls.Add(1)
 	start := time.Now()
 
-	// Tier 2 direct path: when primary is cooling down after consecutive failures,
-	// go straight to the configured fallback model without waiting on primary.
-	if d.fallback != nil && d.isPrimaryCoolingDown(d.now()) {
-		return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, "primary_cooldown")
+	// Cooldown / half-open single-probe guard: while primary is cooling down (or another
+	// goroutine holds the single half-open probe lease), bypass primary and route straight
+	// to the configured fallback model, or immediately to Tier 3 local 0ms rules if none.
+	allowPrimary, isProbe := d.acquirePrimarySlot(d.now())
+	if !allowPrimary {
+		if d.fallback != nil {
+			return d.runFallbackModel(ctx, req.Query, sortedCands, allowStrategy, needFresh, start, "primary_cooldown")
+		}
+		d.fallbacks.Add(1)
+		baseTrace.Fallback = "primary_cooldown"
+		return nil, baseTrace
+	}
+	probeSettled := false
+	if isProbe {
+		defer func() {
+			if !probeSettled {
+				d.releasePrimaryProbe()
+			}
+		}()
 	}
 
 	// Tier 1: primary decision model.
@@ -337,6 +390,7 @@ func (d *DecisionRouter) Decide(
 		res, reason := d.validateDecision(res, sortedCands)
 		if reason == "" {
 			d.recordPrimarySuccess()
+			probeSettled = true
 			d.applied.Add(1)
 			if d.cfg.CacheTTL > 0 {
 				d.putCache(cacheKey, decisionCacheEntry{
@@ -351,6 +405,7 @@ func (d *DecisionRouter) Decide(
 		if reason == "low_confidence" {
 			// Primary answered cleanly; low confidence is not an outage.
 			d.recordPrimarySuccess()
+			probeSettled = true
 			d.fallbacks.Add(1)
 			if d.cfg.CacheTTL > 0 {
 				d.putCache(cacheKey, decisionCacheEntry{
@@ -373,14 +428,23 @@ func (d *DecisionRouter) Decide(
 		baseTrace.Fallback = ctx.Err().Error()
 		return nil, baseTrace
 	}
-	d.recordPrimaryFailure(d.now())
 	redactedErr := provider.RedactAttemptError(err)
+	// Request-level 400/422 errors (e.g., safety filter or input rejection) are not
+	// a global primary outage; drop directly to local rules without tripping cooldown.
+	if isDecisionRequestError(err) {
+		d.fallbacks.Add(1)
+		baseTrace.ElapsedMs = elapsedMs
+		baseTrace.Fallback = redactedErr
+		return nil, baseTrace
+	}
+	d.recordPrimaryFailure(d.now())
+	probeSettled = true
 
 	// Tier 2 failover: only switch on this request for fast failures (401/402/429/5xx,
 	// connection error, malformed JSON). If primary already timed out (burned its full
 	// timeout budget), fall back immediately to Tier 3 local 0ms rules to avoid stacking timeouts.
 	if d.fallback != nil && !primTimedOut && ctx.Err() == nil {
-		return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, redactedErr)
+		return d.runFallbackModel(ctx, req.Query, sortedCands, allowStrategy, needFresh, start, redactedErr)
 	}
 
 	// Tier 3: silent fallback to local rule routing (0ms).
@@ -392,7 +456,6 @@ func (d *DecisionRouter) Decide(
 
 func (d *DecisionRouter) runFallbackModel(
 	ctx context.Context,
-	cacheKey string,
 	queryText string,
 	sortedCands []string,
 	allowStrategy bool,
@@ -789,6 +852,19 @@ func applyDecisionAuthHeader(req *http.Request, ep decisionEndpoint) {
 	req.Header.Set("Authorization", "Bearer "+ep.apiKey)
 }
 
+type decisionHTTPError struct {
+	statusCode int
+}
+
+func (e *decisionHTTPError) Error() string {
+	return fmt.Sprintf("decision router HTTP %d", e.statusCode)
+}
+
+func isDecisionRequestError(err error) bool {
+	var httpErr *decisionHTTPError
+	return errors.As(err, &httpErr) && (httpErr.statusCode == http.StatusBadRequest || httpErr.statusCode == http.StatusUnprocessableEntity)
+}
+
 func (d *DecisionRouter) postJSON(ctx context.Context, ep decisionEndpoint, endpoint string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -812,7 +888,7 @@ func (d *DecisionRouter) postJSON(ctx context.Context, ep decisionEndpoint, endp
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("decision router HTTP %d", resp.StatusCode)
+		return nil, &decisionHTTPError{statusCode: resp.StatusCode}
 	}
 	return raw, nil
 }
