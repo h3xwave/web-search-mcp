@@ -603,22 +603,11 @@ func (r *Router) releaseFlight(key string, search bool, target *flightRef) {
 }
 
 func (r *Router) finishFlight(key string, search bool, target *flightRef) {
-	r.flightMu.Lock()
-	defer r.flightMu.Unlock()
-	flights := r.fetchFlight
-	if search {
-		flights = r.searchFlight
-	}
-	flight, ok := flights[key]
-	if !ok || flight != target {
-		return
-	}
-	// DoChan broadcasts and removes the completed call only after this callback
-	// returns. Do not call Group.Forget on the normal completion path here: doing
-	// so opens a window where a new caller can start a duplicate upstream request.
-	// releaseFlight retains Forget for the explicit all-waiters-cancelled path.
-	delete(flights, key)
-	flight.cancel()
+	// The flightRef is owned by the callers acquired through acquireFlight.
+	// releaseFlight performs the final map removal, cancellation, and Forget when
+	// the last caller leaves. DoChan removes its completed call after the callback
+	// returns, so normal callback completion must not cancel or delete the shared
+	// flight before delayed waiters have registered their DoChan call.
 }
 
 func (r *Router) filterSearchersForRequest(chain []provider.Searcher, req provider.SearchRequest, requested string) []provider.Searcher {
