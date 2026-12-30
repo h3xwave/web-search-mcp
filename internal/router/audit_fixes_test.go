@@ -332,7 +332,6 @@ func TestFinishFlightDoesNotForgetNormalCompletion(t *testing.T) {
 	}
 }
 
-
 func TestFlightRefsKeepSharedContextForDelayedDoChan(t *testing.T) {
 	cfg := config.Default()
 	r := NewWithProviders(cfg, nil, nil)
