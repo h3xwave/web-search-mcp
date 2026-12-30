@@ -295,3 +295,44 @@ func TestImageSearchAdaptiveFallbackOrderingAndNoCacheOnDegradedEmpty(t *testing
 		t.Fatalf("expected recovered tavily on next call, got resp=%+v err=%v", resp2, err)
 	}
 }
+
+
+func TestImageFlightRefsKeepSharedContextForDelayedDoChan(t *testing.T) {
+	cfg := config.Default()
+	r := NewWithProviders(cfg, nil, nil)
+
+	key := "image-delayed-dochan-flight"
+	_, flight, releaseLeader := r.acquireImageFlight(context.Background(), key)
+	defer releaseLeader()
+	workWaiter, _, releaseWaiter := r.acquireImageFlight(context.Background(), key)
+	defer releaseWaiter()
+
+	started := make(chan struct{})
+	allowReturn := make(chan struct{})
+	first := r.imageSF.DoChan(key, func() (any, error) {
+		close(started)
+		r.finishImageFlight(key, flight)
+		<-allowReturn
+		return "done", nil
+	})
+	<-started
+	close(allowReturn)
+
+	if got := (<-first).Val; got != "done" {
+		t.Fatalf("first result = %v, want done", got)
+	}
+
+	second := r.imageSF.DoChan(key, func() (any, error) {
+		if err := workWaiter.Err(); err != nil {
+			return nil, err
+		}
+		return "fresh", nil
+	})
+	result := <-second
+	if result.Err != nil {
+		t.Fatalf("delayed image DoChan used canceled flight context: %v", result.Err)
+	}
+	if result.Val != "fresh" {
+		t.Fatalf("second result = %v, want fresh", result.Val)
+	}
+}
