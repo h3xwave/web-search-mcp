@@ -12,8 +12,8 @@ import (
 
 func TestSearchHedgedSingleProviderZeroHitOrErrorDoesNotPanic(t *testing.T) {
 	tests := []struct {
-		name    string
-		search  func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error)
+		name   string
+		search func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error)
 	}{
 		{
 			name: "zero_hits",
