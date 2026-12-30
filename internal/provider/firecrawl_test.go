@@ -99,11 +99,10 @@ func TestFirecrawlScrapeAcceptsMetadataTitleArray(t *testing.T) {
 	}
 }
 
-
 func TestFirecrawlInvalidSuccessfulResponsesDoNotCoolKeys(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
+		name  string
+		body  string
 		fetch bool
 	}{
 		{name: "malformed search json", body: "{", fetch: false},
