@@ -403,3 +403,26 @@ func TestSearXNGConfigEnvAndValidation(t *testing.T) {
 		t.Fatalf("expected invalid searxng base_url error, got %v", err)
 	}
 }
+
+func TestHTTPNonLoopbackRequiresBearerToken(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:3430", ":3430", "[::]:3430", "192.168.1.5:3430"} {
+		cfg := Default()
+		cfg.Server.Transport = "http"
+		cfg.Server.Addr = addr
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bearer_token") {
+			t.Errorf("addr=%q without token: expected bearer_token validation error, got %v", addr, err)
+		}
+		cfg.Server.BearerToken = "secret-token"
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("addr=%q with token: expected valid config, got %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:3430", "localhost:3430", "[::1]:3430"} {
+		cfg := Default()
+		cfg.Server.Transport = "http"
+		cfg.Server.Addr = addr
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("loopback addr=%q without token should remain valid, got %v", addr, err)
+		}
+	}
+}

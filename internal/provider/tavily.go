@@ -233,40 +233,15 @@ func (t *Tavily) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 		return nil, errors.New("tavily is not configured (set TAVILY_API_KEY or providers.tavily.api_keys)")
 	}
 
-	candidates, err := t.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-
 	body := buildTavilySearchBody(req, t.cfg.SearchDepth)
 
-	var lastErr error
-	attempted := 0
-	defer func() { t.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, t.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := t.doSearch(ctx, cand.Key, cand.Masked, body)
-		if err == nil {
-			t.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := t.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			t.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		t.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (t *Tavily) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
@@ -285,42 +260,17 @@ func (t *Tavily) SearchImages(ctx context.Context, req ImageSearchRequest) (*Ima
 		count = 20
 	}
 
-	candidates, err := t.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-
 	body := buildTavilySearchBody(SearchRequest{Query: q, Count: count}, t.cfg.SearchDepth)
 	body.IncludeImages = true
 	body.IncludeImageDescriptions = true
 
-	var lastErr error
-	attempted := 0
-	defer func() { t.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, t.pool, func(cand keypool.Candidate) (*ImageSearchResponse, time.Duration, error) {
 		resp, err := t.doImageSearch(ctx, cand.Key, cand.Masked, body, count)
-		if err == nil {
-			t.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := t.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			t.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		t.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (t *Tavily) doImageSearch(ctx context.Context, apiKey, keyHint string, body tavilySearchBody, limit int) (*ImageSearchResponse, error) {
@@ -331,7 +281,7 @@ func (t *Tavily) doImageSearch(ctx context.Context, apiKey, keyHint string, body
 	}
 	var parsed tavilySearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError("tavily", 0, 0, "decode image search response: "+err.Error(), err)
+		return nil, NewResponseError("tavily", "decode image search response: "+err.Error(), err)
 	}
 	results := parseTavilyImages(parsed.Images, limit)
 	elapsed := time.Since(start)
@@ -386,11 +336,6 @@ func (t *Tavily) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, e
 		return nil, errors.New("tavily is not configured (set TAVILY_API_KEY or providers.tavily.api_keys)")
 	}
 
-	candidates, err := t.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-
 	depth := strings.ToLower(strings.TrimSpace(req.ExtractDepth))
 	if depth == "" {
 		depth = t.cfg.ExtractDepth
@@ -405,33 +350,13 @@ func (t *Tavily) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, e
 		body.ChunksPerSource = 5
 	}
 
-	var lastErr error
-	attempted := 0
-	defer func() { t.pool.ReleaseUnused(candidates, attempted) }()
-
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, t.pool, func(cand keypool.Candidate) (*FetchResponse, time.Duration, error) {
 		resp, err := t.doExtract(ctx, cand.Key, cand.Masked, req.URL, body)
-		if err == nil {
-			t.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			retryable := t.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
-			if !retryable {
-				return nil, err
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			t.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		t.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func (t *Tavily) doSearch(ctx context.Context, apiKey, keyHint string, body tavilySearchBody) (*SearchResponse, error) {
@@ -442,7 +367,7 @@ func (t *Tavily) doSearch(ctx context.Context, apiKey, keyHint string, body tavi
 	}
 	var parsed tavilySearchResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError("tavily", 0, 0, "decode search response: "+err.Error(), err)
+		return nil, NewResponseError("tavily", "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
@@ -471,7 +396,7 @@ func (t *Tavily) doExtract(ctx context.Context, apiKey, keyHint, targetURL strin
 	}
 	var parsed tavilyExtractResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError("tavily", 0, 0, "decode extract response: "+err.Error(), err)
+		return nil, NewResponseError("tavily", "decode extract response: "+err.Error(), err)
 	}
 	if len(parsed.Results) == 0 {
 		msg := "no extracted content returned"
@@ -522,8 +447,11 @@ func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := ReadBodyLimited(resp.Body, 8<<20)
 	if err != nil {
+		if errors.Is(err, ErrResponseTooLarge) {
+			return nil, NewResponseError("tavily", err.Error(), err)
+		}
 		return nil, NewTransportError("tavily", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {

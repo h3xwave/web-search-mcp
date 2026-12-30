@@ -187,12 +187,9 @@ func (s *Store) Save(f *File) error {
 			_ = os.Remove(tmpName)
 			return err
 		}
-		if err := os.Rename(tmpName, s.path); err != nil {
-			_ = os.Remove(s.path)
-			if err2 := os.Rename(tmpName, s.path); err2 != nil {
-				_ = os.Remove(tmpName)
-				return err2
-			}
+		if err := replaceFile(tmpName, s.path); err != nil {
+			_ = os.Remove(tmpName)
+			return err
 		}
 		return nil
 	})

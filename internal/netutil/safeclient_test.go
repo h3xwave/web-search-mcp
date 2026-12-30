@@ -110,3 +110,63 @@ func TestSafeClientRedirectGuardRevalidatesTarget(t *testing.T) {
 		t.Fatalf("unexpected public redirect status: %d", resp.StatusCode)
 	}
 }
+
+func TestSafeClientProxyModeBlocksPrivateDomainAndAllowsFakeIP(t *testing.T) {
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer proxyServer.Close()
+
+	lookup := func(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+		switch host {
+		case "intranet.corp":
+			return []netip.Addr{netip.MustParseAddr("10.0.0.8")}, nil
+		case "meta.corp":
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		case "fakeip.example.com":
+			return []netip.Addr{netip.MustParseAddr("198.18.0.42")}, nil
+		default:
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+	}
+
+	client := newSafeFetchClientWithLookup(proxyServer.URL, 2*time.Second, false, nil, lookup)
+
+	// Private-resolving domains must be blocked even when going through a proxy.
+	for _, target := range []string{"http://intranet.corp/secret", "http://meta.corp/latest", "http://198.18.0.42/literal"} {
+		if resp, err := client.Get(target); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("expected %s to be blocked under proxy mode", target)
+		}
+	}
+
+	// Clash Fake-IP domain (198.18.0.0/15) under proxy mode is allowed to reach the proxy.
+	resp, err := client.Get("http://fakeip.example.com/page")
+	if err != nil {
+		t.Fatalf("expected Clash Fake-IP domain to succeed through proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from proxy, got %d", resp.StatusCode)
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"auto", "auto"},
+		{"direct", "direct"},
+		{"http://alice:supersecret@proxy.example.com:7897", "http://proxy.example.com:7897"},
+		{"https://api.example.com/v1/systemone?api_key=sk-12345#frag", "https://api.example.com/v1/systemone"},
+		{"user:pass@127.0.0.1:7897", "127.0.0.1:7897"},
+	}
+	for _, tc := range cases {
+		if got := RedactURL(tc.in); got != tc.want {
+			t.Errorf("RedactURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

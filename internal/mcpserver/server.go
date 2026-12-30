@@ -698,10 +698,15 @@ func errorResult(msg string) *mcp.CallToolResult {
 
 // ListenAndServeHTTP starts the Streamable HTTP server and shuts it down gracefully when ctx ends.
 func (s *Server) ListenAndServeHTTP(ctx context.Context) error {
+	// WriteTimeout is intentionally left unset because MCP Streamable HTTP serves
+	// long-lived SSE streams; per-tool execution is bounded by RequestTimeout.
 	httpSrv := &http.Server{
 		Addr:              s.cfg.Server.Addr,
 		Handler:           s.NewHTTPHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)
