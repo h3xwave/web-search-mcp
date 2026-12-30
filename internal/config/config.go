@@ -107,12 +107,12 @@ type ProvidersConfig struct {
 }
 
 type YuanbaoConfig struct {
-	Enabled bool `yaml:"enabled"`
-	APIKeys []string `yaml:"api_keys"`
-	KeyStrategy string `yaml:"key_strategy"`
-	BaseURL string `yaml:"base_url"`
-	VersionID string `yaml:"version_id"`
-	Switch string `yaml:"switch"`
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	VersionID   string   `yaml:"version_id"`
+	Switch      string   `yaml:"switch"`
 }
 
 type SearXNGConfig struct {
@@ -125,12 +125,12 @@ type SearXNGConfig struct {
 }
 
 type YuanbaoConfig struct {
-	Enabled bool `yaml:"enabled"`
-	APIKeys []string `yaml:"api_keys"`
-	KeyStrategy string `yaml:"key_strategy"`
-	BaseURL string `yaml:"base_url"`
-	VersionID string `yaml:"version_id"`
-	Switch string `yaml:"switch"`
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	VersionID   string   `yaml:"version_id"`
+	Switch      string   `yaml:"switch"`
 }
 
 type KeenableConfig struct {
@@ -339,11 +339,21 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
-	if v := firstEnv("YUANBAO_API_KEYS", "YUANBAO_API_KEY"); v != "" { cfg.Providers.Yuanbao.APIKeys = SplitKeys(v) }
-	if v := strings.TrimSpace(os.Getenv("YUANBAO_BASE_URL")); v != "" { cfg.Providers.Yuanbao.BaseURL = v }
-	if v := strings.TrimSpace(os.Getenv("YUANBAO_KEY_STRATEGY")); v != "" { cfg.Providers.Yuanbao.KeyStrategy = v }
-	if v := strings.TrimSpace(os.Getenv("YUANBAO_VERSION_ID")); v != "" { cfg.Providers.Yuanbao.VersionID = v }
-	if v := strings.TrimSpace(os.Getenv("YUANBAO_SWITCH")); v != "" { cfg.Providers.Yuanbao.Switch = v }
+	if v := firstEnv("YUANBAO_API_KEYS", "YUANBAO_API_KEY"); v != "" {
+		cfg.Providers.Yuanbao.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_BASE_URL")); v != "" {
+		cfg.Providers.Yuanbao.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Yuanbao.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_VERSION_ID")); v != "" {
+		cfg.Providers.Yuanbao.VersionID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_SWITCH")); v != "" {
+		cfg.Providers.Yuanbao.Switch = v
+	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENABLED")); v != "" {
 		cfg.Providers.SearXNG.Enabled = parseBoolEnv(v)
 	}
@@ -532,11 +542,15 @@ func applyEnvOverrides(cfg *Config) {
 func normalize(cfg *Config, configDir string) {
 	cfg.Providers.Yuanbao.APIKeys = dedupeKeys(cfg.Providers.Yuanbao.APIKeys)
 	cfg.Providers.Yuanbao.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Yuanbao.BaseURL), "/")
-	if cfg.Providers.Yuanbao.BaseURL == "" { cfg.Providers.Yuanbao.BaseURL = "https://api.wsa.cloud.tencent.com" }
+	if cfg.Providers.Yuanbao.BaseURL == "" {
+		cfg.Providers.Yuanbao.BaseURL = "https://api.wsa.cloud.tencent.com"
+	}
 	cfg.Providers.Yuanbao.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Yuanbao.KeyStrategy)
 	cfg.Providers.Yuanbao.VersionID = strings.ToLower(strings.TrimSpace(cfg.Providers.Yuanbao.VersionID))
 	cfg.Providers.Yuanbao.Switch = strings.ToLower(strings.TrimSpace(cfg.Providers.Yuanbao.Switch))
-	if cfg.Providers.Yuanbao.Switch == "" { cfg.Providers.Yuanbao.Switch = "open_summary" }
+	if cfg.Providers.Yuanbao.Switch == "" {
+		cfg.Providers.Yuanbao.Switch = "open_summary"
+	}
 	cfg.Providers.SearXNG.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.SearXNG.BaseURL), "/")
 	if cfg.Providers.SearXNG.BaseURL == "" {
 		cfg.Providers.SearXNG.BaseURL = "http://127.0.0.1:8888"
