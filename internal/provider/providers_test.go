@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -441,5 +442,34 @@ func TestNilAPIErrorReceiverIsSafe(t *testing.T) {
 	var err *APIError
 	if err.Error() != "<nil provider error>" || err.EffectiveScope() != ErrorScopeProvider || err.IsRetryable() || err.Unwrap() != nil {
 		t.Fatalf("nil APIError receiver was not safe")
+	}
+}
+
+func TestLocalFetcherRejectsOversizedBodyAndRedactsURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(bytes.Repeat([]byte("x"), maxLocalFetchBytes+1))
+	}))
+	defer srv.Close()
+
+	secretURL := srv.URL + "/large?token=secret-value"
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, srv.Client())
+	_, err := lf.Fetch(context.Background(), FetchRequest{URL: secretURL})
+	if err == nil || !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-value") || strings.Contains(err.Error(), "?token=") {
+		t.Fatalf("oversized response error leaked URL query: %v", err)
+	}
+}
+
+func TestLocalFetcherMalformedURLErrorRedactsURL(t *testing.T) {
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, http.DefaultClient)
+	_, err := lf.Fetch(context.Background(), FetchRequest{URL: "://bad-host?token=secret-value"})
+	if err == nil {
+		t.Fatal("expected malformed URL error")
+	}
+	if strings.Contains(err.Error(), "secret-value") || strings.Contains(err.Error(), "?token=") {
+		t.Fatalf("malformed URL error leaked URL query: %v", err)
 	}
 }

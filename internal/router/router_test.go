@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -427,5 +428,69 @@ func TestBypassCacheDoesNotPolluteSharedCaches(t *testing.T) {
 	fetchNormal, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/live"})
 	if err != nil || fetchNormal.Cached || fetchCalls.Load() != 2 {
 		t.Fatalf("normal fetch must not hit live result: %+v err=%v calls=%d", fetchNormal, err, fetchCalls.Load())
+	}
+}
+
+func TestFetchCacheSeparatesBudgetAndFreshnessWithoutSlidingTTL(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	cfg.Fetch.CacheTTL = time.Hour
+	var calls atomic.Int32
+	stub := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+			return nil, errors.New("unused")
+		},
+		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			calls.Add(1)
+			return &provider.FetchResponse{Provider: "keenable", URL: req.URL, Content: fmt.Sprintf("fetch-%d", calls.Load())}, nil
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{stub}, []provider.Fetcher{stub})
+	url := "https://example.com/cache-key"
+	first, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 100})
+	if err != nil || first.Cached {
+		t.Fatalf("first fetch = %+v, err=%v", first, err)
+	}
+	second, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200})
+	if err != nil || second.Cached || calls.Load() != 2 {
+		t.Fatalf("different MaxChars must not reuse cache: %+v err=%v calls=%d", second, err, calls.Load())
+	}
+	third, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200})
+	if err != nil || !third.Cached || calls.Load() != 2 {
+		t.Fatalf("same MaxChars should hit cache: %+v err=%v calls=%d", third, err, calls.Load())
+	}
+	zero := 0.0
+	live, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200, MaxAgeHours: &zero})
+	if err != nil || live.Cached || calls.Load() != 3 {
+		t.Fatalf("max_age_hours=0 must bypass cache: %+v err=%v calls=%d", live, err, calls.Load())
+	}
+	negative := -1.0
+	indexOnly, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200, MaxAgeHours: &negative})
+	if err != nil || indexOnly.Cached || calls.Load() != 4 {
+		t.Fatalf("max_age_hours=-1 must bypass local content cache: %+v err=%v calls=%d", indexOnly, err, calls.Load())
+	}
+}
+
+func TestFetchFailureRedactsURLAndProviderError(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	stub := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+			return nil, errors.New("unused")
+		},
+		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			return nil, fmt.Errorf("upstream GET %s failed", req.URL)
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{stub}, []provider.Fetcher{stub})
+	_, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/private?token=secret-value"})
+	if err == nil || strings.Contains(err.Error(), "secret-value") || strings.Contains(err.Error(), "?token=") {
+		t.Fatalf("fetch failure leaked URL: %v", err)
 	}
 }
