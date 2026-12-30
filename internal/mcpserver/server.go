@@ -59,7 +59,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), exa, you, or duck"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), exa, you, duck, or firecrawl or firecrawl"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -84,7 +84,7 @@ type webFetchInput struct {
 	URL          string   `json:"url" jsonschema:"Public http or https URL to fetch"`
 	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000)"`
 	Offset       int      `json:"offset,omitempty" jsonschema:"Character offset to continue reading a previously truncated page"`
-	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, or local"`
+	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, or local"`
 	Prompt       string   `json:"prompt,omitempty" jsonschema:"Optional extraction prompt (Keenable prompt extraction or Tavily focused chunk reranking)"`
 	ExtractDepth string   `json:"extract_depth,omitempty" jsonschema:"Optional Tavily extract depth: basic or advanced"`
 	MaxAgeHours  *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read; -1 index only; 0..720)"`
@@ -96,7 +96,7 @@ type webReadInput struct {
 	Section     string   `json:"section,omitempty" jsonschema:"Specific section ID from an earlier outline (e.g. s2) to read in full"`
 	ContentID   string   `json:"content_id,omitempty" jsonschema:"8-char content_id returned by an earlier outline call to detect live page changes"`
 	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Character budget for returned passages (default 6000)"`
-	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, or local"`
+	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, or local"`
 	MaxAgeHours *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read)"`
 }
 
@@ -144,7 +144,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_fetch",
-		Description: "Fetch and extract a web page as clean Markdown using adaptive Keenable / Tavily Extract routing with automatic failover to local Readability. Supports offset pagination backed by an in-memory cache.",
+		Description: "Fetch and extract a web page as clean Markdown using adaptive Keenable / Tavily / Firecrawl Scrape routing with automatic failover to local Readability. Supports offset pagination backed by an in-memory cache.",
 		Annotations: readOnlyOpen,
 	}, s.handleWebFetch)
 
