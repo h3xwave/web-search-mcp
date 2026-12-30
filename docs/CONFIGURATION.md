@@ -110,7 +110,7 @@ providers:
 
 - `doubao` 使用火山引擎**豆包搜索 Custom 版**（`POST https://open.feedcoopapi.com/search_api/web_search`，`Authorization: Bearer <DOUBAO_API_KEY>`；需在豆包搜索控制台生成 API Key，非火山方舟 Ark Key）。支持 `count`（1–50，默认 10）、`allowed_domains`（最多 20 个）、`blocked_domains`（最多 5 个）与 `time_range`/`recency_days`；查询上限 100 个 Unicode 字符，摘要优先取 `Summary → Snippet → Content`。
 - `yuanbao` 使用腾讯云元宝搜索 **APIKEY 接入模式**（`POST https://api.wsa.cloud.tencent.com/SearchPro`，`Authorization: Bearer <YUANBAO_API_KEY>`，非 TC3 AK/SK）。支持 `version_id`（`""` / `general` / `flagship`）与 `switch`（`open_summary` / `close_summary`）；上游 `Cnt` 仅支持 10/20/30/40/50 档位（本地自动按 `count` 二次截断），`Freshness` 自动限制在官方 `d1–d30` / `m1–m12` / `y1–y5` 范围内，默认不拉取整篇正文（仅返回摘要/截断正文）；单次最多 20 个域名，不支持同时设置 `allowed_domains` 与 `blocked_domains`。
-- `jina` 使用 Jina Search 和 Reader API；Search 与 Reader 均需配置 `JINA_API_KEY`，Reader 适合 JS/PDF/清洁 Markdown。`exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
+- `jina` 使用 Jina Search 和 Reader API；Search 与 Reader 均需配置 `JINA_API_KEY` / `JINA_API_KEYS`（支持 `providers.jina.api_keys` 多 Key 轮询池，并兼容旧单字段 `api_key`），Reader 适合 JS/PDF/清洁 Markdown。`exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
 - `searxng` 面向自建 SearXNG 实例，默认 `enabled: false`（需在配置文件设 `enabled: true` 或设环境变量 `SEARXNG_ENABLED=true`）。**前置条件**：必须在 SearXNG 的 `settings.yml` 中把 `json` 加入 `search.formats`，否则 `/search?format=json` 会返回 HTTP 403。`engines` 保留原始大小写；`web_search` 仅拉取第 1 页并在上游发送 `site:`/`-site:` 及本地兜底过滤。
 
 ## 2. 环境变量
@@ -151,7 +151,8 @@ WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL
 WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY
 WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL
 WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT
-JINA_API_KEY
+JINA_API_KEY / JINA_API_KEYS
+JINA_KEY_STRATEGY
 JINA_SEARCH_BASE_URL
 JINA_READER_BASE_URL
 FIRECRAWL_API_KEY / FIRECRAWL_API_KEYS

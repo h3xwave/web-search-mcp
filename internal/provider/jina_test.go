@@ -3,10 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 )
@@ -55,7 +58,7 @@ Rendered Markdown.`,
 
 	j := NewJina(config.JinaConfig{
 		Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL,
-	}, srv.Client())
+	}, srv.Client(), time.Hour)
 
 	search, err := j.Search(context.Background(), SearchRequest{Query: "golang context", Count: 2})
 	if err != nil {
@@ -80,7 +83,7 @@ Rendered Markdown.` {
 }
 
 func TestJinaSearchRejectsEmptyQuery(t *testing.T) {
-	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient)
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient, time.Hour)
 	if _, err := j.Search(context.Background(), SearchRequest{}); err == nil {
 		t.Fatal("expected empty-query error")
 	}
@@ -95,7 +98,7 @@ func TestJinaSearchRejectsUnsupportedConstraints(t *testing.T) {
 		{Query: "go", SearchDepth: "advanced"},
 		{Query: "go", Mode: "realtime"},
 	}
-	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient)
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient, time.Hour)
 	for _, req := range cases {
 		if _, err := j.Search(context.Background(), req); err == nil {
 			t.Fatalf("expected unsupported constraint error for %+v", req)
@@ -130,7 +133,7 @@ func TestJinaEmptySearchIsSuccessfulAndEmptyReaderJSONFails(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": ""}})
 	}))
 	defer srv.Close()
-	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client(), time.Hour)
 	got, err := j.Search(context.Background(), SearchRequest{Query: "missing"})
 	if err != nil || got == nil || len(got.Results) != 0 {
 		t.Fatalf("empty Jina search = %+v, err=%v", got, err)
@@ -145,7 +148,7 @@ func TestJinaReaderRejectsNonJSONSuccess(t *testing.T) {
 		_, _ = w.Write([]byte("# raw markdown, not a JSON envelope"))
 	}))
 	defer srv.Close()
-	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client(), time.Hour)
 	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
 		t.Fatal("expected non-JSON Jina Reader 200 to fail")
 	}
@@ -159,11 +162,240 @@ func TestJinaSearchRejectsSuccessfulHTMLAndJSONErrors(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		}))
-		j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+		j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client(), time.Hour)
 		_, err := j.Search(context.Background(), SearchRequest{Query: "error response"})
 		srv.Close()
 		if err == nil || !IsProviderFault(err) {
 			t.Errorf("body %q should be a provider fault, got %v", body, err)
 		}
+	}
+}
+
+func TestJinaMultiKeySearchAndFetchFailover(t *testing.T) {
+	const (
+		key1 = "jina_primary_key_0001"
+		key2 = "jina_backup_key_0002"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/search":
+			if auth == "Bearer "+key1 {
+				w.Header().Set("Retry-After", "30")
+				http.Error(w, `{"message":"rate limited"}`, http.StatusTooManyRequests)
+				return
+			}
+			if auth != "Bearer "+key2 {
+				http.Error(w, "unexpected key", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte("[1] Title: Go\n[1] URL Source: https://go.dev\n[1] Description: Go docs\n"))
+		case "/":
+			if auth == "Bearer "+key1 {
+				http.Error(w, `{"message":"insufficient balance"}`, http.StatusPaymentRequired)
+				return
+			}
+			if auth != "Bearer "+key2 {
+				http.Error(w, "unexpected key", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"title":   "Fetched via Key 2",
+				"url":     "https://example.com/ok",
+				"content": "# Hello\n\nBody.",
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Search failover on 429 + Retry-After
+	js := NewJina(config.JinaConfig{
+		Enabled:       true,
+		APIKeys:       []string{key1, key2},
+		KeyStrategy:   "ordered",
+		SearchBaseURL: srv.URL,
+		ReaderBaseURL: srv.URL,
+	}, srv.Client(), time.Hour)
+
+	sResp, err := js.Search(context.Background(), SearchRequest{Query: "golang", Count: 2})
+	if err != nil {
+		t.Fatalf("Search() failover error = %v", err)
+	}
+	if len(sResp.Results) != 1 || sResp.KeyHint != config.MaskKey(key2) {
+		t.Fatalf("unexpected search failover response: %+v", sResp)
+	}
+	if healthy, total, _ := js.Headroom(); healthy != 1 || total != 2 {
+		t.Fatalf("Search headroom = %d/%d, want 1/2", healthy, total)
+	}
+	st := js.Status()
+	if st.TotalKeys != 2 || st.HealthyKeys != 1 || st.KeyStrategy != "ordered" || len(st.Keys) != 2 {
+		t.Fatalf("unexpected Jina status: %+v", st)
+	}
+
+	// Fetch failover on 402
+	jf := NewJina(config.JinaConfig{
+		Enabled:       true,
+		APIKeys:       []string{key1, key2},
+		KeyStrategy:   "ordered",
+		SearchBaseURL: srv.URL,
+		ReaderBaseURL: srv.URL,
+	}, srv.Client(), time.Hour)
+
+	fResp, err := jf.Fetch(context.Background(), FetchRequest{URL: "https://example.com/ok"})
+	if err != nil {
+		t.Fatalf("Fetch() failover error = %v", err)
+	}
+	if fResp.Title != "Fetched via Key 2" || fResp.KeyHint != config.MaskKey(key2) {
+		t.Fatalf("unexpected fetch failover response: %+v", fResp)
+	}
+	if healthy, total, _ := jf.Headroom(); healthy != 1 || total != 2 {
+		t.Fatalf("Fetch headroom = %d/%d, want 1/2", healthy, total)
+	}
+}
+
+func TestJinaCancelDoesNotCoolKeys(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	j := NewJina(config.JinaConfig{
+		Enabled:       true,
+		APIKeys:       []string{"jina_cancel_key_0001", "jina_cancel_key_0002"},
+		KeyStrategy:   "ordered",
+		SearchBaseURL: srv.URL,
+		ReaderBaseURL: srv.URL,
+	}, srv.Client(), time.Hour)
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel1()
+	if _, err := j.Search(ctx1, SearchRequest{Query: "slow"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Search() err = %v, want DeadlineExceeded", err)
+	}
+	if healthy, total, _ := j.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("Search timeout cooled keys: headroom = %d/%d, want 2/2", healthy, total)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel2()
+	if _, err := j.Fetch(ctx2, FetchRequest{URL: "https://example.com"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Fetch() err = %v, want DeadlineExceeded", err)
+	}
+	if healthy, total, _ := j.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("Fetch timeout cooled keys: headroom = %d/%d, want 2/2", healthy, total)
+	}
+}
+
+func TestJinaNonRetryableErrorsDoNotCoolOrRotateKeys(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/search":
+			_, _ = w.Write([]byte("<!doctype html><html><title>Error</title></html>"))
+		case "/":
+			var body jinaReaderBody
+			if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.URL == "https://example.com/422" {
+				http.Error(w, `{"message":"unprocessable target"}`, http.StatusUnprocessableEntity)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": ""}})
+		}
+	}))
+	defer srv.Close()
+
+	j := NewJina(config.JinaConfig{
+		Enabled:       true,
+		APIKeys:       []string{"jina_nr_key_0001", "jina_nr_key_0002"},
+		KeyStrategy:   "ordered",
+		SearchBaseURL: srv.URL,
+		ReaderBaseURL: srv.URL,
+	}, srv.Client(), time.Hour)
+
+	if _, err := j.Search(context.Background(), SearchRequest{Query: "broken"}); err == nil {
+		t.Fatal("expected HTML search error")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("non-retryable HTML search rotated across keys: hits=%d, want 1", got)
+	}
+	if healthy, total, _ := j.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("non-retryable search cooled keys: headroom=%d/%d, want 2/2", healthy, total)
+	}
+
+	hits.Store(0)
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
+		t.Fatal("expected empty Reader error")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("non-retryable empty Reader rotated across keys: hits=%d, want 1", got)
+	}
+	if healthy, total, _ := j.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("non-retryable empty Reader cooled keys: headroom=%d/%d, want 2/2", healthy, total)
+	}
+
+	hits.Store(0)
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com/422"}); err == nil {
+		t.Fatal("expected 422 Reader error")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("non-retryable 422 Reader rotated across keys: hits=%d, want 1", got)
+	}
+	if healthy, total, _ := j.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("non-retryable 422 Reader cooled keys: headroom=%d/%d, want 2/2", healthy, total)
+	}
+}
+
+func TestJinaPoolStateExportImport(t *testing.T) {
+	const (
+		key1 = "jina_state_key_0001"
+		key2 = "jina_state_key_0002"
+	)
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seen = append(seen, auth)
+		if auth == "Bearer "+key1 {
+			http.Error(w, "invalid key", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte("[1] Title: OK\n[1] URL Source: https://go.dev\n[1] Description: ok\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.JinaConfig{
+		Enabled:       true,
+		APIKeys:       []string{key1, key2},
+		KeyStrategy:   "ordered",
+		SearchBaseURL: srv.URL,
+		ReaderBaseURL: srv.URL,
+	}
+	j1 := NewJina(cfg, srv.Client(), time.Hour)
+	if _, err := j1.Search(context.Background(), SearchRequest{Query: "test"}); err != nil {
+		t.Fatalf("j1.Search() error = %v", err)
+	}
+	exported := j1.ExportKeyState()
+
+	seen = nil
+	j2 := NewJina(cfg, srv.Client(), time.Hour)
+	j2.ImportKeyState(exported)
+	if healthy, total, _ := j2.Headroom(); healthy != 1 || total != 2 {
+		t.Fatalf("j2 imported headroom = %d/%d, want 1/2", healthy, total)
+	}
+	resp, err := j2.Search(context.Background(), SearchRequest{Query: "test"})
+	if err != nil {
+		t.Fatalf("j2.Search() error = %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "Bearer "+key2 || resp.KeyHint != config.MaskKey(key2) {
+		t.Fatalf("j2 should skip cooled key1 immediately; seen=%v hint=%q", seen, resp.KeyHint)
 	}
 }

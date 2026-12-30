@@ -110,7 +110,7 @@ func New(cfg *config.Config) *Router {
 	exa := provider.NewExa(cfg.Providers.Exa, apiClient, cfg.Providers.CooldownMax)
 	you := provider.NewYou(cfg.Providers.You, apiClient, cfg.Providers.CooldownMax)
 	duck := provider.NewDuck(cfg.Providers.Duck, apiClient)
-	jina := provider.NewJina(cfg.Providers.Jina, apiClient)
+	jina := provider.NewJina(cfg.Providers.Jina, apiClient, cfg.Providers.CooldownMax)
 	firecrawl := provider.NewFirecrawl(cfg.Providers.Firecrawl, apiClient, cfg.Providers.CooldownMax)
 	searxng := provider.NewSearXNG(cfg.Providers.SearXNG, apiClient)
 	yuanbao := provider.NewYuanbao(cfg.Providers.Yuanbao, apiClient, cfg.Providers.CooldownMax)

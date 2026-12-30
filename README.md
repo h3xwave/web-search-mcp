@@ -66,4 +66,4 @@ go test -race ./...
 
 ### Jina Search / Reader
 
-配置 `JINA_API_KEY` 后，`jina` provider 可同时提供网页搜索和 JS/PDF 页面清洁 Markdown。它默认加入搜索与抓取候选链，但未配置 Key 时不会参与路由。Reader 返回内容后仍经过现有 `web_read` 的本地 BM25 分段阅读。
+配置 `JINA_API_KEY` / `JINA_API_KEYS`（或 `providers.jina.api_keys`，兼容旧单字段 `api_key`）后，`jina` provider 可通过多 Key 池轮询与冷却管理同时提供网页搜索和 JS/PDF 页面清洁 Markdown。它默认加入搜索与抓取候选链，但未配置 Key 时不会参与路由。Reader 返回内容后仍经过现有 `web_read` 的本地 BM25 分段阅读。
