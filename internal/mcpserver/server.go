@@ -91,6 +91,7 @@ type webFetchInput struct {
 	Prompt       string   `json:"prompt,omitempty" jsonschema:"Optional extraction prompt (Keenable prompt extraction or Tavily focused chunk reranking)"`
 	ExtractDepth string   `json:"extract_depth,omitempty" jsonschema:"Optional Tavily extract depth: basic or advanced"`
 	MaxAgeHours  *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read; -1 index only; 0..720)"`
+	Explain      bool     `json:"explain,omitempty" jsonschema:"Include routing policy, candidate order, and per-provider attempt timings and errors"`
 }
 
 type webReadInput struct {
@@ -316,11 +317,12 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 			ExtractDepth: in.ExtractDepth,
 			MaxAgeHours:  in.MaxAgeHours,
 			MaxChars:     s.cfg.Fetch.MaxCharsLimit,
+			Explain:      in.Explain,
 		})
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return textResult(formatFetchResponse(resp, offset, maxChars)), nil, nil
+		return textResult(formatFetchResponse(resp, offset, maxChars, in.Explain)), nil, nil
 	}
 
 	if offset > 0 {
@@ -337,6 +339,7 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 			ExtractDepth: in.ExtractDepth,
 			MaxAgeHours:  in.MaxAgeHours,
 			MaxChars:     s.cfg.Fetch.MaxCharsLimit,
+			Explain:      in.Explain,
 		}
 	}
 
@@ -348,7 +351,7 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return errorResult(err.Error()), nil, nil
 	}
 
-	return textResult(formatBatchFetchResponse(items, maxChars)), nil, nil
+	return textResult(formatBatchFetchResponse(items, maxChars, in.Explain)), nil, nil
 }
 
 func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in webReadInput) (*mcp.CallToolResult, any, error) {
@@ -480,7 +483,7 @@ func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int) string {
+func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int, explain bool) string {
 	runes := []rune(resp.Content)
 	total := len(runes)
 
@@ -501,6 +504,12 @@ func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int) str
 
 	if rem := total - end; rem > 0 {
 		fmt.Fprintf(&b, "\n\n[%d more characters: call web_fetch with offset=%d to read on]", rem, end)
+	}
+	if explain && resp.Trace != nil {
+		if rawTrace, err := json.Marshal(resp.Trace); err == nil {
+			b.WriteString("\n\nRouting-Trace: ")
+			b.Write(rawTrace)
+		}
 	}
 	return b.String()
 }
@@ -579,7 +588,7 @@ func allocateBatchBudgets(lengths []int, totalBudget int) []int {
 	return alloc
 }
 
-func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int) string {
+func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int, explain bool) string {
 	runeSlices := make([][]rune, len(items))
 	lengths := make([]int, len(items))
 	succeeded := 0
@@ -627,6 +636,12 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int) 
 		b.WriteString(string(runeSlices[i][:limit]))
 		if rem := total - limit; rem > 0 {
 			fmt.Fprintf(&b, "\n\n[%d more characters cached: %s]", rem, batchContinuationHint(item, limit))
+		}
+		if explain && resp.Trace != nil {
+			if rawTrace, err := json.Marshal(resp.Trace); err == nil {
+				b.WriteString("\n\nRouting-Trace: ")
+				b.Write(rawTrace)
+			}
 		}
 		b.WriteByte('\n')
 	}

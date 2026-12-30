@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -306,7 +307,7 @@ type StatusReport struct {
 	ImageSearchOrder []string                  `json:"image_search_order,omitempty"`
 	FetchOrder       []string                  `json:"fetch_order"`
 	ProxyMode        string                    `json:"proxy_mode"`
-	StateFile        string                    `json:"state_file,omitempty"`
+	StateEnabled     bool                      `json:"state_enabled"`
 	SearchCache      int                       `json:"search_cache_entries"`
 	ImageCache       int                       `json:"image_cache_entries"`
 	FetchCache       int                       `json:"fetch_cache_entries"`
@@ -331,10 +332,17 @@ func (r *Router) Status() StatusReport {
 	for _, p := range provs {
 		st := p.Status()
 		st.BaseURL = netutil.RedactURL(st.BaseURL)
-		for i := range st.Keys {
-			if st.Keys[i].LastError != "" {
-				st.Keys[i].LastError = provider.RedactAttemptError(errors.New(st.Keys[i].LastError))
+		if len(st.Keys) > 0 {
+			strictHealthy := 0
+			for i := range st.Keys {
+				if st.Keys[i].State == "healthy" {
+					strictHealthy++
+				}
+				if st.Keys[i].LastError != "" {
+					st.Keys[i].LastError = provider.RedactAttemptError(errors.New(st.Keys[i].LastError))
+				}
 			}
+			st.HealthyKeys = strictHealthy
 		}
 		list = append(list, st)
 		if _, ok := r.registry.Searcher(p.Name()); ok {
@@ -363,7 +371,7 @@ func (r *Router) Status() StatusReport {
 		ImageSearchOrder: r.effectiveImageSearchOrder(),
 		FetchOrder:       append([]string(nil), r.cfg.Routing.FetchOrder...),
 		ProxyMode:        netutil.RedactURL(r.cfg.Network.Proxy),
-		StateFile:        r.store.Path(),
+		StateEnabled:     r.store.Path() != "",
 		SearchCache:      scCount,
 		ImageCache:       icCount,
 		FetchCache:       fcCount,
@@ -479,7 +487,9 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			}
 		}()
 		ranAsLeader.Store(true)
-		chain, err := r.resolveSearchChainWithHints(req.Provider, hints)
+		effectiveHints := hints
+		effectiveHints.AllowedDomains = req.AllowedDomains
+		chain, err := r.resolveSearchChainWithHints(req.Provider, effectiveHints)
 		if err != nil {
 			return nil, err
 		}
@@ -563,6 +573,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
+		stripUTMParams(resp)
 		applySearchContextSize(resp, req.ContextSize)
 		resp.Trace = trace
 		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
@@ -686,6 +697,7 @@ func (r *Router) resolveStrategy(override string, intent query.Intent, explicitP
 
 func (r *Router) searchSequential(ctx context.Context, req provider.SearchRequest, chain []provider.Searcher, trace *provider.RoutingTrace) (*provider.SearchResponse, error) {
 	var failures []string
+	var emptyResp *provider.SearchResponse
 	for _, p := range chain {
 		start := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
@@ -701,7 +713,13 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 				ElapsedMs: elapsed.Milliseconds(),
 				Hits:      len(resp.Results),
 			})
-			return resp, nil
+			if len(resp.Results) > 0 {
+				return resp, nil
+			}
+			if emptyResp == nil {
+				emptyResp = resp
+			}
+			continue
 		}
 		if ctx.Err() == nil && provider.IsProviderFault(err) {
 			r.searchStats.RecordFailure(p.Name())
@@ -719,6 +737,9 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	if emptyResp != nil {
+		return emptyResp, nil
 	}
 	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
 }
@@ -758,6 +779,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 	defer timer.Stop()
 
 	var failures []string
+	var emptyResp *provider.SearchResponse
 	finished := 0
 
 	for finished < started {
@@ -772,8 +794,24 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 					ElapsedMs: res.elapsed.Milliseconds(),
 					Hits:      len(res.resp.Results),
 				})
-				cancelAll()
-				return res.resp, nil
+				if len(res.resp.Results) > 0 {
+					cancelAll()
+					return res.resp, nil
+				}
+				if emptyResp == nil {
+					emptyResp = res.resp
+				}
+				if started < 2 && ctx.Err() == nil {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					launch(1, chain[1])
+					started = 2
+				}
+				continue
 			}
 			// Only penalize real provider faults, not sibling cancellation or 400 input errors.
 			if hedgeCtx.Err() == nil && ctx.Err() == nil && provider.IsProviderFault(res.err) {
@@ -812,10 +850,18 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 
 	if len(chain) > 2 && ctx.Err() == nil {
 		resp, err := r.searchSequential(ctx, req, chain[2:], trace)
-		if err == nil {
-			return resp, nil
+		if err == nil && resp != nil {
+			if len(resp.Results) > 0 || emptyResp == nil {
+				return resp, nil
+			}
+			return emptyResp, nil
 		}
-		failures = append(failures, err.Error())
+		if err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	if emptyResp != nil {
+		return emptyResp, nil
 	}
 
 	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
@@ -940,7 +986,11 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	if !bypassCache {
 		if cached, ok := r.getCachedFetch(cacheKey, req.MaxAgeHours); ok {
 			r.fetchCacheHit.Add(1)
+			cached = cloneFetchResponse(cached)
 			cached.Cached = true
+			if cached.Trace != nil {
+				cached.Trace.Cached = true
+			}
 			return &cached, nil
 		}
 	}
@@ -970,6 +1020,18 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 			return nil, err
 		}
 
+		names := make([]string, len(chain))
+		for i, c := range chain {
+			names[i] = c.Name()
+		}
+		trace := &provider.RoutingTrace{
+			RequestID:      req.RequestID,
+			DeadlineUnixMs: deadlineUnixMs(workCtx),
+			Policy:         r.cfg.Routing.Policy,
+			Strategy:       "single",
+			CandidateOrder: names,
+		}
+
 		var failures []string
 		for _, p := range chain {
 			start := time.Now()
@@ -979,20 +1041,42 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 			elapsed := time.Since(start)
 
 			if err == nil && resp != nil && strings.TrimSpace(resp.Content) != "" {
+				if blockReason := detectFetchBlockPage(req.URL, resp); blockReason != "" {
+					trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+						Provider:  p.Name(),
+						KeyHint:   resp.KeyHint,
+						ElapsedMs: elapsed.Milliseconds(),
+						Error:     blockReason,
+					})
+					failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), blockReason))
+					continue
+				}
 				r.fetchStats.RecordSuccess(p.Name(), elapsed)
+				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+					Provider:  p.Name(),
+					KeyHint:   resp.KeyHint,
+					ElapsedMs: elapsed.Milliseconds(),
+					Hits:      1,
+				})
+				resp.Trace = trace
 				if !bypassCache {
-					r.putCachedFetch(cacheKey, *resp)
+					r.putCachedFetch(cacheKey, cloneFetchResponse(*resp))
 				}
 				return resp, nil
 			}
 			if workCtx.Err() == nil && provider.IsProviderFault(err) {
 				r.fetchStats.RecordFailure(p.Name())
 			}
+			errMsg := "empty content"
 			if err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), provider.RedactAttemptError(err)))
-			} else {
-				failures = append(failures, fmt.Sprintf("%s: empty content", p.Name()))
+				errMsg = provider.RedactAttemptError(err)
 			}
+			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+				Provider:  p.Name(),
+				ElapsedMs: elapsed.Milliseconds(),
+				Error:     errMsg,
+			})
+			failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), errMsg))
 			if workCtx.Err() != nil {
 				break
 			}
@@ -1009,10 +1093,13 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	if sfRes.Err != nil {
 		return nil, sfRes.Err
 	}
+	out := cloneFetchResponse(*(sfRes.Val.(*provider.FetchResponse)))
 	if sfRes.Shared && !ranAsLeader.Load() {
 		r.coalescedCount.Add(1)
+		if out.Trace != nil {
+			out.Trace.Coalesced = true
+		}
 	}
-	out := *(sfRes.Val.(*provider.FetchResponse))
 	return &out, nil
 }
 
@@ -1240,10 +1327,14 @@ func (r *Router) rankSearcherGroupWithHints(group []provider.Searcher, orderIdx 
 // intentAffinityBonus applies a modest CN/EN language and intent boost in adaptive mode
 // without overriding circuit breakers, exhausted pools, or explicit provider selection.
 func intentAffinityBonus(providerName string, hints query.Hints) float64 {
-	if hints.Language == "" && hints.Intent == "" {
+	if hints.Language == "" && hints.Intent == "" && len(hints.AllowedDomains) == 0 {
 		return 0
 	}
-	isChinese := hints.Language == "zh" || (hints.Language == "mixed" && hints.Intent != query.IntentCodeDocs && hints.Intent != query.IntentAcademic)
+	globalDomainLocked := prefersGlobalOverChinese(hints.AllowedDomains)
+	isChinese := !globalDomainLocked &&
+		hints.Intent != query.IntentCodeDocs &&
+		hints.Intent != query.IntentAcademic &&
+		(hints.Language == "zh" || hints.Language == "mixed")
 	if isChinese {
 		switch providerName {
 		case "zhihu":
@@ -1259,7 +1350,7 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 			return 0
 		}
 	}
-	if hints.Language == "en" || hints.Intent == query.IntentCodeDocs || hints.Intent == query.IntentAcademic {
+	if globalDomainLocked || hints.Language == "en" || hints.Intent == query.IntentCodeDocs || hints.Intent == query.IntentAcademic {
 		switch providerName {
 		case "keenable", "tavily", "exa":
 			return 0.08
@@ -1268,6 +1359,40 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 		}
 	}
 	return 0
+}
+
+// prefersGlobalOverChinese reports whether allowed_domains exclusively targets
+// non-Chinese sites (for example github.com or docs.python.org) where Zhihu
+// indices are sparse and global engines should lead even for Chinese queries.
+func prefersGlobalOverChinese(domains []string) bool {
+	hasDomain := false
+	for _, raw := range domains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		d = strings.TrimPrefix(d, "www.")
+		if d == "" {
+			continue
+		}
+		hasDomain = true
+		if strings.HasSuffix(d, ".cn") ||
+			d == "zhihu.com" || strings.HasSuffix(d, ".zhihu.com") ||
+			d == "csdn.net" || strings.HasSuffix(d, ".csdn.net") ||
+			d == "cnblogs.com" || strings.HasSuffix(d, ".cnblogs.com") ||
+			d == "jianshu.com" || strings.HasSuffix(d, ".jianshu.com") ||
+			d == "oschina.net" || strings.HasSuffix(d, ".oschina.net") ||
+			d == "segmentfault.com" || strings.HasSuffix(d, ".segmentfault.com") ||
+			d == "bilibili.com" || strings.HasSuffix(d, ".bilibili.com") ||
+			d == "weibo.com" || strings.HasSuffix(d, ".weibo.com") ||
+			d == "baidu.com" || strings.HasSuffix(d, ".baidu.com") ||
+			d == "douban.com" || strings.HasSuffix(d, ".douban.com") ||
+			d == "qq.com" || strings.HasSuffix(d, ".qq.com") ||
+			d == "163.com" || strings.HasSuffix(d, ".163.com") ||
+			d == "gitee.com" || strings.HasSuffix(d, ".gitee.com") ||
+			d == "aliyun.com" || strings.HasSuffix(d, ".aliyun.com") ||
+			d == "tencent.com" || strings.HasSuffix(d, ".tencent.com") {
+			return false
+		}
+	}
+	return hasDomain
 }
 
 // decisionCandidates returns healthy primary searchers eligible for decision-model routing,
@@ -1735,15 +1860,131 @@ func mergeUniqueStrings(a, b []string) []string {
 	return out
 }
 
-func applySearchContextSize(resp *provider.SearchResponse, size string) {
-	if resp == nil || size == "" {
+func cloneFetchResponse(in provider.FetchResponse) provider.FetchResponse {
+	out := in
+	if in.Trace != nil {
+		tr := *in.Trace
+		if in.Trace.CandidateOrder != nil {
+			tr.CandidateOrder = append([]string(nil), in.Trace.CandidateOrder...)
+		}
+		if in.Trace.Attempts != nil {
+			tr.Attempts = append([]provider.AttemptTrace(nil), in.Trace.Attempts...)
+		}
+		out.Trace = &tr
+	}
+	return out
+}
+
+func isAuthOrChallengePath(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(u.Path)
+	if strings.HasPrefix(p, "/cdn-cgi/challenge") {
+		return true
+	}
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		switch seg {
+		case "signin", "sign-in", "login", "log-in", "unhuman", "captcha", "challenge":
+			return true
+		}
+	}
+	return false
+}
+
+// detectFetchBlockPage identifies high-confidence anti-bot challenge or login-wall
+// interstitials so web_fetch fails over to another extractor instead of caching garbage.
+func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) string {
+	if resp == nil {
+		return ""
+	}
+	reqIsAuth := isAuthOrChallengePath(requestedURL)
+	if !reqIsAuth && resp.URL != "" && isAuthOrChallengePath(resp.URL) {
+		return "blocked/login page (redirected to auth/challenge URL)"
+	}
+	bodyRunes := len([]rune(strings.TrimSpace(resp.Content)))
+	titleLow := strings.ToLower(strings.TrimSpace(resp.Title))
+	if !reqIsAuth && bodyRunes < 800 && titleLow != "" {
+		for _, marker := range []string{
+			"just a moment",
+			"attention required",
+			"access denied",
+			"verify you are human",
+			"safety check",
+			"security check",
+			"安全验证",
+			"人机验证",
+			"验证您是真人",
+			"登录知乎",
+			"登录 - 知乎",
+			"sign in to",
+		} {
+			if strings.Contains(titleLow, marker) {
+				return fmt.Sprintf("blocked/challenge page (title matched %q)", marker)
+			}
+		}
+	}
+	if !reqIsAuth && bodyRunes < 300 {
+		bodyLow := strings.ToLower(strings.TrimSpace(resp.Content))
+		for _, marker := range []string{
+			"安全验证",
+			"safety check",
+			"please verify you are human",
+			"enable javascript and cookies to continue",
+			"checking your browser",
+			"登录即可查看",
+			"登录后查看更多",
+		} {
+			if strings.Contains(bodyLow, marker) {
+				return fmt.Sprintf("blocked/challenge page (short interstitial matched %q)", marker)
+			}
+		}
+	}
+	return ""
+}
+
+func stripUTMParams(resp *provider.SearchResponse) {
+	if resp == nil {
 		return
 	}
-	maxSnippet := 0
+	for i := range resp.Results {
+		resp.Results[i].URL = stripURLUTMParams(resp.Results[i].URL)
+	}
+}
+
+func stripURLUTMParams(raw string) string {
+	if !strings.Contains(strings.ToLower(raw), "utm_") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.RawQuery == "" {
+		return raw
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if strings.HasPrefix(strings.ToLower(k), "utm_") {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func applySearchContextSize(resp *provider.SearchResponse, size string) {
+	if resp == nil {
+		return
+	}
+	maxSnippet := 1500
 	switch size {
 	case "low":
 		maxSnippet = 600
-	case "medium":
+	case "medium", "":
 		maxSnippet = 1500
 	case "high":
 		maxSnippet = 3000

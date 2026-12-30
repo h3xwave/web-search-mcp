@@ -112,11 +112,12 @@ type SearchResponse struct {
 type FetchRequest struct {
 	RequestID    string
 	URL          string
-	Provider     string // "", "auto", "keenable", "tavily", "local"
+	Provider     string // "", "auto", "keenable", "tavily", "firecrawl", "jina", "local"
 	Prompt       string // Optional extraction prompt (Keenable prompt / Tavily query)
 	ExtractDepth string // Tavily: "basic" | "advanced"
 	MaxAgeHours  *float64
 	MaxChars     int // Upstream ceiling requested when fetching full text
+	Explain      bool
 }
 
 // FetchResponse holds the full extracted Markdown/text of a page (before client-side offset slicing).
@@ -128,6 +129,7 @@ type FetchResponse struct {
 	Content  string        `json:"content"`
 	Cached   bool          `json:"cached,omitempty"`
 	Elapsed  time.Duration `json:"elapsed_ms"`
+	Trace    *RoutingTrace `json:"trace,omitempty"`
 }
 
 // BatchFetchItem holds the per-URL outcome of a concurrent FetchBatch call.
