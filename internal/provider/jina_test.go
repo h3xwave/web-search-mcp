@@ -85,3 +85,23 @@ func TestJinaSearchRejectsEmptyQuery(t *testing.T) {
 		t.Fatal("expected empty-query error")
 	}
 }
+
+
+func TestJinaSearchRejectsUnsupportedConstraints(t *testing.T) {
+    cases := []SearchRequest{
+        {Query: "go", AllowedDomains: []string{"go.dev"}},
+        {Query: "go", BlockedDomains: []string{"example.com"}},
+        {Query: "go", RecencyDays: 7},
+        {Query: "go", TimeRange: "week"},
+        {Query: "go", SearchDepth: "advanced"},
+        {Query: "go", Mode: "realtime"},
+    }
+    j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient)
+    for _, req := range cases {
+        if _, err := j.Search(context.Background(), req); err == nil {
+            t.Fatalf("expected unsupported constraint error for %+v", req)
+        } else if !strings.Contains(err.Error(), "unsupported search options") {
+            t.Fatalf("unexpected error for %+v: %v", req, err)
+        }
+    }
+}
