@@ -1926,15 +1926,9 @@ func (r *Router) releaseImageFlight(key string, target *imageFlightRef) {
 }
 
 func (r *Router) finishImageFlight(key string, target *imageFlightRef) {
-	r.imageFlightMu.Lock()
-	defer r.imageFlightMu.Unlock()
-	flight, ok := r.imageFlight[key]
-	if !ok || flight != target {
-		return
-	}
-	r.imageSF.Forget(key)
-	delete(r.imageFlight, key)
-	flight.cancel()
+	// The image flight is owned by its callers. releaseImageFlight performs the
+	// final Forget/delete/cancel when the last caller leaves; normal completion
+	// must not clear the singleflight key before DoChan broadcasts its result.
 }
 
 func (r *Router) effectiveImageSearchOrder() []string {
