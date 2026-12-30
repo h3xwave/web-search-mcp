@@ -232,6 +232,7 @@ func Default() *Config {
 			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
 			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
 			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Jina: JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
 		},
 	}
 }
