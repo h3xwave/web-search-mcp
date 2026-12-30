@@ -488,7 +488,6 @@ func TestDecisionRouterGeminiDecisionsFailoverAndEndpoints(t *testing.T) {
 	}
 }
 
-
 func TestDecisionRouterCallerCancellationDoesNotTripCooldown(t *testing.T) {
 	cfg := config.Default()
 	cfg.Routing.SearchOrder = []string{"keenable", "tavily"}
