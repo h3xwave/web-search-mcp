@@ -72,7 +72,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
 	if err != nil {
-		return nil, NewRequestError("local", "create request", err)
+		return nil, NewRequestError("local", fmt.Sprintf("create request for %s: %s", safeURL, RedactAttemptError(err)))
 	}
 	ua := l.cfg.LocalUserAgent
 	if ua == "" {
