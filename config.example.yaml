@@ -61,6 +61,10 @@ routing:
     - firecrawl
     - jina
     - local
+  # 可选中文通用查询按权重分流（平滑加权轮询 SWRR，仅对中文通用查询生效，自动跳过月限额耗尽/熔断源，不覆盖社区知乎站内/代码文档/海外域名锁）
+  # chinese_weights:
+  #   yuanbao: 50
+  #   zhihu_global: 50
   # 路由策略：
   #   adaptive（默认）= 综合 24h 成功率、P50/P90 延迟和剩余 Key/配额水位
   #   ordered    = 严格按上面的 search_order / fetch_order
@@ -228,6 +232,7 @@ providers:
     base_url: https://api.wsa.cloud.tencent.com
     version_id: ""              # 可选：留空 | general | flagship
     switch: open_summary        # open_summary | close_summary
+    monthly_limit: 0            # 可选每把 Key 北京时间自然月上限（0 = 不限制；免费额度 2000/月可设为 1997）
 
   doubao:
     enabled: true
@@ -235,3 +240,4 @@ providers:
     api_keys: []
     key_strategy: smart         # smart | least_used | round_robin | ordered
     base_url: https://open.feedcoopapi.com/search_api/web_search
+    monthly_limit: 0            # 可选每把 Key 北京时间自然月上限（0 = 不限制；搜索与搜图共用；免费额度 500/月可设为 497）

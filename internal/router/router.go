@@ -44,6 +44,9 @@ type Router struct {
 	rrImage  atomic.Uint64
 	rrFetch  atomic.Uint64
 
+	cnWeightMu  sync.Mutex
+	cnWeightCur map[string]int
+
 	coalescedCount atomic.Int64
 	searchCacheHit atomic.Int64
 	imageCacheHit  atomic.Int64
@@ -306,6 +309,7 @@ type StatusReport struct {
 	SearchOrder      []string                  `json:"search_order"`
 	ImageSearchOrder []string                  `json:"image_search_order,omitempty"`
 	FetchOrder       []string                  `json:"fetch_order"`
+	ChineseWeights   map[string]int            `json:"chinese_weights,omitempty"`
 	ProxyMode        string                    `json:"proxy_mode"`
 	StateEnabled     bool                      `json:"state_enabled"`
 	SearchCache      int                       `json:"search_cache_entries"`
@@ -363,6 +367,14 @@ func (r *Router) Status() StatusReport {
 	cacheBytes := r.cacheBytes
 	r.cacheMu.Unlock()
 
+	var cnWeights map[string]int
+	if len(r.cfg.Routing.ChineseWeights) > 0 {
+		cnWeights = make(map[string]int, len(r.cfg.Routing.ChineseWeights))
+		for k, v := range r.cfg.Routing.ChineseWeights {
+			cnWeights[k] = v
+		}
+	}
+
 	return StatusReport{
 		Policy:           r.cfg.Routing.Policy,
 		SearchStrategy:   r.cfg.Routing.SearchStrategy,
@@ -370,6 +382,7 @@ func (r *Router) Status() StatusReport {
 		SearchOrder:      append([]string(nil), r.cfg.Routing.SearchOrder...),
 		ImageSearchOrder: r.effectiveImageSearchOrder(),
 		FetchOrder:       append([]string(nil), r.cfg.Routing.FetchOrder...),
+		ChineseWeights:   cnWeights,
 		ProxyMode:        netutil.RedactURL(r.cfg.Network.Proxy),
 		StateEnabled:     r.store.Path() != "",
 		SearchCache:      scCount,
@@ -507,6 +520,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		preDecisionStrategy := effectiveStrategy
 		preDecisionChain := append([]provider.Searcher(nil), chain...)
 		var decTrace *provider.DecisionTrace
+		keepDecisionPrimary := false
 
 		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
 			candProviders, candNames := r.decisionCandidates(chain)
@@ -543,7 +557,23 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					effectiveStrategy = preDecisionStrategy
 				} else {
 					chain = filtered
+					// Let decision-model routing keep Zhihu site search on community queries
+					// unless zhihu itself is managed by chinese_weights.
+					if dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
+						keepDecisionPrimary = true
+					}
 				}
+			}
+		}
+
+		if len(r.cfg.Routing.ChineseWeights) > 0 &&
+			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
+			isChineseGeneralQuery(effectiveHints) &&
+			!keepDecisionPrimary {
+			var picked string
+			chain, picked = r.applyChineseWeights(chain)
+			if picked != "" {
+				hintsSummary = append(hintsSummary, "chinese_weight="+picked)
 			}
 		}
 
@@ -1360,6 +1390,122 @@ func (r *Router) rankSearcherGroupWithHints(group []provider.Searcher, orderIdx 
 	return out
 }
 
+func isChineseGeneralQuery(hints query.Hints) bool {
+	if hints.Language == "" && hints.Intent == "" && len(hints.AllowedDomains) == 0 {
+		return false
+	}
+	if prefersGlobalOverChinese(hints.AllowedDomains) {
+		return false
+	}
+	if locksChineseDomains(hints.AllowedDomains) {
+		return true
+	}
+	return hints.Intent != query.IntentCodeDocs &&
+		hints.Intent != query.IntentAcademic &&
+		(hints.Language == "zh" || hints.Language == "mixed")
+}
+
+// applyChineseWeights reorders chain using smooth weighted round-robin (Nginx SWRR)
+// across healthy weighted providers, keeping remaining weighted providers next for failover
+// and all other providers after them in their existing order.
+func (r *Router) applyChineseWeights(chain []provider.Searcher) ([]provider.Searcher, string) {
+	weights := r.cfg.Routing.ChineseWeights
+	if len(weights) == 0 || len(chain) == 0 {
+		return chain, ""
+	}
+	orderIdx := make(map[string]int, len(r.cfg.Routing.SearchOrder))
+	for i, name := range r.cfg.Routing.SearchOrder {
+		orderIdx[name] = i
+	}
+	rankOf := func(name string) int {
+		if idx, ok := orderIdx[name]; ok {
+			return idx
+		}
+		return len(orderIdx)
+	}
+
+	var eligible []provider.Searcher
+	eligibleSet := make(map[string]struct{}, len(weights))
+	for _, p := range chain {
+		if p == nil || weights[p.Name()] <= 0 {
+			continue
+		}
+		if r.searchStats.IsCircuitOpen(p.Name()) || !r.hasHealthyCapacity(p) {
+			continue
+		}
+		eligible = append(eligible, p)
+		eligibleSet[p.Name()] = struct{}{}
+	}
+	if len(eligible) == 0 {
+		return chain, ""
+	}
+
+	sort.SliceStable(eligible, func(i, j int) bool {
+		ri, rj := rankOf(eligible[i].Name()), rankOf(eligible[j].Name())
+		if ri != rj {
+			return ri < rj
+		}
+		return eligible[i].Name() < eligible[j].Name()
+	})
+
+	r.cnWeightMu.Lock()
+	if r.cnWeightCur == nil {
+		r.cnWeightCur = make(map[string]int, len(weights))
+	}
+	totalWeight := 0
+	for _, p := range eligible {
+		w := weights[p.Name()]
+		totalWeight += w
+		r.cnWeightCur[p.Name()] += w
+	}
+	bestIdx := 0
+	bestCur := r.cnWeightCur[eligible[0].Name()]
+	for i := 1; i < len(eligible); i++ {
+		if cur := r.cnWeightCur[eligible[i].Name()]; cur > bestCur {
+			bestCur = cur
+			bestIdx = i
+		}
+	}
+	bestName := eligible[bestIdx].Name()
+	r.cnWeightCur[bestName] -= totalWeight
+
+	curSnapshot := make(map[string]int, len(eligible))
+	for _, p := range eligible {
+		curSnapshot[p.Name()] = r.cnWeightCur[p.Name()]
+	}
+	r.cnWeightMu.Unlock()
+
+	orderedWeighted := make([]provider.Searcher, 0, len(eligible))
+	orderedWeighted = append(orderedWeighted, eligible[bestIdx])
+	restWeighted := make([]provider.Searcher, 0, len(eligible)-1)
+	for i, p := range eligible {
+		if i != bestIdx {
+			restWeighted = append(restWeighted, p)
+		}
+	}
+	sort.SliceStable(restWeighted, func(i, j int) bool {
+		ci, cj := curSnapshot[restWeighted[i].Name()], curSnapshot[restWeighted[j].Name()]
+		if ci != cj {
+			return ci > cj
+		}
+		ri, rj := rankOf(restWeighted[i].Name()), rankOf(restWeighted[j].Name())
+		if ri != rj {
+			return ri < rj
+		}
+		return restWeighted[i].Name() < restWeighted[j].Name()
+	})
+	orderedWeighted = append(orderedWeighted, restWeighted...)
+
+	out := make([]provider.Searcher, 0, len(chain))
+	out = append(out, orderedWeighted...)
+	for _, p := range chain {
+		if _, ok := eligibleSet[p.Name()]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out, bestName
+}
+
 // intentAffinityBonus applies a modest CN/EN language and intent boost in adaptive mode
 // without overriding circuit breakers, exhausted pools, or explicit provider selection.
 func intentAffinityBonus(providerName string, hints query.Hints) float64 {
@@ -1368,11 +1514,7 @@ func intentAffinityBonus(providerName string, hints query.Hints) float64 {
 	}
 	globalDomainLocked := prefersGlobalOverChinese(hints.AllowedDomains)
 	chineseDomainLocked := locksChineseDomains(hints.AllowedDomains)
-	isChinese := !globalDomainLocked &&
-		(chineseDomainLocked || (hints.Intent != query.IntentCodeDocs &&
-			hints.Intent != query.IntentAcademic &&
-			(hints.Language == "zh" || hints.Language == "mixed")))
-	if isChinese {
+	if isChineseGeneralQuery(hints) {
 		switch providerName {
 		case "zhihu":
 			if hints.CommunityHint {

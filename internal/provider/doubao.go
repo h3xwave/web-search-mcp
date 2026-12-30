@@ -34,7 +34,9 @@ var (
 )
 
 func NewDoubao(cfg config.DoubaoConfig, client *http.Client, maxCooldown time.Duration) *Doubao {
-	return &Doubao{cfg: cfg, pool: keypool.NewWithOptions(doubaoProviderName, cfg.APIKeys, cfg.KeyStrategy, maxCooldown, time.Now), client: client}
+	pool := keypool.NewWithOptions(doubaoProviderName, cfg.APIKeys, cfg.KeyStrategy, maxCooldown, time.Now)
+	pool.ConfigureMonthlyLimit(cfg.MonthlyLimit, keypool.BeijingLocation)
+	return &Doubao{cfg: cfg, pool: pool, client: client}
 }
 
 func (d *Doubao) Name() string                                      { return doubaoProviderName }

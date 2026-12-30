@@ -34,9 +34,11 @@ var (
 )
 
 func NewYuanbao(cfg config.YuanbaoConfig, client *http.Client, maxCooldown time.Duration) *Yuanbao {
+	pool := keypool.NewWithOptions(yuanbaoProviderName, cfg.APIKeys, cfg.KeyStrategy, maxCooldown, time.Now)
+	pool.ConfigureMonthlyLimit(cfg.MonthlyLimit, keypool.BeijingLocation)
 	return &Yuanbao{
 		cfg:    cfg,
-		pool:   keypool.NewWithOptions(yuanbaoProviderName, cfg.APIKeys, cfg.KeyStrategy, maxCooldown, time.Now),
+		pool:   pool,
 		client: client,
 	}
 }
