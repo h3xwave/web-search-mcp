@@ -137,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,searxng,duck"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,searxng,duck,yuanbao"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
