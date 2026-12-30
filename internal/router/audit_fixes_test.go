@@ -296,3 +296,39 @@ func TestStatusRedactsProxyAndDecisionURLCredentials(t *testing.T) {
 		t.Fatalf("provider base_url not redacted: %+v", st.Providers)
 	}
 }
+
+
+func TestFinishFlightDoesNotForgetNormalCompletion(t *testing.T) {
+	cfg := config.Default()
+	r := NewWithProviders(cfg, nil, nil)
+
+	key := "finish-flight-race"
+	_, flight, release := r.acquireFlight(context.Background(), key, true)
+	defer release()
+
+	started := make(chan struct{})
+	allowReturn := make(chan struct{})
+	var callbacks atomic.Int32
+	callback := func() (any, error) {
+		if callbacks.Add(1) == 1 {
+			close(started)
+		}
+		r.finishFlight(key, true, flight)
+		<-allowReturn
+		return "done", nil
+	}
+
+	first := r.searchSF.DoChan(key, callback)
+	<-started
+	second := r.searchSF.DoChan(key, callback)
+	close(allowReturn)
+
+	firstResult := <-first
+	secondResult := <-second
+	if firstResult.Err != nil || secondResult.Err != nil {
+		t.Fatalf("singleflight result errors: first=%v second=%v", firstResult.Err, secondResult.Err)
+	}
+	if got := callbacks.Load(); got != 1 {
+		t.Fatalf("callback executions = %d, want 1", got)
+	}
+}
