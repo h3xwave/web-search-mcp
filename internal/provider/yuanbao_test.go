@@ -19,13 +19,18 @@ func TestYuanbaoSearchContract(t *testing.T) {
 		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
+			t.Errorf("decode body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
 		}
 		if body["Query"] != "go" || body["Site"] != "go.dev" {
-			t.Fatalf("body = %+v", body)
+			t.Errorf("body = %+v", body)
+		}
+		if _, hasNeedContent := body["NeedContent"]; hasNeedContent {
+			t.Errorf("NeedContent should be omitted by default, got %+v", body)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"Response":{"Pages":[{"title":"Go","url":"https://go.dev","passage":"docs"},{"title":"Go2","url":"https://go.dev/2","passage":"docs2"}]}}`))
+		_, _ = w.Write([]byte(`{"Response":{"Pages":["{\"title\":\"Go\",\"url\":\"https://go.dev\",\"passage\":\"docs\"}","{\"title\":\"Go2\",\"url\":\"https://go.dev/2\",\"passage\":\"docs2\"}"]}}`))
 	}))
 	defer server.Close()
 	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
@@ -108,5 +113,37 @@ func TestYuanbaoInvalidParameterDoesNotRotateKeys(t *testing.T) {
 	healthy, total, _ := p.Headroom()
 	if healthy != 2 || total != 2 {
 		t.Fatalf("invalid parameter cooled a key: healthy=%d total=%d", healthy, total)
+	}
+}
+
+func TestYuanbaoBlockedQueryMsgAndErrorPolicies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"hit black query"}}`))
+	}))
+	defer srv.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"y-one", "y-two"}, BaseURL: srv.URL}, srv.Client(), time.Minute)
+	if _, err := p.Search(context.Background(), SearchRequest{Query: "blocked"}); err == nil || !strings.Contains(err.Error(), "hit black query") {
+		t.Fatalf("expected hit black query error, got %v", err)
+	}
+	if healthy, total, _ := p.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("hit black query must not cool down keys: healthy=%d total=%d", healthy, total)
+	}
+
+	for _, tc := range []struct {
+		code       string
+		wantRetry  bool
+		wantStatus int
+	}{
+		{"RequestLimitExceeded", true, http.StatusTooManyRequests},
+		{"UnauthorizedOperation", true, http.StatusUnauthorized},
+		{"ResourceNotFound", true, http.StatusForbidden},
+		{"InvalidParameter.VersionNotEnabled", false, http.StatusBadRequest},
+		{"InternalError", true, http.StatusBadGateway},
+	} {
+		_, retryable, status := yuanbaoErrorPolicy(tc.code)
+		if retryable != tc.wantRetry || status != tc.wantStatus {
+			t.Errorf("code=%q got (retry=%v, status=%d) want (retry=%v, status=%d)", tc.code, retryable, status, tc.wantRetry, tc.wantStatus)
+		}
 	}
 }

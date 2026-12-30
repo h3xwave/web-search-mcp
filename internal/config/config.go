@@ -225,7 +225,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "jina", "exa", "you", "searxng", "duck", "yuanbao"},
+			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -851,11 +851,21 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("invalid providers.searxng.base_url %q (want http:// or https:// URL)", c.Providers.SearXNG.BaseURL))
 		}
 	}
+	switch c.Providers.Yuanbao.VersionID {
+	case "", "general", "flagship":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.version_id %q (want empty, general, or flagship)", c.Providers.Yuanbao.VersionID))
+	}
+	switch c.Providers.Yuanbao.Switch {
+	case "open_summary", "close_summary":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.switch %q (want open_summary or close_summary)", c.Providers.Yuanbao.Switch))
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "searxng", "duck", "yuanbao":
+		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, searxng, or duck)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {

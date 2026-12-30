@@ -137,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,searxng,duck,yuanbao"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,yuanbao,jina,exa,you,searxng,duck"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
@@ -424,5 +424,18 @@ func TestHTTPNonLoopbackRequiresBearerToken(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("loopback addr=%q without token should remain valid, got %v", addr, err)
 		}
+	}
+}
+
+func TestYuanbaoConfigValidation(t *testing.T) {
+	badVer := Default()
+	badVer.Providers.Yuanbao.VersionID = "invalid"
+	if err := badVer.Validate(); err == nil || !strings.Contains(err.Error(), "providers.yuanbao.version_id") {
+		t.Fatalf("expected yuanbao.version_id validation error, got %v", err)
+	}
+	badSwitch := Default()
+	badSwitch.Providers.Yuanbao.Switch = "bogus"
+	if err := badSwitch.Validate(); err == nil || !strings.Contains(err.Error(), "providers.yuanbao.switch") {
+		t.Fatalf("expected yuanbao.switch validation error, got %v", err)
 	}
 }

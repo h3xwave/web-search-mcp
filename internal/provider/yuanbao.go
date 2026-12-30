@@ -72,16 +72,14 @@ func (y *Yuanbao) baseURL() string {
 }
 
 type yuanbaoSearchBody struct {
-	Query          string `json:"Query"`
-	Mode           int    `json:"Mode,omitempty"`
-	Site           string `json:"Site,omitempty"`
-	Cnt            int    `json:"Cnt,omitempty"`
-	Freshness      string `json:"Freshness,omitempty"`
-	NeedContent    bool   `json:"NeedContent,omitempty"`
-	VersionID      string `json:"VersionID,omitempty"`
-	Switch         string `json:"Switch,omitempty"`
-	RequestedCount int    `json:"-"`
-	ResultLimit    int    `json:"-"`
+	Query       string `json:"Query"`
+	Mode        int    `json:"Mode,omitempty"`
+	Site        string `json:"Site,omitempty"`
+	Cnt         int    `json:"Cnt,omitempty"`
+	Freshness   string `json:"Freshness,omitempty"`
+	NeedContent bool   `json:"NeedContent,omitempty"`
+	VersionID   string `json:"VersionID,omitempty"`
+	Switch      string `json:"Switch,omitempty"`
 }
 
 type yuanbaoResponse struct {
@@ -130,46 +128,20 @@ func (y *Yuanbao) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	if len(allowedDomains) > 20 || len(blockedDomains) > 20 {
 		return nil, NewRequestError(yuanbaoProviderName, "Yuanbao supports at most 20 allowed or blocked domains")
 	}
-	body := yuanbaoSearchBody{Query: query, Cnt: yuanbaoCount(resultLimit), NeedContent: true, VersionID: y.cfg.VersionID, Switch: y.cfg.Switch}
+	body := yuanbaoSearchBody{Query: query, Cnt: yuanbaoCount(resultLimit), VersionID: y.cfg.VersionID, Switch: y.cfg.Switch}
 	if len(allowedDomains) > 0 {
 		body.Site = strings.Join(allowedDomains, "|")
 	} else if len(blockedDomains) > 0 {
 		body.Site = "exclude:" + strings.Join(blockedDomains, "|")
 	}
 	body.Freshness = yuanbaoFreshness(req)
-	candidates, err := y.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	attempted := 0
-	defer func() { y.pool.ReleaseUnused(candidates, attempted) }()
-	for _, cand := range candidates {
-		attempted++
+	return runKeyedPool(ctx, y.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
 		resp, err := y.doSearch(ctx, cand.Key, cand.Masked, body, resultLimit)
-		if err == nil {
-			y.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			y.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				y.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			if !y.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
-				return nil, err
-			}
-			continue
-		}
-		y.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func yuanbaoCount(count int) int {
@@ -215,7 +187,7 @@ func yuanbaoErrorPolicy(code string) (ErrorScope, bool, int) {
 	case strings.Contains(code, "InvalidParameter"):
 		return ErrorScopeRequest, false, http.StatusBadRequest
 	case strings.Contains(code, "ResourceNotFound"):
-		return ErrorScopeTarget, false, http.StatusNotFound
+		return ErrorScopeProvider, true, http.StatusForbidden
 	case strings.Contains(code, "InternalError"), strings.Contains(code, "Unavailable"):
 		return ErrorScopeProvider, true, http.StatusBadGateway
 	default:
@@ -251,8 +223,19 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 	if len(raw) > yuanbaoMaxResponseBytes {
 		return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
 	}
+	retryAfter := keypool.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now())
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, NewAPIError(yuanbaoProviderName, response.StatusCode, keypool.ParseRetryAfter(response.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, response.Status))
+		var envelope yuanbaoResponse
+		if json.Unmarshal(raw, &envelope) == nil && envelope.Response != nil && envelope.Response.Error != nil && (envelope.Response.Error.Code != "" || envelope.Response.Error.Message != "") {
+			code := envelope.Response.Error.Code
+			message := envelope.Response.Error.Message
+			if code != "" {
+				message = code + ": " + message
+			}
+			scope, retryable, status := yuanbaoErrorPolicy(code)
+			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, scope, retryable, status, retryAfter, message, nil)
+		}
+		return nil, NewAPIError(yuanbaoProviderName, response.StatusCode, retryAfter, extractErrorMessage(raw, response.Status))
 	}
 	var parsed yuanbaoResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -267,7 +250,7 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 				message = code + ": " + message
 			}
 			scope, retryable, status := yuanbaoErrorPolicy(code)
-			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, scope, retryable, status, 0, message, nil)
+			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, scope, retryable, status, retryAfter, message, nil)
 		}
 		if strings.TrimSpace(parsed.Response.Msg) != "" && len(parsed.Response.Pages) == 0 && len(pages) == 0 {
 			return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+strings.TrimSpace(parsed.Response.Msg))
