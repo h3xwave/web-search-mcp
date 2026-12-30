@@ -1,90 +1,87 @@
 package provider
 
 import (
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
+    "context"
+    "encoding/json"
+    "net/http"
+    "net/http/httptest"
+    "strings"
+    "testing"
 
-	"github.com/h3xwave/web-search-mcp/internal/config"
+    "github.com/h3xwave/web-search-mcp/internal/config"
 )
 
 func TestJinaSearchAndReader(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); got != "Bearer jina-test-key" {
-			t.Fatalf("authorization = %q", got)
-		}
-		switch r.URL.Path {
-		case "/search":
-			if got := r.Header.Get("X-Respond-With"); got != "no-content" {
-				t.Fatalf("X-Respond-With = %q", got)
-			}
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatal(err)
-			}
-			if body["q"] != "golang context" {
-				t.Fatalf("query = %#v", body["q"])
-			}
-			_, _ = w.Write([]byte("## Go Context
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if got := r.Header.Get("Authorization"); got != "Bearer jina-test-key" {
+            t.Fatalf("authorization = %q", got)
+        }
+        switch r.URL.Path {
+        case "/search":
+            if got := r.Header.Get("X-Respond-With"); got != "no-content" {
+                t.Fatalf("X-Respond-With = %q", got)
+            }
+            var body map[string]any
+            if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+                t.Fatal(err)
+            }
+            if body["q"] != "golang context" {
+                t.Fatalf("query = %#v", body["q"])
+            }
+            _, _ = w.Write([]byte(`## Go Context
 URL: https://go.dev/doc/context
 The Go context package docs.
 
 ## Another
 URL: https://example.com/other
 Other result.
-"))
-		case "/":
-			if got := r.Header.Get("Accept"); got != "application/json" {
-				t.Fatalf("Accept = %q", got)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"content": "# Example Page
+`))
+        case "/":
+            if got := r.Header.Get("Accept"); got != "application/json" {
+                t.Fatalf("Accept = %q", got)
+            }
+            _ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+                "content": `# Example Page
 
-Rendered Markdown.",
-				"title":   "Example Page",
-				"url":     "https://example.com/page",
-			}})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+Rendered Markdown.`,
+                "title":   "Example Page",
+                "url":     "https://example.com/page",
+            }})
+        default:
+            http.NotFound(w, r)
+        }
+    }))
+    defer srv.Close()
 
-	j := NewJina(config.JinaConfig{
-		Enabled:       true,
-		APIKey:        "jina-test-key",
-		SearchBaseURL: srv.URL,
-		ReaderBaseURL: srv.URL,
-	}, srv.Client())
+    j := NewJina(config.JinaConfig{
+        Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL,
+    }, srv.Client())
 
-	search, err := j.Search(context.Background(), SearchRequest{Query: "golang context", Count: 2})
-	if err != nil {
-		t.Fatalf("Search() error = %v", err)
-	}
-	if len(search.Results) != 2 || search.Results[0].URL != "https://go.dev/doc/context" {
-		t.Fatalf("unexpected search results: %+v", search.Results)
-	}
-	if search.Results[0].Title != "Go Context" || !strings.Contains(search.Results[0].Snippet, "context package") {
-		t.Fatalf("unexpected first result: %+v", search.Results[0])
-	}
+    search, err := j.Search(context.Background(), SearchRequest{Query: "golang context", Count: 2})
+    if err != nil {
+        t.Fatalf("Search() error = %v", err)
+    }
+    if len(search.Results) != 2 || search.Results[0].URL != "https://go.dev/doc/context" {
+        t.Fatalf("unexpected search results: %+v", search.Results)
+    }
+    if search.Results[0].Title != "Go Context" || !strings.Contains(search.Results[0].Snippet, "context package") {
+        t.Fatalf("unexpected first result: %+v", search.Results[0])
+    }
 
-	fetch, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com/page"})
-	if err != nil {
-		t.Fatalf("Fetch() error = %v", err)
-	}
-	if fetch.Title != "Example Page" || fetch.Content != "# Example Page
+    fetch, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com/page"})
+    if err != nil {
+        t.Fatalf("Fetch() error = %v", err)
+    }
+    if fetch.Title != "Example Page" || fetch.Content != `# Example Page
 
-Rendered Markdown." {
-		t.Fatalf("unexpected fetch response: %+v", fetch)
-	}
+Rendered Markdown.` {
+        t.Fatalf("unexpected fetch response: %+v", fetch)
+    }
 }
 
 func TestJinaSearchRejectsEmptyQuery(t *testing.T) {
-	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient)
-	if _, err := j.Search(context.Background(), SearchRequest{}); err == nil {
-		t.Fatal("expected empty-query error")
-	}
+    j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key"}, http.DefaultClient)
+    if _, err := j.Search(context.Background(), SearchRequest{}); err == nil {
+        t.Fatal("expected empty-query error")
+    }
 }
