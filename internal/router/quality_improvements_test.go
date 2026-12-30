@@ -538,7 +538,6 @@ func TestSearchZeroHitPartialFailureIsNotCached(t *testing.T) {
 	}
 }
 
-
 func TestSearchHedgedSingleProviderZeroHitOrErrorDoesNotPanic(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
