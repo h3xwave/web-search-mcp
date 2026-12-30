@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`zhihu_global`、`exa`、`you`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`local`。
+- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`firecrawl`、`zhihu_global`、`exa`、`you`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`firecrawl`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
@@ -229,10 +229,11 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 
 ## 5. 暴露的工具
 
-- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`）、策略、时间范围、域名过滤、`search_context_size` 和 explain。
+- `web_search`：搜索，支持 provider（`keenable`、`tavily`、`zhihu`、`zhihu_global`、`exa`、`you`、`duck`、`firecrawl`）、策略、时间范围、域名过滤、`search_context_size` 和 explain。
 - `image_search`：图片搜索，默认沿用当前 `web_search` 路由顺序（如 `tavily` → `duck` 自动故障转移），也支持显式 `provider`（`tavily` / `duck`）、`region` 与 `safe_search`。
 - `web_fetch`：抓取正文，支持 provider、分页 offset 和最大字符数。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
+- `web_fetch` / `web_read`：可通过 `provider: firecrawl` 使用 Firecrawl v2 Scrape（需 `FIRECRAWL_API_KEY`）。
 - `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。
 
 ## 6. 安全边界
