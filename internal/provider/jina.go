@@ -300,6 +300,7 @@ func parseJinaSearchText(raw string, limit int) []SearchResult {
 			case "description", "snippet":
 				if value != "" {
 					snippet = append(snippet, value)
+				}
 			case "published", "published time", "date":
 				current.PublishedAt = value
 			default:
