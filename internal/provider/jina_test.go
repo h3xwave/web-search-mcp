@@ -104,3 +104,20 @@ func TestJinaSearchRejectsUnsupportedConstraints(t *testing.T) {
 		}
 	}
 }
+
+
+func TestParseJinaSearchNumberedFields(t *testing.T) {
+	raw := "[1] Title: Go Context\n[1] URL Source: https://go.dev/doc/context\n[1] Description: Context package docs.\n[1] Published Time: 2025-01-02\n\n[2] Title: Another\n[2] URL Source: https://example.com/other\n[2] Description: Other result.\n"
+	got := parseJinaSearchText(raw, 2)
+	if len(got) != 2 {
+		t.Fatalf("got %d results, want 2: %+v", len(got), got)
+	}
+	if got[0].Title != "Go Context" || got[0].URL != "https://go.dev/doc/context" ||
+		!strings.Contains(got[0].Snippet, "Context package docs.") || got[0].PublishedAt != "2025-01-02" {
+		t.Fatalf("unexpected first result: %+v", got[0])
+	}
+	if got[1].Title != "Another" || got[1].URL != "https://example.com/other" ||
+		!strings.Contains(got[1].Snippet, "Other result.") {
+		t.Fatalf("unexpected second result: %+v", got[1])
+	}
+}
