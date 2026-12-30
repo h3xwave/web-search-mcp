@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadFromYAMLAndEnvOverrides(t *testing.T) {
@@ -279,6 +280,55 @@ func TestNewSearchProviderValidation(t *testing.T) {
 				t.Fatalf("Validate() error = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestDecisionRouterFallbackConfigAndEnv(t *testing.T) {
+	t.Setenv("WEB_SEARCH_MCP_DECISION_ENABLED", "true")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_PROTOCOL", "systemone")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_BASE_URL", "http://127.0.0.1:3000/")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_MODEL", "drex-latest")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_PROTOCOL", "openai")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL", "https://api.siliconflow.com/v1/")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY", "sk-fb-test")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+	t.Setenv("WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT", "1800ms")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	dr := cfg.Routing.DecisionRouter
+	if !dr.Fallback.Configured() || dr.Fallback.Protocol != "openai" || dr.Fallback.BaseURL != "https://api.siliconflow.com/v1" || dr.Fallback.APIKey != "sk-fb-test" || dr.Fallback.Model != "Qwen/Qwen2.5-7B-Instruct" || dr.Fallback.Timeout != 1800*time.Millisecond {
+		t.Fatalf("unexpected fallback config: %+v", dr.Fallback)
+	}
+	if dr.PrimaryFailureThreshold != 3 || dr.PrimaryCooldown != 5*time.Minute {
+		t.Fatalf("unexpected primary cooldown defaults: threshold=%d cooldown=%v", dr.PrimaryFailureThreshold, dr.PrimaryCooldown)
+	}
+
+	// Partial fallback config (base_url without model) must fail validation.
+	bad := Default()
+	bad.Routing.DecisionRouter.Enabled = true
+	bad.Routing.DecisionRouter.BaseURL = "http://127.0.0.1:3000"
+	bad.Routing.DecisionRouter.Model = "drex-latest"
+	bad.Routing.DecisionRouter.Fallback.BaseURL = "https://api.siliconflow.com/v1"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "fallback.model") {
+		t.Fatalf("expected fallback.model validation error, got %v", err)
+	}
+
+	// Invalid fallback protocol must fail validation when fallback is configured.
+	badProto := Default()
+	badProto.Routing.DecisionRouter.Enabled = true
+	badProto.Routing.DecisionRouter.BaseURL = "http://127.0.0.1:3000"
+	badProto.Routing.DecisionRouter.Model = "drex-latest"
+	badProto.Routing.DecisionRouter.Fallback.Protocol = "bogus"
+	badProto.Routing.DecisionRouter.Fallback.BaseURL = "https://api.siliconflow.com/v1"
+	badProto.Routing.DecisionRouter.Fallback.Model = "Qwen/Qwen2.5-7B-Instruct"
+	if err := badProto.Validate(); err == nil || !strings.Contains(err.Error(), "fallback.protocol") {
+		t.Fatalf("expected fallback.protocol validation error, got %v", err)
 	}
 }
 

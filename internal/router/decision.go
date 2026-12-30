@@ -28,14 +28,20 @@ const decisionMaxCacheEntries = 512
 
 // DecisionRouterStatus summarizes runtime metrics for the optional decision router (strictly redacted).
 type DecisionRouterStatus struct {
-	Enabled   bool   `json:"enabled"`
-	Protocol  string `json:"protocol,omitempty"`
-	Model     string `json:"model,omitempty"`
-	BaseURL   string `json:"base_url,omitempty"`
-	Calls     int64  `json:"calls"`
-	Applied   int64  `json:"applied"`
-	Fallbacks int64  `json:"fallbacks"`
-	CacheHits int64  `json:"cache_hits"`
+	Enabled              bool   `json:"enabled"`
+	Protocol             string `json:"protocol,omitempty"`
+	Model                string `json:"model,omitempty"`
+	BaseURL              string `json:"base_url,omitempty"`
+	PrimaryCoolingDown   bool   `json:"primary_cooling_down,omitempty"`
+	FallbackProtocol     string `json:"fallback_protocol,omitempty"`
+	FallbackModel        string `json:"fallback_model,omitempty"`
+	FallbackBaseURL      string `json:"fallback_base_url,omitempty"`
+	FallbackModelCalls   int64  `json:"fallback_model_calls,omitempty"`
+	FallbackModelApplied int64  `json:"fallback_model_applied,omitempty"`
+	Calls                int64  `json:"calls"`
+	Applied              int64  `json:"applied"`
+	Fallbacks            int64  `json:"fallbacks"`
+	CacheHits            int64  `json:"cache_hits"`
 }
 
 // DecisionResult holds a validated routing decision returned by an external decision model.
@@ -52,26 +58,47 @@ type DecisionResult struct {
 }
 
 type decisionCacheEntry struct {
-	result    *DecisionResult
-	fallback  string
-	expiresAt time.Time
+	result            *DecisionResult
+	protocol          string
+	model             string
+	usedFallbackModel bool
+	primaryError      string
+	fallback          string
+	expiresAt         time.Time
 }
 
-// DecisionRouter invokes an optional System One (/v1/systemone) or OpenAI-compatible
-// (/v1/chat/completions) decision model to rank healthy search providers, with bounded
+type decisionEndpoint struct {
+	protocol string
+	baseURL  string
+	apiKey   string
+	model    string
+	timeout  time.Duration
+	client   *http.Client
+}
+
+// DecisionRouter invokes an optional primary System One (/v1/systemone) or OpenAI-compatible
+// (/v1/chat/completions) decision model to rank healthy search providers, with optional
+// cross-protocol fallback model (fast-fail failover + primary failure cooldown), bounded
 // timeout, in-memory TTL caching, and silent fallback to local rules.
 type DecisionRouter struct {
-	cfg    config.DecisionRouterConfig
-	client *http.Client
-	now    func() time.Time
+	cfg      config.DecisionRouterConfig
+	primary  decisionEndpoint
+	fallback *decisionEndpoint
+	now      func() time.Time
+
+	primaryMu       sync.Mutex
+	primaryFailures int
+	primaryCooldown time.Time
 
 	cacheMu sync.Mutex
 	cache   map[string]decisionCacheEntry
 
-	calls     atomic.Int64
-	applied   atomic.Int64
-	fallbacks atomic.Int64
-	cacheHits atomic.Int64
+	calls                atomic.Int64
+	applied              atomic.Int64
+	fallbacks            atomic.Int64
+	cacheHits            atomic.Int64
+	fallbackModelCalls   atomic.Int64
+	fallbackModelApplied atomic.Int64
 }
 
 var providerDescriptions = map[string]string{
@@ -90,11 +117,55 @@ func newDecisionRouter(cfg config.DecisionRouterConfig, proxyMode string, now fu
 	if now == nil {
 		now = time.Now
 	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 1500 * time.Millisecond
+	}
+	if cfg.PrimaryFailureThreshold <= 0 {
+		cfg.PrimaryFailureThreshold = 3
+	}
+	if cfg.PrimaryCooldown <= 0 {
+		cfg.PrimaryCooldown = 5 * time.Minute
+	}
+	primaryProtocol := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	if primaryProtocol == "" || primaryProtocol == "typesafe" {
+		primaryProtocol = "systemone"
+	}
+	primary := decisionEndpoint{
+		protocol: primaryProtocol,
+		baseURL:  strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		apiKey:   strings.TrimSpace(cfg.APIKey),
+		model:    strings.TrimSpace(cfg.Model),
+		timeout:  cfg.Timeout,
+		client:   newDecisionHTTPClient(cfg.BaseURL, proxyMode, cfg.Timeout),
+	}
+	var fb *decisionEndpoint
+	if cfg.Fallback.Configured() && strings.TrimSpace(cfg.Fallback.BaseURL) != "" && strings.TrimSpace(cfg.Fallback.Model) != "" {
+		fbProtocol := strings.ToLower(strings.TrimSpace(cfg.Fallback.Protocol))
+		if fbProtocol == "" {
+			fbProtocol = "openai"
+		} else if fbProtocol == "typesafe" {
+			fbProtocol = "systemone"
+		}
+		fbTimeout := cfg.Fallback.Timeout
+		if fbTimeout <= 0 {
+			fbTimeout = cfg.Timeout
+		}
+		fbBase := strings.TrimRight(strings.TrimSpace(cfg.Fallback.BaseURL), "/")
+		fb = &decisionEndpoint{
+			protocol: fbProtocol,
+			baseURL:  fbBase,
+			apiKey:   strings.TrimSpace(cfg.Fallback.APIKey),
+			model:    strings.TrimSpace(cfg.Fallback.Model),
+			timeout:  fbTimeout,
+			client:   newDecisionHTTPClient(fbBase, proxyMode, fbTimeout),
+		}
+	}
 	return &DecisionRouter{
-		cfg:    cfg,
-		client: newDecisionHTTPClient(cfg.BaseURL, proxyMode, cfg.Timeout),
-		now:    now,
-		cache:  make(map[string]decisionCacheEntry),
+		cfg:      cfg,
+		primary:  primary,
+		fallback: fb,
+		now:      now,
+		cache:    make(map[string]decisionCacheEntry),
 	}
 }
 
@@ -139,16 +210,47 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d == nil {
 		return nil
 	}
-	return &DecisionRouterStatus{
-		Enabled:   d.cfg.Enabled,
-		Protocol:  d.cfg.Protocol,
-		Model:     d.cfg.Model,
-		BaseURL:   d.cfg.BaseURL,
-		Calls:     d.calls.Load(),
-		Applied:   d.applied.Load(),
-		Fallbacks: d.fallbacks.Load(),
-		CacheHits: d.cacheHits.Load(),
+	st := &DecisionRouterStatus{
+		Enabled:            d.cfg.Enabled,
+		Protocol:           d.primary.protocol,
+		Model:              d.primary.model,
+		BaseURL:            d.primary.baseURL,
+		PrimaryCoolingDown: d.isPrimaryCoolingDown(d.now()),
+		Calls:              d.calls.Load(),
+		Applied:            d.applied.Load(),
+		Fallbacks:          d.fallbacks.Load(),
+		CacheHits:          d.cacheHits.Load(),
 	}
+	if d.fallback != nil {
+		st.FallbackProtocol = d.fallback.protocol
+		st.FallbackModel = d.fallback.model
+		st.FallbackBaseURL = d.fallback.baseURL
+		st.FallbackModelCalls = d.fallbackModelCalls.Load()
+		st.FallbackModelApplied = d.fallbackModelApplied.Load()
+	}
+	return st
+}
+
+func (d *DecisionRouter) isPrimaryCoolingDown(now time.Time) bool {
+	d.primaryMu.Lock()
+	defer d.primaryMu.Unlock()
+	return !d.primaryCooldown.IsZero() && now.Before(d.primaryCooldown)
+}
+
+func (d *DecisionRouter) recordPrimarySuccess() {
+	d.primaryMu.Lock()
+	d.primaryFailures = 0
+	d.primaryCooldown = time.Time{}
+	d.primaryMu.Unlock()
+}
+
+func (d *DecisionRouter) recordPrimaryFailure(now time.Time) {
+	d.primaryMu.Lock()
+	d.primaryFailures++
+	if d.primaryFailures >= d.cfg.PrimaryFailureThreshold {
+		d.primaryCooldown = now.Add(d.cfg.PrimaryCooldown)
+	}
+	d.primaryMu.Unlock()
 }
 
 // Decide evaluates candidates for a query. It returns (nil, trace) whenever it bypasses
@@ -163,8 +265,8 @@ func (d *DecisionRouter) Decide(
 		return nil, nil
 	}
 	baseTrace := &provider.DecisionTrace{
-		Protocol: d.cfg.Protocol,
-		Model:    d.cfg.Model,
+		Protocol: d.primary.protocol,
+		Model:    d.primary.model,
 	}
 	if len(candidates) < 2 {
 		baseTrace.Fallback = "single_candidate"
@@ -181,8 +283,8 @@ func (d *DecisionRouter) Decide(
 	needFresh := req.RecencyDays <= 0 && strings.TrimSpace(req.TimeRange) == ""
 
 	cacheKey := strings.Join([]string{
-		d.cfg.Protocol,
-		d.cfg.Model,
+		d.primary.protocol,
+		d.primary.model,
 		strings.Join(sortedCands, ","),
 		fmt.Sprintf("%t:%t", allowStrategy, needFresh),
 		strings.ToLower(strings.TrimSpace(req.Query)),
@@ -191,7 +293,7 @@ func (d *DecisionRouter) Decide(
 	if d.cfg.CacheTTL > 0 {
 		if entry, ok := d.getCache(cacheKey); ok {
 			d.cacheHits.Add(1)
-			trace := d.buildTrace(entry.result, entry.fallback, 0, true)
+			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, entry.usedFallbackModel, entry.primaryError)
 			if entry.result != nil {
 				d.applied.Add(1)
 				return cloneDecisionResult(entry.result), trace
@@ -202,64 +304,172 @@ func (d *DecisionRouter) Decide(
 
 	d.calls.Add(1)
 	start := time.Now()
-	decCtx, cancel := context.WithTimeout(ctx, d.cfg.Timeout)
-	defer cancel()
 
-	var (
-		res *DecisionResult
-		err error
-	)
-	switch d.cfg.Protocol {
-	case "openai":
-		res, err = d.decideOpenAI(decCtx, req.Query, sortedCands, allowStrategy, needFresh)
-	default:
-		res, err = d.decideSystemOne(decCtx, req.Query, sortedCands, allowStrategy, needFresh)
+	// Tier 2 direct path: when primary is cooling down after consecutive failures,
+	// go straight to the configured fallback model without waiting on primary.
+	if d.fallback != nil && d.isPrimaryCoolingDown(d.now()) {
+		return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, "primary_cooldown")
 	}
+
+	// Tier 1: primary decision model.
+	primCtx, primCancel := context.WithTimeout(ctx, d.primary.timeout)
+	res, err := d.callEndpoint(primCtx, d.primary, req.Query, sortedCands, allowStrategy, needFresh)
+	primTimedOut := isTimeoutErr(err, primCtx)
+	primCancel()
+	elapsedMs := time.Since(start).Milliseconds()
+
+	if err == nil {
+		res, reason := d.validateDecision(res, sortedCands)
+		if reason == "" {
+			d.recordPrimarySuccess()
+			d.applied.Add(1)
+			if d.cfg.CacheTTL > 0 {
+				d.putCache(cacheKey, decisionCacheEntry{
+					result:    cloneDecisionResult(res),
+					protocol:  d.primary.protocol,
+					model:     d.primary.model,
+					expiresAt: d.now().Add(d.cfg.CacheTTL),
+				})
+			}
+			return res, d.buildTrace(d.primary.protocol, d.primary.model, res, "", elapsedMs, false, false, "")
+		}
+		if reason == "low_confidence" {
+			// Primary answered cleanly; low confidence is not an outage.
+			d.recordPrimarySuccess()
+			d.fallbacks.Add(1)
+			if d.cfg.CacheTTL > 0 {
+				d.putCache(cacheKey, decisionCacheEntry{
+					protocol:  d.primary.protocol,
+					model:     d.primary.model,
+					fallback:  "low_confidence",
+					expiresAt: d.now().Add(d.cfg.CacheTTL),
+				})
+			}
+			return nil, d.buildTrace(d.primary.protocol, d.primary.model, res, "low_confidence", elapsedMs, false, false, "")
+		}
+		// Malformed/out-of-bounds primary output: treat as primary failure.
+		err = errors.New(reason)
+	}
+
+	d.recordPrimaryFailure(d.now())
+	redactedErr := provider.RedactAttemptError(err)
+
+	// Tier 2 failover: only switch on this request for fast failures (401/402/429/5xx,
+	// connection error, malformed JSON). If primary already timed out (burned its full
+	// timeout budget), fall back immediately to Tier 3 local 0ms rules to avoid stacking timeouts.
+	if d.fallback != nil && !primTimedOut && ctx.Err() == nil {
+		return d.runFallbackModel(ctx, cacheKey, req.Query, sortedCands, allowStrategy, needFresh, start, redactedErr)
+	}
+
+	// Tier 3: silent fallback to local rule routing (0ms).
+	d.fallbacks.Add(1)
+	baseTrace.ElapsedMs = elapsedMs
+	baseTrace.Fallback = redactedErr
+	return nil, baseTrace
+}
+
+func (d *DecisionRouter) runFallbackModel(
+	ctx context.Context,
+	cacheKey string,
+	queryText string,
+	sortedCands []string,
+	allowStrategy bool,
+	needFresh bool,
+	start time.Time,
+	primaryErr string,
+) (*DecisionResult, *provider.DecisionTrace) {
+	d.fallbackModelCalls.Add(1)
+	fbCtx, fbCancel := context.WithTimeout(ctx, d.fallback.timeout)
+	res, err := d.callEndpoint(fbCtx, *d.fallback, queryText, sortedCands, allowStrategy, needFresh)
+	fbCancel()
 	elapsedMs := time.Since(start).Milliseconds()
 
 	if err != nil {
 		d.fallbacks.Add(1)
-		baseTrace.ElapsedMs = elapsedMs
-		baseTrace.Fallback = provider.RedactAttemptError(err)
-		return nil, baseTrace
+		return nil, d.buildTrace(d.fallback.protocol, d.fallback.model, nil, provider.RedactAttemptError(err), elapsedMs, false, true, primaryErr)
 	}
-	if res == nil || !containsString(sortedCands, res.Provider) {
+	res, reason := d.validateDecision(res, sortedCands)
+	if reason != "" {
 		d.fallbacks.Add(1)
-		baseTrace.ElapsedMs = elapsedMs
-		baseTrace.Fallback = "invalid_provider"
-		return nil, baseTrace
-	}
-	if res.HasConfidence {
-		if !isValidUnitFloat(res.Confidence) {
-			d.fallbacks.Add(1)
-			baseTrace.ElapsedMs = elapsedMs
-			baseTrace.Fallback = "invalid_confidence"
-			return nil, baseTrace
+		if reason == "low_confidence" && d.cfg.CacheTTL > 0 {
+			d.putCache(cacheKey, decisionCacheEntry{
+				protocol:          d.fallback.protocol,
+				model:             d.fallback.model,
+				usedFallbackModel: true,
+				primaryError:      primaryErr,
+				fallback:          "low_confidence",
+				expiresAt:         d.now().Add(d.cfg.CacheTTL),
+			})
 		}
-		if res.Confidence < d.cfg.MinConfidence {
-			d.fallbacks.Add(1)
-			if d.cfg.CacheTTL > 0 {
-				d.putCache(cacheKey, decisionCacheEntry{fallback: "low_confidence", expiresAt: d.now().Add(d.cfg.CacheTTL)})
-			}
-			trace := d.buildTrace(res, "low_confidence", elapsedMs, false)
-			return nil, trace
-		}
+		return nil, d.buildTrace(d.fallback.protocol, d.fallback.model, res, reason, elapsedMs, false, true, primaryErr)
 	}
 
 	d.applied.Add(1)
+	d.fallbackModelApplied.Add(1)
 	if d.cfg.CacheTTL > 0 {
-		d.putCache(cacheKey, decisionCacheEntry{result: cloneDecisionResult(res), expiresAt: d.now().Add(d.cfg.CacheTTL)})
+		d.putCache(cacheKey, decisionCacheEntry{
+			result:            cloneDecisionResult(res),
+			protocol:          d.fallback.protocol,
+			model:             d.fallback.model,
+			usedFallbackModel: true,
+			primaryError:      primaryErr,
+			expiresAt:         d.now().Add(d.cfg.CacheTTL),
+		})
 	}
-	return res, d.buildTrace(res, "", elapsedMs, false)
+	return res, d.buildTrace(d.fallback.protocol, d.fallback.model, res, "", elapsedMs, false, true, primaryErr)
 }
 
-func (d *DecisionRouter) buildTrace(res *DecisionResult, fallback string, elapsedMs int64, cached bool) *provider.DecisionTrace {
+func (d *DecisionRouter) validateDecision(res *DecisionResult, sortedCands []string) (*DecisionResult, string) {
+	if res == nil || !containsString(sortedCands, res.Provider) {
+		return nil, "invalid_provider"
+	}
+	if res.HasConfidence {
+		if !isValidUnitFloat(res.Confidence) {
+			return nil, "invalid_confidence"
+		}
+		if res.Confidence < d.cfg.MinConfidence {
+			return res, "low_confidence"
+		}
+	}
+	return res, ""
+}
+
+func (d *DecisionRouter) callEndpoint(
+	ctx context.Context,
+	ep decisionEndpoint,
+	queryText string,
+	sortedCands []string,
+	allowStrategy bool,
+	needFresh bool,
+) (*DecisionResult, error) {
+	switch ep.protocol {
+	case "openai":
+		return d.decideOpenAI(ctx, ep, queryText, sortedCands, allowStrategy, needFresh)
+	default:
+		return d.decideSystemOne(ctx, ep, queryText, sortedCands, allowStrategy, needFresh)
+	}
+}
+
+func isTimeoutErr(err error, callCtx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (d *DecisionRouter) buildTrace(protocol, model string, res *DecisionResult, fallback string, elapsedMs int64, cached bool, usedFallbackModel bool, primaryErr string) *provider.DecisionTrace {
 	tr := &provider.DecisionTrace{
-		Protocol:  d.cfg.Protocol,
-		Model:     d.cfg.Model,
-		ElapsedMs: elapsedMs,
-		Cached:    cached,
-		Fallback:  fallback,
+		Protocol:          protocol,
+		Model:             model,
+		UsedFallbackModel: usedFallbackModel,
+		PrimaryError:      primaryErr,
+		ElapsedMs:         elapsedMs,
+		Cached:            cached,
+		Fallback:          fallback,
 	}
 	if res != nil {
 		if res.Model != "" {
@@ -292,7 +502,7 @@ type systemOneResponse struct {
 	Answers map[string]systemOneAnswer `json:"answers"`
 }
 
-func (d *DecisionRouter) decideSystemOne(ctx context.Context, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
+func (d *DecisionRouter) decideSystemOne(ctx context.Context, ep decisionEndpoint, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
 	criteria := make(map[string]string, len(candidates))
 	for _, c := range candidates {
 		if desc, ok := providerDescriptions[c]; ok {
@@ -323,12 +533,12 @@ func (d *DecisionRouter) decideSystemOne(ctx context.Context, queryText string, 
 	}
 
 	payload := map[string]any{
-		"model":     d.cfg.Model,
+		"model":     ep.model,
 		"state":     map[string]string{"query": queryText},
 		"questions": questions,
 	}
 
-	endpoint := d.cfg.BaseURL
+	endpoint := ep.baseURL
 	if !strings.HasSuffix(endpoint, "/v1/systemone") {
 		if strings.HasSuffix(endpoint, "/v1") {
 			endpoint += "/systemone"
@@ -337,7 +547,7 @@ func (d *DecisionRouter) decideSystemOne(ctx context.Context, queryText string, 
 		}
 	}
 
-	raw, err := d.postJSON(ctx, endpoint, payload)
+	raw, err := d.postJSON(ctx, ep, endpoint, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +605,7 @@ type openAIDecisionJSON struct {
 	Fresh          bool     `json:"fresh"`
 }
 
-func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
+func (d *DecisionRouter) decideOpenAI(ctx context.Context, ep decisionEndpoint, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
 	var descLines []string
 	for _, c := range candidates {
 		desc := providerDescriptions[c]
@@ -410,7 +620,7 @@ func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, can
 		"Candidates:\n" + strings.Join(descLines, "\n")
 
 	payload := map[string]any{
-		"model":       d.cfg.Model,
+		"model":       ep.model,
 		"temperature": 0,
 		"max_tokens":  160,
 		"messages": []map[string]string{
@@ -419,7 +629,7 @@ func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, can
 		},
 	}
 
-	endpoint := d.cfg.BaseURL
+	endpoint := ep.baseURL
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		if strings.HasSuffix(endpoint, "/v1") {
 			endpoint += "/chat/completions"
@@ -428,7 +638,7 @@ func (d *DecisionRouter) decideOpenAI(ctx context.Context, queryText string, can
 		}
 	}
 
-	raw, err := d.postJSON(ctx, endpoint, payload)
+	raw, err := d.postJSON(ctx, ep, endpoint, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +731,7 @@ func sanitizeRewrittenQuery(orig, raw string) string {
 	return rq
 }
 
-func (d *DecisionRouter) postJSON(ctx context.Context, endpoint string, payload any) ([]byte, error) {
+func (d *DecisionRouter) postJSON(ctx context.Context, ep decisionEndpoint, endpoint string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -532,11 +742,11 @@ func (d *DecisionRouter) postJSON(ctx context.Context, endpoint string, payload 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if d.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+d.cfg.APIKey)
+	if ep.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+ep.apiKey)
 	}
 
-	resp, err := d.client.Do(req)
+	resp, err := ep.client.Do(req)
 	if err != nil {
 		return nil, err
 	}

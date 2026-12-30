@@ -63,17 +63,19 @@ type AttemptTrace struct {
 
 // DecisionTrace records optional decision-model routing details for explain diagnostics.
 type DecisionTrace struct {
-	Protocol      string             `json:"protocol,omitempty"`
-	Model         string             `json:"model,omitempty"`
-	Provider      string             `json:"provider,omitempty"`
-	Confidence    float64            `json:"confidence,omitempty"`
-	Probabilities map[string]float64 `json:"probabilities,omitempty"`
-	Strategy      string             `json:"strategy,omitempty"`
-	Rewritten     string             `json:"rewritten_query,omitempty"`
-	Fresh         bool               `json:"fresh,omitempty"`
-	ElapsedMs     int64              `json:"elapsed_ms,omitempty"`
-	Cached        bool               `json:"cached,omitempty"`
-	Fallback      string             `json:"fallback,omitempty"`
+	Protocol          string             `json:"protocol,omitempty"`
+	Model             string             `json:"model,omitempty"`
+	UsedFallbackModel bool               `json:"used_fallback_model,omitempty"`
+	PrimaryError      string             `json:"primary_error,omitempty"`
+	Provider          string             `json:"provider,omitempty"`
+	Confidence        float64            `json:"confidence,omitempty"`
+	Probabilities     map[string]float64 `json:"probabilities,omitempty"`
+	Strategy          string             `json:"strategy,omitempty"`
+	Rewritten         string             `json:"rewritten_query,omitempty"`
+	Fresh             bool               `json:"fresh,omitempty"`
+	ElapsedMs         int64              `json:"elapsed_ms,omitempty"`
+	Cached            bool               `json:"cached,omitempty"`
+	Fallback          string             `json:"fallback,omitempty"`
 }
 
 // RoutingTrace explains why a specific provider/strategy ran for a search call.
