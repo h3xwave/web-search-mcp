@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,7 @@ type imageCacheEntry struct {
 
 type fetchCacheEntry struct {
 	resp      provider.FetchResponse
+	createdAt time.Time
 	expiresAt time.Time
 	sizeBytes int64
 }
@@ -926,17 +928,17 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 // singleflight deduplication, and TTL caching.
 func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 	req.URL = strings.TrimSpace(req.URL)
-	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, false); err != nil {
+	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, !r.cfg.Fetch.AllowPrivateURLs); err != nil {
 		return nil, err
 	}
 	if req.MaxChars <= 0 {
 		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
 	}
 
-	bypassCache := req.MaxAgeHours != nil && *req.MaxAgeHours == 0
+	bypassCache := req.MaxAgeHours != nil && *req.MaxAgeHours <= 0
 	cacheKey := buildFetchCacheKey(req)
 	if !bypassCache {
-		if cached, ok := r.getCachedFetch(cacheKey); ok {
+		if cached, ok := r.getCachedFetch(cacheKey, req.MaxAgeHours); ok {
 			r.fetchCacheHit.Add(1)
 			cached.Cached = true
 			return &cached, nil
@@ -987,7 +989,7 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 				r.fetchStats.RecordFailure(p.Name())
 			}
 			if err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", p.Name(), err))
+				failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), provider.RedactAttemptError(err)))
 			} else {
 				failures = append(failures, fmt.Sprintf("%s: empty content", p.Name()))
 			}
@@ -995,7 +997,7 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 				break
 			}
 		}
-		return nil, fmt.Errorf("all fetch providers failed for %s (%s)", req.URL, strings.Join(failures, "; "))
+		return nil, fmt.Errorf("all fetch providers failed for %s (%s)", netutil.RedactURL(req.URL), strings.Join(failures, "; "))
 	})
 
 	var sfRes singleflight.Result
@@ -1524,7 +1526,7 @@ func (r *Router) getCachedSearch(key string) (provider.SearchResponse, bool) {
 	return cloneSearchResponse(ent.resp), true
 }
 
-func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
+func (r *Router) getCachedFetch(key string, maxAgeHours *float64) (provider.FetchResponse, bool) {
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
 	ent, ok := r.fetchCache[key]
@@ -1532,13 +1534,13 @@ func (r *Router) getCachedFetch(key string) (provider.FetchResponse, bool) {
 		return provider.FetchResponse{}, false
 	}
 	now := r.now()
-	if now.After(ent.expiresAt) {
+	if now.After(ent.expiresAt) || (maxAgeHours != nil && *maxAgeHours > 0 && now.Sub(ent.createdAt) > time.Duration(*maxAgeHours*float64(time.Hour))) {
 		delete(r.fetchCache, key)
 		r.cacheBytes -= ent.sizeBytes
 		return provider.FetchResponse{}, false
 	}
-	ent.expiresAt = now.Add(r.cfg.Fetch.CacheTTL)
-	r.fetchCache[key] = ent
+	// Keep the cache TTL fixed from insertion time. A hit must not keep stale
+	// content alive indefinitely under repeated access.
 	return ent.resp, true
 }
 
@@ -1586,9 +1588,11 @@ func (r *Router) putCachedFetch(key string, resp provider.FetchResponse) {
 			return
 		}
 	}
+	now := r.now()
 	r.fetchCache[key] = fetchCacheEntry{
 		resp:      resp,
-		expiresAt: r.now().Add(r.cfg.Fetch.CacheTTL),
+		createdAt: now,
+		expiresAt: now.Add(r.cfg.Fetch.CacheTTL),
 		sizeBytes: size,
 	}
 	r.cacheBytes += size
