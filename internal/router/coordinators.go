@@ -27,3 +27,9 @@ type FetchCoordinator struct {
 func (c *FetchCoordinator) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 	return c.router.fetchInternal(ctx, req)
 }
+
+// FetchBatch concurrently fetches multiple URLs through the coordinator-owned boundary
+// with bounded concurrency and per-URL failure isolation.
+func (c *FetchCoordinator) FetchBatch(ctx context.Context, reqs []provider.FetchRequest) ([]provider.BatchFetchItem, error) {
+	return c.router.fetchBatchInternal(ctx, reqs)
+}

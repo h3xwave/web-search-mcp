@@ -125,7 +125,6 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	}, nil
 }
 
-// Fetch reads a URL as LLM-friendly Markdown through r.jina.ai.
 func validateJinaSearchConstraints(req SearchRequest) error {
 	unsupported := make([]string, 0, 6)
 	if len(req.AllowedDomains) > 0 {
@@ -147,11 +146,12 @@ func validateJinaSearchConstraints(req SearchRequest) error {
 		unsupported = append(unsupported, "mode")
 	}
 	if len(unsupported) > 0 {
-		return NewRequestError(jinaProviderName, "unsupported search options for explicit Jina provider: "+strings.Join(unsupported, ", "))
+		return NewRequestError(jinaProviderName, "unsupported search options for Jina provider: "+strings.Join(unsupported, ", "))
 	}
 	return nil
 }
 
+// Fetch reads a URL as LLM-friendly Markdown through r.jina.ai.
 func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
 	if !j.Configured() {
 		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")

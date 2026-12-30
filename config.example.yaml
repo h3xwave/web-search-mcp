@@ -37,12 +37,12 @@ routing:
     - keenable
     - tavily
     - zhihu_global
+    - jina
     - exa
     - you
     - duck
     # - zhihu              # 可选知乎站内搜索（20 元/千次，对比 zhihu_global 为 5 元/千次）
-    # - jina               # Jina Search，需要 JINA_API_KEY
-  # 抓取正文 provider 优先级：keenable | tavily | local（本地正文提取兜底）
+  # 抓取正文 provider 优先级：keenable | tavily | jina | local（本地正文提取兜底）
   fetch_order:
     - keenable
     - tavily
@@ -174,7 +174,7 @@ providers:
 
   jina:
     enabled: true
-    # Jina API key；Reader 可匿名但 Search 需要 Key
+    # Jina API key（也可通过 JINA_API_KEY 环境变量注入；本 provider 需配置 Key 才启用 Search 与 Reader）
     api_key: ""
     search_base_url: https://s.jina.ai
     reader_base_url: https://r.jina.ai
