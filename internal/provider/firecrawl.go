@@ -93,6 +93,24 @@ type firecrawlSearchBody struct {
 	TBS            string   `json:"tbs,omitempty"`
 }
 
+// firecrawlText accepts the string or string-array title shapes returned by
+// Firecrawl metadata. A malformed optional title must not discard the document.
+type firecrawlText string
+
+func (v *firecrawlText) UnmarshalJSON(raw []byte) error {
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		*v = firecrawlText(single)
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(raw, &many); err == nil {
+		*v = firecrawlText(strings.Join(many, " | "))
+		return nil
+	}
+	return errors.New("firecrawl metadata title must be a string or string array")
+}
+
 type firecrawlSearchItem struct {
 	Title         string `json:"title"`
 	URL           string `json:"url"`
@@ -100,7 +118,7 @@ type firecrawlSearchItem struct {
 	Markdown      string `json:"markdown"`
 	PublishedDate string `json:"publishedDate"`
 	Metadata      struct {
-		Title         string `json:"title"`
+		Title         firecrawlText `json:"title"`
 		SourceURL     string `json:"sourceURL"`
 		PublishedTime string `json:"publishedTime"`
 	} `json:"metadata"`
@@ -125,7 +143,7 @@ type firecrawlScrapeBody struct {
 type firecrawlScrapeData struct {
 	Markdown string `json:"markdown"`
 	Metadata struct {
-		Title     string `json:"title"`
+		Title     firecrawlText `json:"title"`
 		SourceURL string `json:"sourceURL"`
 		URL       string `json:"url"`
 	} `json:"metadata"`
@@ -227,7 +245,7 @@ func (f *Firecrawl) doSearch(ctx context.Context, apiKey, keyHint string, body f
 	for _, item := range items {
 		title := strings.TrimSpace(item.Title)
 		if title == "" {
-			title = strings.TrimSpace(item.Metadata.Title)
+			title = strings.TrimSpace(string(item.Metadata.Title))
 		}
 		snippet := strings.TrimSpace(item.Description)
 		if snippet == "" {
@@ -326,7 +344,7 @@ func (f *Firecrawl) doFetch(ctx context.Context, apiKey, keyHint string, body fi
 	}
 	return &FetchResponse{
 		Provider: firecrawlProviderName, KeyHint: keyHint, URL: urlValue,
-		Title: strings.TrimSpace(parsed.Data.Metadata.Title), Content: content,
+		Title: strings.TrimSpace(string(parsed.Data.Metadata.Title)), Content: content,
 		Elapsed: time.Since(start),
 	}, nil
 }
