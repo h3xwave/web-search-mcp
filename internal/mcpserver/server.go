@@ -59,7 +59,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), jina, exa, you, searxng, duck, or doubao"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, doubao, firecrawl, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), yuanbao, jina, exa, you, searxng, or duck"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -698,10 +698,15 @@ func errorResult(msg string) *mcp.CallToolResult {
 
 // ListenAndServeHTTP starts the Streamable HTTP server and shuts it down gracefully when ctx ends.
 func (s *Server) ListenAndServeHTTP(ctx context.Context) error {
+	// WriteTimeout is intentionally left unset because MCP Streamable HTTP serves
+	// long-lived SSE streams; per-tool execution is bounded by RequestTimeout.
 	httpSrv := &http.Server{
 		Addr:              s.cfg.Server.Addr,
 		Handler:           s.NewHTTPHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)

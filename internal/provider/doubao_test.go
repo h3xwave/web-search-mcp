@@ -19,10 +19,12 @@ func TestDoubaoSearchContract(t *testing.T) {
 		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
+			t.Errorf("decode body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
 		}
 		if body["Query"] != "go" || body["SearchType"] != "web" {
-			t.Fatalf("body = %+v", body)
+			t.Errorf("body = %+v", body)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("{\"Result\":{\"WebResults\":[{\"Title\":\"Go\",\"Url\":\"https://go.dev\",\"Summary\":\"docs\"}]}}"))
@@ -97,5 +99,55 @@ func TestDoubaoRequestErrorDoesNotRotateKeys(t *testing.T) {
 	healthy, total, _ := p.Headroom()
 	if healthy != 2 || total != 2 {
 		t.Fatalf("request error cooled a key: healthy=%d total=%d", healthy, total)
+	}
+}
+
+func TestDoubaoMissingResultQueryLimitAndCodedErrors(t *testing.T) {
+	pLimit := NewDoubao(config.DoubaoConfig{Enabled: true, APIKeys: []string{"db-one"}}, http.DefaultClient, time.Minute)
+	if _, err := pLimit.Search(context.Background(), SearchRequest{Query: strings.Repeat("测", 101)}); err == nil || !strings.Contains(err.Error(), "100") {
+		t.Fatalf("expected 100-char query error, got %v", err)
+	}
+
+	calls := 0
+	srvNil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ResponseMetadata":{}}`))
+	}))
+	defer srvNil.Close()
+	pNil := NewDoubao(config.DoubaoConfig{Enabled: true, APIKeys: []string{"db-1", "db-2"}, BaseURL: srvNil.URL}, srvNil.Client(), time.Minute)
+	if _, err := pNil.Search(context.Background(), SearchRequest{Query: "go"}); err == nil || !strings.Contains(err.Error(), "missing Result") {
+		t.Fatalf("expected missing Result error, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("missing Result should not rotate keys, calls=%d", calls)
+	}
+	if healthy, total, _ := pNil.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("missing Result cooled keys: healthy=%d total=%d", healthy, total)
+	}
+
+	// Non-2xx coded 700429 rate-limit error rotates to the second key.
+	attempt := 0
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt++
+		w.Header().Set("Content-Type", "application/json")
+		if attempt == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ResponseMetadata":{"Error":{"CodeN":700429,"Message":"rate limited"}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"Result":{"WebResults":[{"Title":"Allowed","Url":"https://go.dev/doc","Summary":"ok"},{"Title":"Blocked","Url":"https://spam.example/x","Summary":"skip"}]}}`))
+	}))
+	defer srv429.Close()
+	p429 := NewDoubao(config.DoubaoConfig{Enabled: true, APIKeys: []string{"db-1", "db-2"}, BaseURL: srv429.URL, KeyStrategy: "ordered"}, srv429.Client(), time.Minute)
+	resp, err := p429.Search(context.Background(), SearchRequest{Query: "go", BlockedDomains: []string{"spam.example"}})
+	if err != nil {
+		t.Fatalf("expected second key to succeed after 700429, got %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].URL != "https://go.dev/doc" {
+		t.Fatalf("expected blocked domain filtered locally, got %+v", resp.Results)
+	}
+	if _, retry, status := doubaoErrorPolicy("10406"); !retry || status != http.StatusPaymentRequired {
+		t.Fatalf("10406 policy mismatch: retry=%v status=%d", retry, status)
 	}
 }

@@ -54,6 +54,42 @@ func ProxyFunc(mode string) func(*http.Request) (*url.URL, error) {
 	}
 }
 
+// RedactURL strips credentials (userinfo), query parameters, and fragments from a URL
+// before writing it to logs or status responses. Non-URL keywords (e.g. "auto", "direct")
+// are returned unchanged.
+func RedactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case "auto", "direct", "none", "off", "system":
+		return trimmed
+	}
+	parseTarget := trimmed
+	hadScheme := strings.Contains(trimmed, "://")
+	if !hadScheme {
+		parseTarget = "http://" + trimmed
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil || u.Host == "" {
+		if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+			trimmed = trimmed[:idx]
+		}
+		if at := strings.LastIndex(trimmed, "@"); at >= 0 {
+			trimmed = trimmed[at+1:]
+		}
+		return trimmed
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	if !hadScheme {
+		return strings.TrimPrefix(u.String(), "http://")
+	}
+	return u.String()
+}
+
 // IsPublicAddr reports whether addr is a globally routable public IP address.
 func IsPublicAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
@@ -81,10 +117,29 @@ func IsPublicAddr(addr netip.Addr) bool {
 	return true
 }
 
-// ValidateTargetURL checks that rawURL is a valid http(s) URL and, unless allowPrivate
-// is true, refuses loopback, private/LAN, link-local, metadata, and internal hostnames.
-// When resolveDNS is true and host is a domain name, all resolved A/AAAA records must be public.
-func ValidateTargetURL(ctx context.Context, rawURL string, allowPrivate bool, resolveDNS bool) (*url.URL, []netip.Addr, error) {
+// isAllowedProxyResolvedAddr permits globally routable IPs plus RFC 2544 benchmark
+// addresses (198.18.0.0/15) used by Clash Fake-IP DNS when forwarding a domain name
+// through a configured proxy, while still blocking loopback, RFC 1918 LAN, link-local/
+// metadata (169.254/16), CGNAT (100.64/10), IPv6 ULA/loopback, and reserved ranges.
+func isAllowedProxyResolvedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	unmapped := addr.Unmap()
+	if IsPublicAddr(unmapped) {
+		return true
+	}
+	return unmapped.Is4() && benchPrefix.Contains(unmapped)
+}
+
+func validateTargetURLWithLookup(
+	ctx context.Context,
+	rawURL string,
+	allowPrivate bool,
+	resolveDNS bool,
+	allowProxyFakeIP bool,
+	lookup func(context.Context, string, string) ([]netip.Addr, error),
+) (*url.URL, []netip.Addr, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, nil, errors.New("url is required")
@@ -128,23 +183,37 @@ func ValidateTargetURL(ctx context.Context, rawURL string, allowPrivate bool, re
 	if !resolveDNS {
 		return u, nil, nil
 	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
 
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	addrs, err := lookup(ctx, "ip", host)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve host %q: %w", host, err)
 	}
 	if len(addrs) == 0 {
 		return nil, nil, fmt.Errorf("host %q resolved to no addresses", host)
 	}
-	publicAddrs := make([]netip.Addr, 0, len(addrs))
+	allowedAddrs := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		unmapped := a.Unmap()
-		if !IsPublicAddr(unmapped) {
+		ok := IsPublicAddr(unmapped)
+		if !ok && allowProxyFakeIP {
+			ok = isAllowedProxyResolvedAddr(unmapped)
+		}
+		if !ok {
 			return nil, nil, fmt.Errorf("blocked host %q resolving to non-public IP %s", host, unmapped)
 		}
-		publicAddrs = append(publicAddrs, unmapped)
+		allowedAddrs = append(allowedAddrs, unmapped)
 	}
-	return u, publicAddrs, nil
+	return u, allowedAddrs, nil
+}
+
+// ValidateTargetURL checks that rawURL is a valid http(s) URL and, unless allowPrivate
+// is true, refuses loopback, private/LAN, link-local, metadata, and internal hostnames.
+// When resolveDNS is true and host is a domain name, all resolved A/AAAA records must be public.
+func ValidateTargetURL(ctx context.Context, rawURL string, allowPrivate bool, resolveDNS bool) (*url.URL, []netip.Addr, error) {
+	return validateTargetURLWithLookup(ctx, rawURL, allowPrivate, resolveDNS, false, nil)
 }
 
 // NewAPIClient creates an HTTP client configured for upstream search/extract APIs.
@@ -165,15 +234,53 @@ func NewAPIClient(proxyMode string, timeout time.Duration) *http.Client {
 	}
 }
 
+type safeFetchRoundTripper struct {
+	base         http.RoundTripper
+	proxyFn      func(*http.Request) (*url.URL, error)
+	allowPrivate bool
+	lookup       func(context.Context, string, string) ([]netip.Addr, error)
+}
+
+func (rt *safeFetchRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !rt.allowPrivate {
+		viaProxy := false
+		if rt.proxyFn != nil {
+			if pu, err := rt.proxyFn(req); err == nil && pu != nil {
+				viaProxy = true
+			}
+		}
+		// Always validate the target URL and resolve domain names via DNS before dialing,
+		// including when routing through a proxy (where DialContext sees only the proxy address).
+		if _, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), false, true, viaProxy, rt.lookup); err != nil {
+			return nil, err
+		}
+	}
+	return rt.base.RoundTrip(req)
+}
+
 // NewSafeFetchClient creates an SSRF-guarded HTTP client for local HTML fallback fetching.
-// When dialing directly (no proxy), DNS resolution and public-IP pinning happen inside DialContext.
+// When dialing directly (no proxy), DNS resolution and public-IP pinning happen inside DialContext;
+// when routing through a proxy, target domains are still resolved and checked for private/LAN IPs.
 func NewSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bool) *http.Client {
-	return newSafeFetchClient(proxyMode, timeout, allowPrivate, nil)
+	return newSafeFetchClientWithLookup(proxyMode, timeout, allowPrivate, nil, nil)
 }
 
 func newSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bool, dialOverride func(context.Context, string, string) (net.Conn, error)) *http.Client {
+	return newSafeFetchClientWithLookup(proxyMode, timeout, allowPrivate, dialOverride, nil)
+}
+
+func newSafeFetchClientWithLookup(
+	proxyMode string,
+	timeout time.Duration,
+	allowPrivate bool,
+	dialOverride func(context.Context, string, string) (net.Conn, error),
+	lookup func(context.Context, string, string) ([]netip.Addr, error),
+) *http.Client {
 	proxyFn := ProxyFunc(proxyMode)
 	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
 
 	tr := &http.Transport{
 		Proxy:                 proxyFn,
@@ -196,7 +303,7 @@ func newSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bo
 			}
 			// If a proxy is active for HTTPS CONNECT / HTTP proxy, DialContext is called
 			// with the proxy's own host:port (often 127.0.0.1:7897), so allow dialing the proxy
-			// while CheckRedirect + pre-request ValidateTargetURL guard target URLs.
+			// while safeFetchRoundTripper + CheckRedirect resolve and guard target URLs.
 			if isConfiguredProxyHost(proxyFn, address) {
 				return baseDialer.DialContext(ctx, network, address)
 			}
@@ -206,7 +313,7 @@ func newSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bo
 				}
 				return baseDialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
 			}
-			addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			addrs, err := lookup(ctx, "ip", host)
 			if err != nil {
 				return nil, err
 			}
@@ -233,21 +340,24 @@ func newSafeFetchClient(proxyMode string, timeout time.Duration, allowPrivate bo
 	}
 
 	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
+		Transport: &safeFetchRoundTripper{
+			base:         tr,
+			proxyFn:      proxyFn,
+			allowPrivate: allowPrivate,
+			lookup:       lookup,
+		},
+		Timeout: timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
-			// When going through a proxy, avoid rejecting Clash Fake-IP via local DNS;
-			// still block private IP literals and localhost/.local/.internal hostnames.
 			viaProxy := false
 			if proxyFn != nil {
 				if pu, err := proxyFn(req); err == nil && pu != nil {
 					viaProxy = true
 				}
 			}
-			_, _, err := ValidateTargetURL(req.Context(), req.URL.String(), allowPrivate, !viaProxy)
+			_, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), allowPrivate, true, viaProxy, lookup)
 			return err
 		},
 	}

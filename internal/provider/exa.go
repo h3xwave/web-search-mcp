@@ -137,6 +137,7 @@ func (e *Exa) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			if !apiErr.IsRetryable() {
+				e.pool.CancelAttempt(cand.Index)
 				return nil, err
 			}
 			// The typed retry policy is authoritative; RecordFailure may still apply
@@ -183,7 +184,7 @@ func (e *Exa) doSearch(ctx context.Context, apiKey, keyHint string, body exaSear
 	}
 	var parsed exaSearchResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError(exaProviderName, 0, 0, "decode search response: "+err.Error(), err)
+		return nil, NewResponseError(exaProviderName, "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results))
 	for _, item := range parsed.Results {
@@ -232,7 +233,7 @@ func (e *Exa) postJSON(ctx context.Context, apiKey string, payload exaSearchBody
 		return nil, NewTransportError(exaProviderName, err)
 	}
 	if len(raw) > exaMaxResponseBytes {
-		return nil, NewAPIError(exaProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
+		return nil, NewAPIErrorWithPolicy(exaProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(

@@ -83,12 +83,13 @@ func New(cfg *config.Config) *Router {
 	jina := provider.NewJina(cfg.Providers.Jina, apiClient)
 	firecrawl := provider.NewFirecrawl(cfg.Providers.Firecrawl, apiClient, cfg.Providers.CooldownMax)
 	searxng := provider.NewSearXNG(cfg.Providers.SearXNG, apiClient)
+	yuanbao := provider.NewYuanbao(cfg.Providers.Yuanbao, apiClient, cfg.Providers.CooldownMax)
 	doubao := provider.NewDoubao(cfg.Providers.Doubao, apiClient, cfg.Providers.CooldownMax)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, firecrawl, zhihu, zhihuGlobal, jina, exa, you, searxng, duck, doubao},
+		[]provider.Searcher{keenable, tavily, doubao, firecrawl, zhihu, zhihuGlobal, yuanbao, jina, exa, you, searxng, duck},
 		[]provider.Fetcher{keenable, tavily, firecrawl, jina, local},
 	)
 }
@@ -190,7 +191,7 @@ func (r *Router) RefreshQuotas(ctx context.Context) map[string]string {
 			defer wg.Done()
 			if err := s.SyncQuota(ctx); err != nil {
 				mu.Lock()
-				errs[name] = err.Error()
+				errs[name] = provider.RedactAttemptError(err)
 				mu.Unlock()
 			}
 		}(p.Name(), syncer)
@@ -284,7 +285,14 @@ func (r *Router) Status() StatusReport {
 	list := make([]provider.ProviderStatus, 0, len(provs))
 	var searchNames, fetchNames []string
 	for _, p := range provs {
-		list = append(list, p.Status())
+		st := p.Status()
+		st.BaseURL = netutil.RedactURL(st.BaseURL)
+		for i := range st.Keys {
+			if st.Keys[i].LastError != "" {
+				st.Keys[i].LastError = provider.RedactAttemptError(errors.New(st.Keys[i].LastError))
+			}
+		}
+		list = append(list, st)
 		if _, ok := r.registry.Searcher(p.Name()); ok {
 			searchNames = append(searchNames, p.Name())
 		}
@@ -305,7 +313,7 @@ func (r *Router) Status() StatusReport {
 		AdaptiveHedge:  r.cfg.Routing.AdaptiveHedge,
 		SearchOrder:    append([]string(nil), r.cfg.Routing.SearchOrder...),
 		FetchOrder:     append([]string(nil), r.cfg.Routing.FetchOrder...),
-		ProxyMode:      r.cfg.Network.Proxy,
+		ProxyMode:      netutil.RedactURL(r.cfg.Network.Proxy),
 		StateFile:      r.store.Path(),
 		SearchCache:    scCount,
 		FetchCache:     fcCount,
@@ -403,10 +411,26 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		}
 	}
 
-	// 2. Singleflight coalescing for identical concurrent searches.
-	ranAsLeader := false
-	val, err, shared := r.searchSF.Do(cacheKey, func() (any, error) {
-		ranAsLeader = true
+	// 2. Singleflight coalescing for identical concurrent searches (context-aware).
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ranAsLeader atomic.Bool
+	ch := r.searchSF.DoChan(cacheKey, func() (result any, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				result = nil
+				err = fmt.Errorf("search pipeline panic: %v", recovered)
+			}
+		}()
+		ranAsLeader.Store(true)
+		workTimeout := r.cfg.Server.RequestTimeout
+		if workTimeout <= 0 {
+			workTimeout = 45 * time.Second
+		}
+		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(ctx), workTimeout)
+		defer workCancel()
+
 		chain, err := r.resolveSearchChainWithHints(req.Provider, hints)
 		if err != nil {
 			return nil, err
@@ -418,7 +442,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 
 		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
 			candProviders, candNames := r.decisionCandidates(chain)
-			dec, tr := r.decisionRouter.Decide(ctx, effectiveReq, hints, candNames)
+			dec, tr := r.decisionRouter.Decide(workCtx, effectiveReq, hints, candNames)
 			decTrace = tr
 			if dec != nil {
 				chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
@@ -449,7 +473,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 
 		trace := &provider.RoutingTrace{
 			RequestID:      req.RequestID,
-			DeadlineUnixMs: deadlineUnixMs(ctx),
+			DeadlineUnixMs: deadlineUnixMs(workCtx),
 			Policy:         r.cfg.Routing.Policy,
 			Strategy:       effectiveStrategy,
 			Intent:         string(hints.Intent),
@@ -462,28 +486,35 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		var resp *provider.SearchResponse
 		switch {
 		case effectiveStrategy == "fused" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
-			resp, err = r.searchFused(ctx, effectiveReq, chain, trace)
+			resp, err = r.searchFused(workCtx, effectiveReq, chain, trace)
 		case effectiveStrategy == "hedged" && len(chain) >= 2 && (req.Provider == "" || req.Provider == "auto"):
-			resp, err = r.searchHedged(ctx, effectiveReq, chain, trace)
+			resp, err = r.searchHedged(workCtx, effectiveReq, chain, trace)
 		default:
-			resp, err = r.searchSequential(ctx, effectiveReq, chain, trace)
+			resp, err = r.searchSequential(workCtx, effectiveReq, chain, trace)
 		}
 		if err != nil {
 			return nil, err
 		}
 		applySearchContextSize(resp, req.ContextSize)
 		resp.Trace = trace
-		if r.cfg.Routing.SearchCacheTTL > 0 {
+		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
 		}
 		return resp, nil
 	})
-	if err != nil {
-		return nil, err
+
+	var sfRes singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case sfRes = <-ch:
+	}
+	if sfRes.Err != nil {
+		return nil, sfRes.Err
 	}
 
-	out := cloneSearchResponse(*(val.(*provider.SearchResponse)))
-	if shared && !ranAsLeader {
+	out := cloneSearchResponse(*(sfRes.Val.(*provider.SearchResponse)))
+	if sfRes.Shared && !ranAsLeader.Load() {
 		r.coalescedCount.Add(1)
 		if out.Trace != nil {
 			out.Trace.Coalesced = true
@@ -782,9 +813,25 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 		sfKey = fmt.Sprintf("live:%d:%s", time.Now().UnixNano(), cacheKey)
 	}
 
-	ranAsLeader := false
-	val, err, shared := r.fetchSF.Do(sfKey, func() (any, error) {
-		ranAsLeader = true
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ranAsLeader atomic.Bool
+	ch := r.fetchSF.DoChan(sfKey, func() (result any, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				result = nil
+				err = fmt.Errorf("fetch pipeline panic: %v", recovered)
+			}
+		}()
+		ranAsLeader.Store(true)
+		workTimeout := r.cfg.Server.RequestTimeout
+		if workTimeout <= 0 {
+			workTimeout = 45 * time.Second
+		}
+		workCtx, workCancel := context.WithTimeout(context.WithoutCancel(ctx), workTimeout)
+		defer workCancel()
+
 		chain, err := r.resolveFetchChain(req.Provider)
 		if err != nil {
 			return nil, err
@@ -793,17 +840,19 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 		var failures []string
 		for _, p := range chain {
 			start := time.Now()
-			attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
+			attemptCtx, cancel := context.WithTimeout(workCtx, r.cfg.Server.ProviderTimeout)
 			resp, err := p.Fetch(attemptCtx, req)
 			cancel()
 			elapsed := time.Since(start)
 
 			if err == nil && resp != nil && strings.TrimSpace(resp.Content) != "" {
 				r.fetchStats.RecordSuccess(p.Name(), elapsed)
-				r.putCachedFetch(cacheKey, *resp)
+				if !bypassCache {
+					r.putCachedFetch(cacheKey, *resp)
+				}
 				return resp, nil
 			}
-			if ctx.Err() == nil && provider.IsProviderFault(err) {
+			if workCtx.Err() == nil && provider.IsProviderFault(err) {
 				r.fetchStats.RecordFailure(p.Name())
 			}
 			if err != nil {
@@ -811,19 +860,26 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 			} else {
 				failures = append(failures, fmt.Sprintf("%s: empty content", p.Name()))
 			}
-			if ctx.Err() != nil {
+			if workCtx.Err() != nil {
 				break
 			}
 		}
 		return nil, fmt.Errorf("all fetch providers failed for %s (%s)", req.URL, strings.Join(failures, "; "))
 	})
-	if err != nil {
-		return nil, err
+
+	var sfRes singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case sfRes = <-ch:
 	}
-	if shared && !ranAsLeader {
+	if sfRes.Err != nil {
+		return nil, sfRes.Err
+	}
+	if sfRes.Shared && !ranAsLeader.Load() {
 		r.coalescedCount.Add(1)
 	}
-	out := *(val.(*provider.FetchResponse))
+	out := *(sfRes.Val.(*provider.FetchResponse))
 	return &out, nil
 }
 

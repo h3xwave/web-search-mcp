@@ -137,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,doubao,firecrawl,zhihu_global,jina,exa,you,searxng,duck"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,doubao,firecrawl,zhihu_global,yuanbao,jina,exa,you,searxng,duck"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
@@ -401,5 +401,41 @@ func TestSearXNGConfigEnvAndValidation(t *testing.T) {
 	bad.Providers.SearXNG.BaseURL = "ftp://searx.local"
 	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "providers.searxng.base_url") {
 		t.Fatalf("expected invalid searxng base_url error, got %v", err)
+	}
+}
+
+func TestHTTPNonLoopbackRequiresBearerToken(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:3430", ":3430", "[::]:3430", "192.168.1.5:3430"} {
+		cfg := Default()
+		cfg.Server.Transport = "http"
+		cfg.Server.Addr = addr
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bearer_token") {
+			t.Errorf("addr=%q without token: expected bearer_token validation error, got %v", addr, err)
+		}
+		cfg.Server.BearerToken = "secret-token"
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("addr=%q with token: expected valid config, got %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:3430", "localhost:3430", "[::1]:3430"} {
+		cfg := Default()
+		cfg.Server.Transport = "http"
+		cfg.Server.Addr = addr
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("loopback addr=%q without token should remain valid, got %v", addr, err)
+		}
+	}
+}
+
+func TestYuanbaoConfigValidation(t *testing.T) {
+	badVer := Default()
+	badVer.Providers.Yuanbao.VersionID = "invalid"
+	if err := badVer.Validate(); err == nil || !strings.Contains(err.Error(), "providers.yuanbao.version_id") {
+		t.Fatalf("expected yuanbao.version_id validation error, got %v", err)
+	}
+	badSwitch := Default()
+	badSwitch.Providers.Yuanbao.Switch = "bogus"
+	if err := badSwitch.Validate(); err == nil || !strings.Contains(err.Error(), "providers.yuanbao.switch") {
+		t.Fatalf("expected yuanbao.switch validation error, got %v", err)
 	}
 }

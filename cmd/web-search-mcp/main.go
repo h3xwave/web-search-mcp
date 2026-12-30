@@ -14,6 +14,7 @@ import (
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/mcpserver"
+	"github.com/h3xwave/web-search-mcp/internal/netutil"
 	"github.com/h3xwave/web-search-mcp/internal/router"
 )
 
@@ -124,9 +125,12 @@ func run() error {
 			return fmt.Errorf("stdio server: %w", err)
 		}
 	case "http":
+		if strings.TrimSpace(cfg.Server.BearerToken) == "" {
+			log.Printf("WARNING: HTTP server started without bearer_token on %s; set server.bearer_token or WEB_SEARCH_MCP_BEARER_TOKEN to restrict local access", cfg.Server.Addr)
+		}
 		log.Printf("%s %s listening on http://%s%s (health: http://%s/healthz, policy: %s, strategy: %s, proxy: %s)",
 			mcpserver.ServerName, mcpserver.ServerVersion, cfg.Server.Addr, cfg.Server.Path, cfg.Server.Addr,
-			cfg.Routing.Policy, cfg.Routing.SearchStrategy, cfg.Network.Proxy)
+			cfg.Routing.Policy, cfg.Routing.SearchStrategy, netutil.RedactURL(cfg.Network.Proxy))
 		if err := srv.ListenAndServeHTTP(ctx); err != nil {
 			return fmt.Errorf("http server: %w", err)
 		}

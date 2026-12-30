@@ -116,39 +116,13 @@ func (d *Doubao) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 	body.Filter.Sites = strings.Join(sites, "|")
 	body.Filter.BlockHosts = strings.Join(blocked, "|")
 	body.Filter.TimeRange = doubaoTimeRange(req)
-	candidates, err := d.pool.PickOrder()
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	attempted := 0
-	defer func() { d.pool.ReleaseUnused(candidates, attempted) }()
-	for _, cand := range candidates {
-		attempted++
-		resp, err := d.doSearch(ctx, cand.Key, cand.Masked, body)
-		if err == nil {
-			d.pool.RecordSuccess(cand.Index, resp.Elapsed)
-			return resp, nil
+	return runKeyedPool(ctx, d.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
+		resp, err := d.doSearch(ctx, cand.Key, cand.Masked, body, sites, blocked)
+		if err != nil {
+			return nil, 0, err
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			d.pool.CancelAttempt(cand.Index)
-			return nil, ctx.Err()
-		}
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if !apiErr.IsRetryable() {
-				d.pool.CancelAttempt(cand.Index)
-				return nil, err
-			}
-			if !d.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
-				return nil, err
-			}
-			continue
-		}
-		d.pool.RecordFailure(cand.Index, 0, 0, err.Error())
-	}
-	return nil, lastErr
+		return resp, resp.Elapsed, nil
+	})
 }
 
 func doubaoCount(n int) int {
@@ -215,7 +189,7 @@ func doubaoErrorPolicy(code string) (ErrorScope, bool, int) {
 	}
 }
 
-func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSearchBody) (*SearchResponse, error) {
+func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSearchBody, sites, blocked []string) (*SearchResponse, error) {
 	start := time.Now()
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -243,8 +217,8 @@ func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSear
 	if len(raw) > doubaoMaxResponseBytes {
 		return nil, NewAPIErrorWithPolicy(doubaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
 	}
+	retryAfter := keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		retryAfter := keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		var envelope doubaoResponse
 		if json.Unmarshal(raw, &envelope) == nil && envelope.Response != nil && envelope.Response.Error != nil {
 			apiErr := envelope.Response.Error
@@ -276,12 +250,12 @@ func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSear
 		if code != "" {
 			message = code + ": " + message
 		}
-		return nil, NewAPIErrorWithPolicy(doubaoProviderName, scope, retryable, status, 0, message, nil)
+		return nil, NewAPIErrorWithPolicy(doubaoProviderName, scope, retryable, status, retryAfter, message, nil)
 	}
 	if parsed.Result == nil {
 		return nil, NewAPIErrorWithPolicy(doubaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Doubao response missing Result", nil)
 	}
-	results := make([]SearchResult, 0)
+	results := make([]SearchResult, 0, len(parsed.Result.WebResults))
 	for _, item := range parsed.Result.WebResults {
 		snip := strings.TrimSpace(item.Summary)
 		if snip == "" {
@@ -292,5 +266,6 @@ func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSear
 		}
 		results = append(results, SearchResult{Title: strings.TrimSpace(item.Title), URL: strings.TrimSpace(item.URL), Snippet: snip, PublishedAt: strings.TrimSpace(item.PublishTime), Sources: []string{doubaoProviderName}})
 	}
+	results = filterResultsByDomains(results, sites, blocked)
 	return &SearchResponse{Provider: doubaoProviderName, KeyHint: hint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
 }

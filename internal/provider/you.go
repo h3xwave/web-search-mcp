@@ -147,6 +147,7 @@ func (y *You) Search(ctx context.Context, req SearchRequest) (*SearchResponse, e
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			if !apiErr.IsRetryable() {
+				y.pool.CancelAttempt(cand.Index)
 				return nil, err
 			}
 			_ = y.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
@@ -189,7 +190,7 @@ func (y *You) doSearch(ctx context.Context, apiKey, keyHint string, body youSear
 	}
 	var parsed youSearchResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError(youProviderName, 0, 0, "decode search response: "+err.Error(), err)
+		return nil, NewResponseError(youProviderName, "decode search response: "+err.Error(), err)
 	}
 	results := make([]SearchResult, 0, len(parsed.Results.Web))
 	for _, item := range parsed.Results.Web {
@@ -244,7 +245,7 @@ func (y *You) postJSON(ctx context.Context, apiKey string, payload youSearchBody
 		return nil, NewTransportError(youProviderName, err)
 	}
 	if len(raw) > youMaxResponseBytes {
-		return nil, NewAPIError(youProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
+		return nil, NewAPIErrorWithPolicy(youProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(

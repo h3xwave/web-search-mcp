@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -103,6 +105,7 @@ type ProvidersConfig struct {
 	Jina                 JinaConfig      `yaml:"jina"`
 	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
 	SearXNG              SearXNGConfig   `yaml:"searxng"`
+	Yuanbao              YuanbaoConfig   `yaml:"yuanbao"`
 	Doubao               DoubaoConfig    `yaml:"doubao"`
 }
 
@@ -111,6 +114,15 @@ type DoubaoConfig struct {
 	APIKeys     []string `yaml:"api_keys"`
 	KeyStrategy string   `yaml:"key_strategy"`
 	BaseURL     string   `yaml:"base_url"`
+}
+
+type YuanbaoConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+	VersionID   string   `yaml:"version_id"`
+	Switch      string   `yaml:"switch"`
 }
 
 type SearXNGConfig struct {
@@ -221,7 +233,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "jina", "exa", "you", "searxng", "duck"},
+			SearchOrder:        []string{"keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -284,6 +296,7 @@ func Default() *Config {
 			Jina:      JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
 			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
+			Yuanbao:   YuanbaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.wsa.cloud.tencent.com", Switch: "open_summary"},
 			Doubao:    DoubaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://open.feedcoopapi.com/search_api/web_search"},
 		},
 	}
@@ -336,6 +349,21 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("DOUBAO_KEY_STRATEGY")); v != "" {
 		cfg.Providers.Doubao.KeyStrategy = v
+	}
+	if v := firstEnv("YUANBAO_API_KEYS", "YUANBAO_API_KEY"); v != "" {
+		cfg.Providers.Yuanbao.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_BASE_URL")); v != "" {
+		cfg.Providers.Yuanbao.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Yuanbao.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_VERSION_ID")); v != "" {
+		cfg.Providers.Yuanbao.VersionID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_SWITCH")); v != "" {
+		cfg.Providers.Yuanbao.Switch = v
 	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENABLED")); v != "" {
 		cfg.Providers.SearXNG.Enabled = parseBoolEnv(v)
@@ -529,6 +557,17 @@ func normalize(cfg *Config, configDir string) {
 		cfg.Providers.Doubao.BaseURL = "https://open.feedcoopapi.com/search_api/web_search"
 	}
 	cfg.Providers.Doubao.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Doubao.KeyStrategy)
+	cfg.Providers.Yuanbao.APIKeys = dedupeKeys(cfg.Providers.Yuanbao.APIKeys)
+	cfg.Providers.Yuanbao.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Yuanbao.BaseURL), "/")
+	if cfg.Providers.Yuanbao.BaseURL == "" {
+		cfg.Providers.Yuanbao.BaseURL = "https://api.wsa.cloud.tencent.com"
+	}
+	cfg.Providers.Yuanbao.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Yuanbao.KeyStrategy)
+	cfg.Providers.Yuanbao.VersionID = strings.ToLower(strings.TrimSpace(cfg.Providers.Yuanbao.VersionID))
+	cfg.Providers.Yuanbao.Switch = strings.ToLower(strings.TrimSpace(cfg.Providers.Yuanbao.Switch))
+	if cfg.Providers.Yuanbao.Switch == "" {
+		cfg.Providers.Yuanbao.Switch = "open_summary"
+	}
 	cfg.Providers.SearXNG.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.SearXNG.BaseURL), "/")
 	if cfg.Providers.SearXNG.BaseURL == "" {
 		cfg.Providers.SearXNG.BaseURL = "http://127.0.0.1:8888"
@@ -756,6 +795,9 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid server.transport %q (want stdio or http)", c.Server.Transport))
 	}
+	if c.Server.Transport == "http" && strings.TrimSpace(c.Server.BearerToken) == "" && !isLoopbackListenAddr(c.Server.Addr) {
+		errs = append(errs, fmt.Errorf("server.bearer_token is required when server.transport is %q and server.addr (%q) listens on a non-loopback address", c.Server.Transport, c.Server.Addr))
+	}
 	switch c.Routing.Policy {
 	case "adaptive", "ordered", "round_robin", "fastest", "cheapest":
 	default:
@@ -833,11 +875,21 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("invalid providers.searxng.base_url %q (want http:// or https:// URL)", c.Providers.SearXNG.BaseURL))
 		}
 	}
+	switch c.Providers.Yuanbao.VersionID {
+	case "", "general", "flagship":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.version_id %q (want empty, general, or flagship)", c.Providers.Yuanbao.VersionID))
+	}
+	switch c.Providers.Yuanbao.Switch {
+	case "open_summary", "close_summary":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.switch %q (want open_summary or close_summary)", c.Providers.Yuanbao.Switch))
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "searxng", "duck", "doubao":
+		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, searxng, or duck)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
@@ -864,6 +916,23 @@ func SplitCSV(raw string) []string {
 }
 
 // MaskKey returns a safe redacted preview of an API key for logs and status output.
+func isLoopbackListenAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = trimmed
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return host != ""
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func MaskKey(key string) string {
 	k := strings.TrimSpace(key)
 	if len(k) == 0 {
