@@ -232,9 +232,9 @@ func Default() *Config {
 				BaseURL:     "https://developer.zhihu.com",
 				SearchDB:    "all",
 			},
-			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
-			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
-			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Exa:     ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
+			You:     YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
+			Duck:    DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
 			SearXNG: SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 		},
 	}
@@ -437,7 +437,6 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.SearXNG.SafeSearch < 0 || cfg.Providers.SearXNG.SafeSearch > 2 {
 		cfg.Providers.SearXNG.SafeSearch = 1
 	}
-
 
 	cfg.Server.Transport = strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
 	if cfg.Server.Transport == "" {
