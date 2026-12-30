@@ -314,6 +314,10 @@ func TestWebFetchBatchEndToEnd(t *testing.T) {
 				"https://example.com/fail",
 				"https://example.com/long2",
 			},
+			"provider": "keenable",
+			"prompt": "focus",
+			"extract_depth": "advanced",
+			"max_age_hours": 1.0,
 			"max_chars": 120,
 		},
 	})
@@ -329,6 +333,8 @@ func TestWebFetchBatchEndToEnd(t *testing.T) {
 		"### [3/4] https://example.com/fail (FAILED)",
 		"403 blocked",
 		"offset=56",
+		"prompt=\"focus\"",
+		"extract_depth=\"advanced\"",
 	} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("batch output missing %q:\n%s", want, txt)
@@ -340,9 +346,13 @@ func TestWebFetchBatchEndToEnd(t *testing.T) {
 	followUp, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "web_fetch",
 		Arguments: map[string]any{
-			"url":       "https://example.com/long1",
-			"offset":    56,
-			"max_chars": 200,
+			"url":           "https://example.com/long1",
+			"provider":      "keenable",
+			"prompt":        "focus",
+			"extract_depth": "advanced",
+			"max_age_hours": 1.0,
+			"offset":        56,
+			"max_chars":     200,
 		},
 	})
 	if err != nil || followUp.IsError {
@@ -363,6 +373,11 @@ func TestWebFetchBatchEndToEnd(t *testing.T) {
 			name: "missing_url_and_urls",
 			args: map[string]any{},
 			want: "url or urls is required",
+		},
+		{
+			name: "url_and_urls_conflict",
+			args: map[string]any{"url": "https://example.com/a", "urls": []string{"https://example.com/b"}},
+			want: "provide either url or urls, not both",
 		},
 		{
 			name: "too_many_urls",
