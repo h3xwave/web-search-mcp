@@ -111,7 +111,7 @@ func TestSafeClientRedirectGuardRevalidatesTarget(t *testing.T) {
 	}
 }
 
-func TestSafeClientProxyModeBlocksPrivateDomainAndAllowsFakeIP(t *testing.T) {
+func TestSafeClientProxyModeBlocksPrivateDomainAndFakeIP(t *testing.T) {
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("proxied-ok"))
@@ -141,14 +141,10 @@ func TestSafeClientProxyModeBlocksPrivateDomainAndAllowsFakeIP(t *testing.T) {
 		}
 	}
 
-	// Clash Fake-IP domain (198.18.0.0/15) under proxy mode is allowed to reach the proxy.
-	resp, err := client.Get("http://fakeip.example.com/page")
-	if err != nil {
-		t.Fatalf("expected Clash Fake-IP domain to succeed through proxy: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from proxy, got %d", resp.StatusCode)
+	// Clash Fake-IP domain (198.18.0.0/15) is blocked by default because the proxy may resolve it differently.
+	if resp, err := client.Get("http://fakeip.example.com/page"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected Fake-IP domain to be blocked by default")
 	}
 }
 

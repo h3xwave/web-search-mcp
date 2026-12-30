@@ -266,6 +266,7 @@ func (f *Firecrawl) doSearch(ctx context.Context, apiKey, keyHint string, body f
 			PublishedAt: published, Sources: []string{firecrawlProviderName},
 		})
 	}
+	results = filterResultsByDomains(results, body.IncludeDomains, body.ExcludeDomains)
 	return &SearchResponse{
 		Provider: firecrawlProviderName, KeyHint: keyHint, Query: strings.TrimSpace(body.Query),
 		Results: results, Elapsed: time.Since(start),

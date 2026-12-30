@@ -120,3 +120,22 @@ func TestParseJinaSearchNumberedFields(t *testing.T) {
 		t.Fatalf("unexpected second result: %+v", got[1])
 	}
 }
+
+func TestJinaEmptySearchIsSuccessfulAndEmptyReaderJSONFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/search" {
+			_, _ = w.Write([]byte("no results"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"content": ""}})
+	}))
+	defer srv.Close()
+	j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+	got, err := j.Search(context.Background(), SearchRequest{Query: "missing"})
+	if err != nil || got == nil || len(got.Results) != 0 {
+		t.Fatalf("empty Jina search = %+v, err=%v", got, err)
+	}
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com"}); err == nil {
+		t.Fatal("expected empty Jina Reader JSON to fail")
+	}
+}

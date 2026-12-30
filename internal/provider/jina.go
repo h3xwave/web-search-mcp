@@ -113,9 +113,6 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 		return nil, err
 	}
 	results := parseJinaSearchText(string(raw), count)
-	if len(results) == 0 {
-		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina returned no parseable search results")
-	}
 	return &SearchResponse{
 		Provider: jinaProviderName,
 		KeyHint:  config.MaskKey(j.cfg.APIKey),
@@ -168,7 +165,10 @@ func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, err
 	var parsed jinaReaderResponse
 	content := string(raw)
 	title := ""
-	if err := json.Unmarshal(raw, &parsed); err == nil && strings.TrimSpace(parsed.Data.Content) != "" {
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		if strings.TrimSpace(parsed.Data.Content) == "" {
+			return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina Reader returned empty content")
+		}
 		content = parsed.Data.Content
 		title = strings.TrimSpace(parsed.Data.Title)
 		if parsed.Data.URL != "" {

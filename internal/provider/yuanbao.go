@@ -136,7 +136,7 @@ func (y *Yuanbao) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	}
 	body.Freshness = yuanbaoFreshness(req)
 	return runKeyedPool(ctx, y.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
-		resp, err := y.doSearch(ctx, cand.Key, cand.Masked, body, resultLimit)
+		resp, err := y.doSearch(ctx, cand.Key, cand.Masked, body, resultLimit, allowedDomains, blockedDomains)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -195,7 +195,7 @@ func yuanbaoErrorPolicy(code string) (ErrorScope, bool, int) {
 	}
 }
 
-func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yuanbaoSearchBody, resultLimit int) (*SearchResponse, error) {
+func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yuanbaoSearchBody, resultLimit int, allowedDomains, blockedDomains []string) (*SearchResponse, error) {
 	start := time.Now()
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -260,7 +260,7 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		}
 	}
 	if len(pages) == 0 {
-		return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Yuanbao response contained no pages", nil)
+		return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: []SearchResult{}, Elapsed: time.Since(start)}, nil
 	}
 	results := make([]SearchResult, 0, len(pages))
 	for _, rawPage := range pages {
@@ -283,8 +283,6 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			break
 		}
 	}
-	if len(pages) > 0 && len(results) == 0 {
-		return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Yuanbao response contained no valid pages", nil)
-	}
+	results = filterResultsByDomains(results, allowedDomains, blockedDomains)
 	return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
 }

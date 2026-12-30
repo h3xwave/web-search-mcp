@@ -168,7 +168,7 @@ providers:
     api_keys: []
     key_strategy: smart         # smart | least_used | round_robin | ordered
     base_url: https://api.exa.ai
-    search_type: auto           # auto | neural | keyword | fast
+    search_type: auto           # auto | lite | deep-lite | deep | instant | fast | deep-reasoning
 
   you:
     enabled: true

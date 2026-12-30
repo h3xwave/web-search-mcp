@@ -243,15 +243,11 @@ type safeFetchRoundTripper struct {
 
 func (rt *safeFetchRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !rt.allowPrivate {
-		viaProxy := false
-		if rt.proxyFn != nil {
-			if pu, err := rt.proxyFn(req); err == nil && pu != nil {
-				viaProxy = true
-			}
-		}
 		// Always validate the target URL and resolve domain names via DNS before dialing,
 		// including when routing through a proxy (where DialContext sees only the proxy address).
-		if _, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), false, true, viaProxy, rt.lookup); err != nil {
+		// A proxy may resolve the hostname differently from the local resolver. Do not
+		// treat Clash Fake-IP ranges as trusted; private-address access must be explicit.
+		if _, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), false, true, false, rt.lookup); err != nil {
 			return nil, err
 		}
 	}
@@ -351,13 +347,7 @@ func newSafeFetchClientWithLookup(
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
-			viaProxy := false
-			if proxyFn != nil {
-				if pu, err := proxyFn(req); err == nil && pu != nil {
-					viaProxy = true
-				}
-			}
-			_, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), allowPrivate, true, viaProxy, lookup)
+			_, _, err := validateTargetURLWithLookup(req.Context(), req.URL.String(), allowPrivate, true, false, lookup)
 			return err
 		},
 	}
