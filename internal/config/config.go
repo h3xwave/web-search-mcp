@@ -154,10 +154,10 @@ type DuckConfig struct {
 }
 
 type JinaConfig struct {
-	Enabled         bool   `yaml:"enabled"`
-	APIKey          string `yaml:"api_key"`
-	SearchBaseURL   string `yaml:"search_base_url"`
-	ReaderBaseURL   string `yaml:"reader_base_url"`
+	Enabled       bool   `yaml:"enabled"`
+	APIKey        string `yaml:"api_key"`
+	SearchBaseURL string `yaml:"search_base_url"`
+	ReaderBaseURL string `yaml:"reader_base_url"`
 }
 
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
