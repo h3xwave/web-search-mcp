@@ -52,6 +52,9 @@ type Candidate struct {
 }
 
 // KeyStatus is a strictly redacted health & quota snapshot for observability.
+// BeijingLocation is fixed UTC+8 for domestic provider calendar-month quota resets.
+var BeijingLocation = time.FixedZone("CST", 8*3600)
+
 type KeyStatus struct {
 	Index               int     `json:"index"`
 	Masked              string  `json:"masked"`
@@ -62,6 +65,8 @@ type KeyStatus struct {
 	Successes           int64   `json:"successes"`
 	Failures            int64   `json:"failures"`
 	LocalCallsMonth     int64   `json:"local_calls_month,omitempty"`
+	MonthlyLimit        int64   `json:"monthly_limit,omitempty"`
+	MonthlyRemaining    *int64  `json:"monthly_remaining,omitempty"`
 	QuotaUsed           int64   `json:"quota_used,omitempty"`
 	QuotaLimit          int64   `json:"quota_limit,omitempty"`
 	QuotaRemaining      int64   `json:"quota_remaining,omitempty"`
@@ -116,15 +121,17 @@ type slot struct {
 // Pool manages multi-key selection, quota-aware balancing, exponential-backoff cooldowns,
 // half-open single-flight recovery probes, and non-secret state persistence.
 type Pool struct {
-	mu          sync.Mutex
-	provider    string
-	strategy    string
-	maxCooldown time.Duration
-	slots       []slot
-	cursor      int
-	pickSeq     uint64
-	now         func() time.Time
-	onChange    func()
+	mu           sync.Mutex
+	provider     string
+	strategy     string
+	maxCooldown  time.Duration
+	monthlyLimit int64
+	monthLoc     *time.Location
+	slots        []slot
+	cursor       int
+	pickSeq      uint64
+	now          func() time.Time
+	onChange     func()
 }
 
 // New creates a Pool from API keys with default 60m cooldown ceiling.
@@ -167,6 +174,44 @@ func NewWithOptions(provider string, keys []string, strategy string, maxCooldown
 		maxCooldown: maxCooldown,
 		slots:       slots,
 		now:         now,
+	}
+}
+
+// ConfigureMonthlyLimit sets an optional per-key local monthly call cap and
+// calendar-month timezone (defaults to UTC when loc is nil; limit <= 0 disables capping).
+func (p *Pool) ConfigureMonthlyLimit(limit int64, loc *time.Location) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if limit < 0 {
+		limit = 0
+	}
+	p.monthlyLimit = limit
+	if loc != nil {
+		p.monthLoc = loc
+	}
+	curMonth := p.monthKeyFor(p.now())
+	for i := range p.slots {
+		if p.slots[i].localCallsMonth == 0 {
+			p.slots[i].monthKey = curMonth
+		}
+	}
+}
+
+func (p *Pool) monthKeyFor(t time.Time) string {
+	loc := p.monthLoc
+	if loc == nil {
+		loc = time.UTC
+	}
+	return t.In(loc).Format("2006-01")
+}
+
+func (p *Pool) rolloverMonthLocked(now time.Time) {
+	curMonth := p.monthKeyFor(now)
+	for i := range p.slots {
+		if p.slots[i].monthKey != curMonth {
+			p.slots[i].monthKey = curMonth
+			p.slots[i].localCallsMonth = 0
+		}
 	}
 }
 
@@ -226,17 +271,18 @@ func (p *Pool) Headroom() (healthy int, total int, quotaRatio float64) {
 		return 0, 0, 0
 	}
 	now := p.now()
+	p.rolloverMonthLocked(now)
 	var sumRatio float64
 	for i := range p.slots {
 		s := &p.slots[i]
-		if isExhausted(s, now) {
+		if p.isExhaustedLocked(s, now) {
 			continue
 		}
 		if !s.coolingUntil.IsZero() && now.Before(s.coolingUntil) {
 			continue
 		}
 		healthy++
-		sumRatio += slotQuotaHeadroom(s, now)
+		sumRatio += p.slotQuotaHeadroomLocked(s, now)
 	}
 	if healthy == 0 {
 		return 0, total, 0
@@ -258,12 +304,8 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 	}
 
 	now := p.now()
-	curMonth := now.UTC().Format("2006-01")
+	p.rolloverMonthLocked(now)
 	for i := range p.slots {
-		if p.slots[i].monthKey != curMonth {
-			p.slots[i].monthKey = curMonth
-			p.slots[i].localCallsMonth = 0
-		}
 		// Expire stale probe leases so a crashed/canceled caller never locks a slot.
 		if p.slots[i].probeInFlight && !p.slots[i].probeExpiresAt.IsZero() && !now.Before(p.slots[i].probeExpiresAt) {
 			p.slots[i].probeInFlight = false
@@ -284,7 +326,7 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	for i := 0; i < n; i++ {
 		s := &p.slots[i]
-		if isExhausted(s, now) {
+		if p.isExhaustedLocked(s, now) {
 			exhaustedCount++
 			continue
 		}
@@ -359,7 +401,7 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 				return !available[i].halfOpen
 			}
 			si, sj := &p.slots[available[i].idx], &p.slots[available[j].idx]
-			hi, hj := slotQuotaHeadroom(si, now), slotQuotaHeadroom(sj, now)
+			hi, hj := p.slotQuotaHeadroomLocked(si, now), p.slotQuotaHeadroomLocked(sj, now)
 			if math.Abs(hi-hj) > 1e-6 {
 				return hi > hj
 			}
@@ -437,6 +479,7 @@ func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
 		p.mu.Unlock()
 		return
 	}
+	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
 	s.successes++
 	s.localCallsMonth++
@@ -504,6 +547,7 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 		p.mu.Unlock()
 		return
 	}
+	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
 	if q.QuotaReset {
 		s.quotaKnown = false
@@ -539,6 +583,7 @@ func (p *Pool) Snapshot() []KeyStatus {
 	defer p.mu.Unlock()
 
 	now := p.now()
+	p.rolloverMonthLocked(now)
 	out := make([]KeyStatus, len(p.slots))
 	for i := range p.slots {
 		s := &p.slots[i]
@@ -560,6 +605,14 @@ func (p *Pool) Snapshot() []KeyStatus {
 			Plan:                s.plan,
 			LastError:           s.lastError,
 		}
+		if p.monthlyLimit > 0 {
+			st.MonthlyLimit = p.monthlyLimit
+			rem := p.monthlyLimit - s.localCallsMonth
+			if rem < 0 {
+				rem = 0
+			}
+			st.MonthlyRemaining = &rem
+		}
 		if s.quotaKnown && s.quotaLimit > 0 {
 			rem := s.quotaLimit - s.quotaUsed
 			if rem < 0 {
@@ -571,7 +624,7 @@ func (p *Pool) Snapshot() []KeyStatus {
 			st.QuotaSyncedAt = s.quotaSyncedAt.UTC().Format(time.RFC3339)
 		}
 		switch {
-		case isExhausted(s, now):
+		case p.isExhaustedLocked(s, now):
 			st.State = "exhausted"
 		case !s.coolingUntil.IsZero() && now.Before(s.coolingUntil):
 			st.State = "cooling"
@@ -623,7 +676,7 @@ func (p *Pool) ImportState(saved map[string]state.KeySnapshot) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	curMonth := p.now().UTC().Format("2006-01")
+	curMonth := p.monthKeyFor(p.now())
 	for i := range p.slots {
 		s := &p.slots[i]
 		snap, ok := saved[s.hash]
@@ -659,7 +712,7 @@ func isQuotaStale(s *slot, now time.Time) bool {
 
 func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool, now time.Time) float64 {
 	// 1. Quota / usage headroom (55%): heavily favors keys with abundant remaining credits.
-	quotaScore := slotQuotaHeadroom(s, now)
+	quotaScore := p.slotQuotaHeadroomLocked(s, now)
 
 	// 2. Latency score (25%): 0..1 where lower EMA latency scores higher (neutral 0.7 if unseen).
 	latencyScore := 0.7
@@ -680,6 +733,14 @@ func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool, now time.Time) float64 {
 }
 
 func slotQuotaHeadroom(s *slot, now time.Time) float64 {
+	return slotQuotaHeadroomWithLimit(s, now, 0)
+}
+
+func (p *Pool) slotQuotaHeadroomLocked(s *slot, now time.Time) float64 {
+	return slotQuotaHeadroomWithLimit(s, now, p.monthlyLimit)
+}
+
+func slotQuotaHeadroomWithLimit(s *slot, now time.Time, monthlyLimit int64) float64 {
 	if !isQuotaStale(s, now) {
 		if s.quotaKnown {
 			if s.quotaLimit <= 0 {
@@ -702,11 +763,24 @@ func slotQuotaHeadroom(s *slot, now time.Time) float64 {
 			return s.balanceUSD / (s.balanceUSD + 2.0)
 		}
 	}
+	if monthlyLimit > 0 {
+		rem := float64(monthlyLimit-s.localCallsMonth) / float64(monthlyLimit)
+		if rem < 0 {
+			return 0
+		}
+		if rem > 1 {
+			return 1
+		}
+		return rem
+	}
 	// When no fresh live quota has been synced yet, prefer keys with fewer local calls this month.
 	return 1.0 / (1.0 + float64(s.localCallsMonth)/50.0)
 }
 
-func isExhausted(s *slot, now time.Time) bool {
+func (p *Pool) isExhaustedLocked(s *slot, now time.Time) bool {
+	if p.monthlyLimit > 0 && s.localCallsMonth >= p.monthlyLimit {
+		return true
+	}
 	if isQuotaStale(s, now) {
 		return false
 	}

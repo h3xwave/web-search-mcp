@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,7 @@ type RoutingConfig struct {
 	SearchOrder        []string             `yaml:"search_order"`
 	ImageSearchOrder   []string             `yaml:"image_search_order"`
 	FetchOrder         []string             `yaml:"fetch_order"`
+	ChineseWeights     map[string]int       `yaml:"chinese_weights"`
 	Policy             string               `yaml:"policy"`
 	SearchStrategy     string               `yaml:"search_strategy"`
 	AdaptiveHedge      bool                 `yaml:"adaptive_hedge"`
@@ -111,19 +113,21 @@ type ProvidersConfig struct {
 }
 
 type DoubaoConfig struct {
-	Enabled     bool     `yaml:"enabled"`
-	APIKeys     []string `yaml:"api_keys"`
-	KeyStrategy string   `yaml:"key_strategy"`
-	BaseURL     string   `yaml:"base_url"`
+	Enabled      bool     `yaml:"enabled"`
+	APIKeys      []string `yaml:"api_keys"`
+	KeyStrategy  string   `yaml:"key_strategy"`
+	BaseURL      string   `yaml:"base_url"`
+	MonthlyLimit int64    `yaml:"monthly_limit"`
 }
 
 type YuanbaoConfig struct {
-	Enabled     bool     `yaml:"enabled"`
-	APIKeys     []string `yaml:"api_keys"`
-	KeyStrategy string   `yaml:"key_strategy"`
-	BaseURL     string   `yaml:"base_url"`
-	VersionID   string   `yaml:"version_id"`
-	Switch      string   `yaml:"switch"`
+	Enabled      bool     `yaml:"enabled"`
+	APIKeys      []string `yaml:"api_keys"`
+	KeyStrategy  string   `yaml:"key_strategy"`
+	BaseURL      string   `yaml:"base_url"`
+	VersionID    string   `yaml:"version_id"`
+	Switch       string   `yaml:"switch"`
+	MonthlyLimit int64    `yaml:"monthly_limit"`
 }
 
 type SearXNGConfig struct {
@@ -364,6 +368,11 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("DOUBAO_KEY_STRATEGY")); v != "" {
 		cfg.Providers.Doubao.KeyStrategy = v
 	}
+	if v := strings.TrimSpace(os.Getenv("DOUBAO_MONTHLY_LIMIT")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			cfg.Providers.Doubao.MonthlyLimit = n
+		}
+	}
 	if v := firstEnv("YUANBAO_API_KEYS", "YUANBAO_API_KEY"); v != "" {
 		cfg.Providers.Yuanbao.APIKeys = SplitKeys(v)
 	}
@@ -378,6 +387,11 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("YUANBAO_SWITCH")); v != "" {
 		cfg.Providers.Yuanbao.Switch = v
+	}
+	if v := strings.TrimSpace(os.Getenv("YUANBAO_MONTHLY_LIMIT")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			cfg.Providers.Yuanbao.MonthlyLimit = n
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENABLED")); v != "" {
 		cfg.Providers.SearXNG.Enabled = parseBoolEnv(v)
@@ -630,6 +644,21 @@ func normalize(cfg *Config, configDir string) {
 	}
 
 	cfg.Routing.Policy = strings.ToLower(strings.TrimSpace(cfg.Routing.Policy))
+	if len(cfg.Routing.ChineseWeights) > 0 {
+		norm := make(map[string]int, len(cfg.Routing.ChineseWeights))
+		for k, w := range cfg.Routing.ChineseWeights {
+			name := strings.ToLower(strings.TrimSpace(k))
+			if name == "" {
+				continue
+			}
+			norm[name] = w
+		}
+		if len(norm) == 0 {
+			cfg.Routing.ChineseWeights = nil
+		} else {
+			cfg.Routing.ChineseWeights = norm
+		}
+	}
 	if cfg.Routing.Policy == "" {
 		cfg.Routing.Policy = "adaptive"
 	}
@@ -909,11 +938,34 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.switch %q (want open_summary or close_summary)", c.Providers.Yuanbao.Switch))
 	}
+	if c.Providers.Doubao.MonthlyLimit < 0 {
+		errs = append(errs, fmt.Errorf("invalid providers.doubao.monthly_limit %d (want >= 0)", c.Providers.Doubao.MonthlyLimit))
+	}
+	if c.Providers.Yuanbao.MonthlyLimit < 0 {
+		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.monthly_limit %d (want >= 0)", c.Providers.Yuanbao.MonthlyLimit))
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
 		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
 		default:
 			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
+		}
+	}
+	if len(c.Routing.ChineseWeights) > 0 {
+		names := make([]string, 0, len(c.Routing.ChineseWeights))
+		for p := range c.Routing.ChineseWeights {
+			names = append(names, p)
+		}
+		sort.Strings(names)
+		for _, p := range names {
+			switch p {
+			case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
+			default:
+				errs = append(errs, fmt.Errorf("unknown search provider in routing.chinese_weights: %q", p))
+			}
+			if w := c.Routing.ChineseWeights[p]; w <= 0 {
+				errs = append(errs, fmt.Errorf("invalid routing.chinese_weights[%q] = %d (want > 0)", p, w))
+			}
 		}
 	}
 	for _, p := range c.Routing.ImageSearchOrder {

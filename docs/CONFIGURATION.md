@@ -66,6 +66,7 @@ providers:
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
+- `chinese_weights`：可选中文通用查询权重分流表（如 `yuanbao: 50`、`zhihu_global: 50`）。启用后对中文通用查询按平滑加权轮询（SWRR）置顶首选并保留其余健康权重源作为次选兜底，自动跳过熔断或月限额耗尽的源；不覆盖显式 `provider`、海外域名锁、代码文档/学术查询以及决策模型选中的 `zhihu` 站内社区查询。
 - `decision_router`：可选外置三层决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）、`protocol: gemini`（`POST /v1beta/decisions`，如 `gemini-decision-1`，直连 `generativelanguage.googleapis.com` 时自动使用 `x-goog-api-key`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持可选跨协议 `fallback` 备选模型、主模型连续故障冷却（`primary_failure_threshold` / `primary_cooldown`，带单飞半开恢复；不把调用方取消或 400/422 计为主故障）、回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。**注意**：开启后，未命中缓存且未显式指定 `provider`/`site:` 的查询文本会发送至配置的 `base_url`（不携带搜索引擎 API Key），可能触发 `fused` 策略、补全隐含 `time_range` 或改写查询词（经长度、控制字符与过滤符校验，不破坏原有过滤条件），并产生对应模型调用的额外延迟与费用；保持默认关闭即可完全避免。`providers_status` 输出的 `base_url` / `fallback_base_url` 会自动剥离 userinfo 与 query 凭据。
 
 ### fetch
@@ -108,8 +109,8 @@ providers:
 
 ### Jina / Yuanbao / Doubao / Exa / You.com / SearXNG / DuckDuckGo
 
-- `doubao` 使用火山引擎**豆包搜索 Custom 版**（`POST https://open.feedcoopapi.com/search_api/web_search`，`Authorization: Bearer <DOUBAO_API_KEY>`；需在豆包搜索控制台生成 API Key，非火山方舟 Ark Key）。支持 `count`（1–50，默认 10）、`allowed_domains`（最多 20 个）、`blocked_domains`（最多 5 个）与 `time_range`/`recency_days`；查询上限 100 个 Unicode 字符，摘要优先取 `Summary → Snippet → Content`。
-- `yuanbao` 使用腾讯云元宝搜索 **APIKEY 接入模式**（`POST https://api.wsa.cloud.tencent.com/SearchPro`，`Authorization: Bearer <YUANBAO_API_KEY>`，非 TC3 AK/SK）。支持 `version_id`（`""` / `general` / `flagship`）与 `switch`（`open_summary` / `close_summary`）；上游 `Cnt` 仅支持 10/20/30/40/50 档位（本地自动按 `count` 二次截断），`Freshness` 自动限制在官方 `d1–d30` / `m1–m12` / `y1–y5` 范围内，默认不拉取整篇正文（仅返回摘要/截断正文）；单次最多 20 个域名，不支持同时设置 `allowed_domains` 与 `blocked_domains`。
+- `doubao` 使用火山引擎**豆包搜索 Custom 版**（`POST https://open.feedcoopapi.com/search_api/web_search`，`Authorization: Bearer <DOUBAO_API_KEY>`；需在豆包搜索控制台生成 API Key，非火山方舟 Ark Key）。支持 `count`（1–50，默认 10）、`allowed_domains`（最多 20 个）、`blocked_domains`（最多 5 个）与 `time_range`/`recency_days`；查询上限 100 个 Unicode 字符，摘要优先取 `Summary → Snippet → Content`。支持可选 `monthly_limit`（每把 Key 按北京时间自然月计数的本地硬限额，`0` 不限制；搜索与搜图共用，超限自动标记 `exhausted` 并 failover）。
+- `yuanbao` 使用腾讯云元宝搜索 **APIKEY 接入模式**（`POST https://api.wsa.cloud.tencent.com/SearchPro`，`Authorization: Bearer <YUANBAO_API_KEY>`，非 TC3 AK/SK）。支持 `version_id`（`""` / `general` / `flagship`）与 `switch`（`open_summary` / `close_summary`）；上游 `Cnt` 仅支持 10/20/30/40/50 档位（本地自动按 `count` 二次截断），`Freshness` 自动限制在官方 `d1–d30` / `m1–m12` / `y1–y5` 范围内，默认不拉取整篇正文（仅返回摘要/截断正文）；单次最多 20 个域名，不支持同时设置 `allowed_domains` 与 `blocked_domains`。支持可选 `monthly_limit`（每把 Key 按北京时间自然月计数的本地硬限额，`0` 不限制）。
 - `jina` 使用 Jina Search 和 Reader API；Search 与 Reader 均需配置 `JINA_API_KEY` / `JINA_API_KEYS`（支持 `providers.jina.api_keys` 多 Key 轮询池，并兼容旧单字段 `api_key`），Reader 适合 JS/PDF/清洁 Markdown。`exa`、`you` 需要 API Key；`duck` 使用无需 Key 的非官方 HTML 搜索接口。
 - `searxng` 面向自建 SearXNG 实例，默认 `enabled: false`（需在配置文件设 `enabled: true` 或设环境变量 `SEARXNG_ENABLED=true`）。**前置条件**：必须在 SearXNG 的 `settings.yml` 中把 `json` 加入 `search.formats`，否则 `/search?format=json` 会返回 HTTP 403。`engines` 保留原始大小写；`web_search` 仅拉取第 1 页并在上游发送 `site:`/`-site:` 及本地兜底过滤。
 
@@ -169,9 +170,11 @@ YUANBAO_BASE_URL
 YUANBAO_KEY_STRATEGY
 YUANBAO_VERSION_ID
 YUANBAO_SWITCH
+YUANBAO_MONTHLY_LIMIT
 DOUBAO_API_KEY / DOUBAO_API_KEYS
 DOUBAO_BASE_URL
 DOUBAO_KEY_STRATEGY
+DOUBAO_MONTHLY_LIMIT
 ```
 
 多个 Key 可以使用逗号、换行或分号分隔。
