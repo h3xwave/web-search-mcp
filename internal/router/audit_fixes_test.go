@@ -297,7 +297,6 @@ func TestStatusRedactsProxyAndDecisionURLCredentials(t *testing.T) {
 	}
 }
 
-
 func TestFinishFlightDoesNotForgetNormalCompletion(t *testing.T) {
 	cfg := config.Default()
 	r := NewWithProviders(cfg, nil, nil)
