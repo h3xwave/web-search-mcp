@@ -364,6 +364,13 @@ func (d *DecisionRouter) Decide(
 		err = errors.New(reason)
 	}
 
+	// A caller cancellation or outer deadline is not a primary outage. Do not
+	// mutate the shared cooldown state for unrelated future requests.
+	if ctx.Err() != nil {
+		baseTrace.ElapsedMs = elapsedMs
+		baseTrace.Fallback = ctx.Err().Error()
+		return nil, baseTrace
+	}
 	d.recordPrimaryFailure(d.now())
 	redactedErr := provider.RedactAttemptError(err)
 
