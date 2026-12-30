@@ -119,8 +119,8 @@ type firecrawlSearchItem struct {
 	PublishedDate string `json:"publishedDate"`
 	Metadata      struct {
 		Title         firecrawlText `json:"title"`
-		SourceURL     string `json:"sourceURL"`
-		PublishedTime string `json:"publishedTime"`
+		SourceURL     string        `json:"sourceURL"`
+		PublishedTime string        `json:"publishedTime"`
 	} `json:"metadata"`
 }
 
@@ -144,8 +144,8 @@ type firecrawlScrapeData struct {
 	Markdown string `json:"markdown"`
 	Metadata struct {
 		Title     firecrawlText `json:"title"`
-		SourceURL string `json:"sourceURL"`
-		URL       string `json:"url"`
+		SourceURL string        `json:"sourceURL"`
+		URL       string        `json:"url"`
 	} `json:"metadata"`
 }
 
