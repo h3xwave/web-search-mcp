@@ -143,9 +143,11 @@ type firecrawlScrapeBody struct {
 type firecrawlScrapeData struct {
 	Markdown string `json:"markdown"`
 	Metadata struct {
-		Title     firecrawlText `json:"title"`
-		SourceURL string        `json:"sourceURL"`
-		URL       string        `json:"url"`
+		Title      firecrawlText `json:"title"`
+		SourceURL  string        `json:"sourceURL"`
+		URL        string        `json:"url"`
+		StatusCode int           `json:"statusCode"`
+		Error      string        `json:"error"`
 	} `json:"metadata"`
 }
 
@@ -239,7 +241,7 @@ func (f *Firecrawl) doSearch(ctx context.Context, apiKey, keyHint string, body f
 		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "decode search response: "+err.Error(), err)
 	}
 	if !envelope.Success {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, errorMessage(envelope.Error, "search response was not successful"))
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, errorMessage(envelope.Error, "search response was not successful"), nil)
 	}
 	items, err := parseFirecrawlSearchData(envelope.Data)
 	if err != nil {
@@ -339,13 +341,17 @@ func (f *Firecrawl) doFetch(ctx context.Context, apiKey, keyHint string, body fi
 	if !parsed.Success {
 		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, errorMessage(parsed.Error, "scrape response was not successful"), nil)
 	}
+	if code := parsed.Data.Metadata.StatusCode; code >= 400 {
+		msg := errorMessage(parsed.Data.Metadata.Error, "target page returned HTTP "+http.StatusText(code))
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeTarget, false, code, 0, msg, nil)
+	}
 	content := strings.TrimSpace(parsed.Data.Markdown)
 	if content == "" {
 		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "scrape response has empty markdown", nil)
 	}
-	urlValue := strings.TrimSpace(parsed.Data.Metadata.SourceURL)
+	urlValue := strings.TrimSpace(parsed.Data.Metadata.URL)
 	if urlValue == "" {
-		urlValue = strings.TrimSpace(parsed.Data.Metadata.URL)
+		urlValue = strings.TrimSpace(parsed.Data.Metadata.SourceURL)
 	}
 	if urlValue == "" {
 		urlValue = fallbackURL
@@ -384,13 +390,27 @@ func (f *Firecrawl) postJSON(ctx context.Context, path, apiKey string, payload a
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := extractErrorMessage(raw, resp.Status)
+		if resp.StatusCode == http.StatusForbidden && firecrawlErrorCode(raw) == "UNSUPPORTED_SITE" {
+			return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeTarget, false, resp.StatusCode, 0, msg, nil)
+		}
 		return nil, NewAPIError(
 			firecrawlProviderName, resp.StatusCode,
 			keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
-			extractErrorMessage(raw, resp.Status),
+			msg,
 		)
 	}
 	return raw, nil
+}
+
+func firecrawlErrorCode(raw []byte) string {
+	var body struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.Code)
 }
 
 func errorMessage(value, fallback string) string {

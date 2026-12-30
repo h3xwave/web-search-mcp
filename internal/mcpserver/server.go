@@ -59,7 +59,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), exa, you, duck, or firecrawl"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, zhihu (Zhihu site search), zhihu_global (Zhihu web-wide search), jina, exa, you, or duck"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -81,10 +81,11 @@ type imageSearchInput struct {
 }
 
 type webFetchInput struct {
-	URL          string   `json:"url" jsonschema:"Public http or https URL to fetch"`
-	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000)"`
-	Offset       int      `json:"offset,omitempty" jsonschema:"Character offset to continue reading a previously truncated page"`
-	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, or local"`
+	URL          string   `json:"url,omitempty" jsonschema:"Single public http or https URL to fetch (provide url or urls)"`
+	URLs         []string `json:"urls,omitempty" jsonschema:"Batch of public http or https URLs to fetch concurrently (max 5; provide url or urls; offset is only for single-URL mode)"`
+	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000; in batch mode this is the total budget distributed across succeeded pages)"`
+	Offset       int      `json:"offset,omitempty" jsonschema:"Character offset to continue reading a previously truncated page (single-URL mode only)"`
+	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, jina, or local"`
 	Prompt       string   `json:"prompt,omitempty" jsonschema:"Optional extraction prompt (Keenable prompt extraction or Tavily focused chunk reranking)"`
 	ExtractDepth string   `json:"extract_depth,omitempty" jsonschema:"Optional Tavily extract depth: basic or advanced"`
 	MaxAgeHours  *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read; -1 index only; 0..720)"`
@@ -96,7 +97,7 @@ type webReadInput struct {
 	Section     string   `json:"section,omitempty" jsonschema:"Specific section ID from an earlier outline (e.g. s2) to read in full"`
 	ContentID   string   `json:"content_id,omitempty" jsonschema:"8-char content_id returned by an earlier outline call to detect live page changes"`
 	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Character budget for returned passages (default 6000)"`
-	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, or local"`
+	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, jina, or local"`
 	MaxAgeHours *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read)"`
 }
 
@@ -144,7 +145,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_fetch",
-		Description: "Fetch and extract a web page as clean Markdown using adaptive Keenable / Tavily / Firecrawl Scrape routing with automatic failover to local Readability. Supports offset pagination backed by an in-memory cache.",
+		Description: "Fetch and extract one URL (url) or up to 5 URLs concurrently (urls) as clean Markdown using adaptive Keenable / Tavily / Firecrawl / Jina routing with automatic failover to local Readability. Supports offset pagination in single-URL mode and shared character-budget water-filling in batch mode, backed by an in-memory cache.",
 		Annotations: readOnlyOpen,
 	}, s.handleWebFetch)
 
@@ -275,6 +276,17 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
+	if strings.TrimSpace(in.URL) != "" && len(in.URLs) > 0 {
+		return errorResult("provide either url or urls, not both"), nil, nil
+	}
+	urls := normalizeFetchURLs(in.URL, in.URLs)
+	if len(urls) == 0 {
+		return errorResult("url or urls is required"), nil, nil
+	}
+	if len(urls) > router.MaxBatchFetchURLs {
+		return errorResult(fmt.Sprintf("too many URLs: batch web_fetch accepts at most %d unique URLs (got %d)", router.MaxBatchFetchURLs, len(urls))), nil, nil
+	}
+
 	maxChars := in.MaxChars
 	if maxChars <= 0 {
 		maxChars = s.cfg.Fetch.DefaultMaxChars
@@ -287,20 +299,48 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 		offset = 0
 	}
 
-	resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
-		RequestID:    id,
-		URL:          in.URL,
-		Provider:     in.Provider,
-		Prompt:       in.Prompt,
-		ExtractDepth: in.ExtractDepth,
-		MaxAgeHours:  in.MaxAgeHours,
-		MaxChars:     s.cfg.Fetch.MaxCharsLimit,
-	})
+	if len(urls) == 1 {
+		resp, err := s.router.Fetch(reqCtx, provider.FetchRequest{
+			RequestID:    id,
+			URL:          urls[0],
+			Provider:     in.Provider,
+			Prompt:       in.Prompt,
+			ExtractDepth: in.ExtractDepth,
+			MaxAgeHours:  in.MaxAgeHours,
+			MaxChars:     s.cfg.Fetch.MaxCharsLimit,
+		})
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		return textResult(formatFetchResponse(resp, offset, maxChars)), nil, nil
+	}
+
+	if offset > 0 {
+		return errorResult("offset is only supported for single-URL web_fetch; call web_fetch with a single url or web_read for follow-up reading"), nil, nil
+	}
+
+	reqs := make([]provider.FetchRequest, len(urls))
+	for i, u := range urls {
+		reqs[i] = provider.FetchRequest{
+			RequestID:    fmt.Sprintf("%s#%d", id, i+1),
+			URL:          u,
+			Provider:     in.Provider,
+			Prompt:       in.Prompt,
+			ExtractDepth: in.ExtractDepth,
+			MaxAgeHours:  in.MaxAgeHours,
+			MaxChars:     s.cfg.Fetch.MaxCharsLimit,
+		}
+	}
+
+	items, err := s.router.FetchBatch(reqCtx, reqs)
 	if err != nil {
+		if len(items) > 0 {
+			return errorResult(formatBatchFetchErrors(items)), nil, nil
+		}
 		return errorResult(err.Error()), nil, nil
 	}
 
-	return textResult(formatFetchResponse(resp, offset, maxChars)), nil, nil
+	return textResult(formatBatchFetchResponse(items, maxChars)), nil, nil
 }
 
 func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in webReadInput) (*mcp.CallToolResult, any, error) {
@@ -455,6 +495,172 @@ func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int) str
 		fmt.Fprintf(&b, "\n\n[%d more characters: call web_fetch with offset=%d to read on]", rem, end)
 	}
 	return b.String()
+}
+
+func normalizeFetchURLs(single string, batch []string) []string {
+	seen := make(map[string]struct{}, len(batch)+1)
+	out := make([]string, 0, len(batch)+1)
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	add(single)
+	for _, u := range batch {
+		add(u)
+	}
+	return out
+}
+
+// allocateBatchBudgets distributes totalBudget across succeeded pages via water-filling:
+// short pages keep their full rune content and unused budget flows fairly to longer pages.
+func allocateBatchBudgets(lengths []int, totalBudget int) []int {
+	alloc := make([]int, len(lengths))
+	if totalBudget <= 0 || len(lengths) == 0 {
+		return alloc
+	}
+
+	remaining := totalBudget
+	for remaining > 0 {
+		active := 0
+		for i, n := range lengths {
+			if alloc[i] < n {
+				active++
+			}
+		}
+		if active == 0 {
+			break
+		}
+		share := remaining / active
+		if share == 0 {
+			for i, n := range lengths {
+				if remaining == 0 {
+					break
+				}
+				if alloc[i] < n {
+					alloc[i]++
+					remaining--
+				}
+			}
+			break
+		}
+		progressed := false
+		for i, n := range lengths {
+			need := n - alloc[i]
+			if need <= 0 {
+				continue
+			}
+			give := share
+			if need < give {
+				give = need
+			}
+			alloc[i] += give
+			remaining -= give
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	return alloc
+}
+
+func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int) string {
+	runeSlices := make([][]rune, len(items))
+	lengths := make([]int, len(items))
+	succeeded := 0
+	for i, item := range items {
+		if item.Err == nil && item.Response != nil {
+			succeeded++
+			runeSlices[i] = []rune(item.Response.Content)
+			lengths[i] = len(runeSlices[i])
+		}
+	}
+	budgets := allocateBatchBudgets(lengths, totalBudget)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Batch Fetch: %d/%d succeeded | Budget: %d chars\n", succeeded, len(items), totalBudget)
+	for i, item := range items {
+		b.WriteString("\n---\n\n")
+		if item.Err != nil || item.Response == nil {
+			errMsg := "empty response"
+			if item.Err != nil {
+				errMsg = item.Err.Error()
+			}
+			fmt.Fprintf(&b, "### [%d/%d] %s (FAILED)\nError: %s\n", i+1, len(items), item.URL, errMsg)
+			continue
+		}
+
+		resp := item.Response
+		total := lengths[i]
+		limit := budgets[i]
+		if limit > total {
+			limit = total
+		}
+		fmt.Fprintf(&b, "### [%d/%d] %s\n", i+1, len(items), resp.URL)
+		if resp.Title != "" {
+			fmt.Fprintf(&b, "Title: %s\n", resp.Title)
+		}
+		cacheNote := ""
+		if resp.Cached {
+			cacheNote = ", cached"
+		}
+		if resp.KeyHint != "" {
+			fmt.Fprintf(&b, "Source: %s (%s%s, %dms) | Returned: %d/%d chars\n\n", resp.Provider, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds(), limit, total)
+		} else {
+			fmt.Fprintf(&b, "Source: %s (%dms%s) | Returned: %d/%d chars\n\n", resp.Provider, resp.Elapsed.Milliseconds(), cacheNote, limit, total)
+		}
+		b.WriteString(string(runeSlices[i][:limit]))
+		if rem := total - limit; rem > 0 {
+			fmt.Fprintf(&b, "\n\n[%d more characters cached: %s]", rem, batchContinuationHint(item, limit))
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func batchContinuationHint(item provider.BatchFetchItem, offset int) string {
+	fetchArgs := []string{fmt.Sprintf("url=%q", item.URL)}
+	readArgs := []string{fmt.Sprintf("url=%q", item.URL)}
+	if item.Provider != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("provider=%q", item.Provider))
+		readArgs = append(readArgs, fmt.Sprintf("provider=%q", item.Provider))
+	}
+	if item.Prompt != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("prompt=%q", item.Prompt))
+	}
+	if item.ExtractDepth != "" {
+		fetchArgs = append(fetchArgs, fmt.Sprintf("extract_depth=%q", item.ExtractDepth))
+	}
+	if item.MaxAgeHours != nil {
+		value := fmt.Sprintf("%g", *item.MaxAgeHours)
+		fetchArgs = append(fetchArgs, "max_age_hours="+value)
+		readArgs = append(readArgs, "max_age_hours="+value)
+	}
+	fetch := fmt.Sprintf("web_fetch(%s, offset=%d)", strings.Join(fetchArgs, ", "), offset)
+	if item.Prompt == "" && item.ExtractDepth == "" {
+		return fmt.Sprintf("call web_read(%s) or %s to read on", strings.Join(readArgs, ", "), fetch)
+	}
+	return fmt.Sprintf("call %s to read on", fetch)
+}
+
+func formatBatchFetchErrors(items []provider.BatchFetchItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "all %d URLs failed to fetch:\n", len(items))
+	for i, item := range items {
+		errMsg := "empty response"
+		if item.Err != nil {
+			errMsg = item.Err.Error()
+		}
+		fmt.Fprintf(&b, "- [%d/%d] %s: %s\n", i+1, len(items), item.URL, errMsg)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func writePageHeader(b *strings.Builder, resp *provider.FetchResponse) {

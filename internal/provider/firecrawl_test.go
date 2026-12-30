@@ -27,10 +27,12 @@ func TestFirecrawlSearchAndFetch(t *testing.T) {
 				Limit int    `json:"limit"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode search: %v", err)
+				t.Errorf("decode search: %v", err)
+				http.Error(w, "bad search body", http.StatusBadRequest)
+				return
 			}
 			if body.Query != "go firecrawl" || body.Limit != 2 {
-				t.Fatalf("search body = %+v", body)
+				t.Errorf("search body = %+v", body)
 			}
 			_, _ = w.Write([]byte(`{"success":true,"data":{"web":[{"title":"Firecrawl","url":"https://firecrawl.dev","description":"API docs","metadata":{"publishedTime":"2026-01-01"}}]}}`))
 		case "/v2/scrape":
@@ -39,12 +41,14 @@ func TestFirecrawlSearchAndFetch(t *testing.T) {
 				Formats []string `json:"formats"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatalf("decode scrape: %v", err)
+				t.Errorf("decode scrape: %v", err)
+				http.Error(w, "bad scrape body", http.StatusBadRequest)
+				return
 			}
 			if body.URL != "https://example.com" || len(body.Formats) != 1 || body.Formats[0] != "markdown" {
-				t.Fatalf("scrape body = %+v", body)
+				t.Errorf("scrape body = %+v", body)
 			}
-			_, _ = w.Write([]byte(`{"success":true,"data":{"markdown":"# Example\\n\\ncontent","metadata":{"title":"Example","sourceURL":"https://example.com"}}}`))
+			_, _ = w.Write([]byte(`{"success":true,"data":{"markdown":"# Example\\n\\ncontent","metadata":{"title":"Example","sourceURL":"https://example.com","url":"https://example.com/final"}}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -66,7 +70,7 @@ func TestFirecrawlSearchAndFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if fetched.Title != "Example" || !strings.Contains(fetched.Content, "content") {
+	if fetched.Title != "Example" || fetched.URL != "https://example.com/final" || !strings.Contains(fetched.Content, "content") {
 		t.Fatalf("fetch response = %+v", fetched)
 	}
 }
@@ -101,35 +105,44 @@ func TestFirecrawlScrapeAcceptsMetadataTitleArray(t *testing.T) {
 
 func TestFirecrawlInvalidSuccessfulResponsesDoNotCoolKeys(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		body  string
-		fetch bool
+		name   string
+		status int
+		body   string
+		fetch  bool
 	}{
-		{name: "malformed search json", body: "{", fetch: false},
-		{name: "empty scrape markdown", body: `{"success":true,"data":{"markdown":"","metadata":{}}}`, fetch: true},
+		{name: "malformed search json", status: http.StatusOK, body: "{", fetch: false},
+		{name: "unsuccessful search envelope", status: http.StatusOK, body: `{"success":false,"error":"search failed"}`, fetch: false},
+		{name: "empty scrape markdown", status: http.StatusOK, body: `{"success":true,"data":{"markdown":"","metadata":{}}}`, fetch: true},
+		{name: "target 404 scrape status", status: http.StatusOK, body: `{"success":true,"data":{"markdown":"Not Found","metadata":{"statusCode":404}}}`, fetch: true},
+		{name: "unsupported site 403", status: http.StatusForbidden, body: `{"success":false,"code":"UNSUPPORTED_SITE","error":"site not supported"}`, fetch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			p := NewFirecrawl(config.FirecrawlConfig{
 				Enabled: true, APIKeys: []string{"fc-one", "fc-two"}, BaseURL: server.URL, KeyStrategy: "ordered",
 			}, server.Client(), time.Minute)
+			var err error
 			if tc.fetch {
-				_, _ = p.Fetch(context.Background(), FetchRequest{URL: "https://example.com"})
+				_, err = p.Fetch(context.Background(), FetchRequest{URL: "https://example.com"})
 			} else {
-				_, _ = p.Search(context.Background(), SearchRequest{Query: "firecrawl"})
+				_, err = p.Search(context.Background(), SearchRequest{Query: "firecrawl"})
 			}
 			server.Close()
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
 			if calls.Load() != 1 {
-				t.Fatalf("invalid successful response should not rotate keys, calls=%d", calls.Load())
+				t.Fatalf("non-retryable response should not rotate keys, calls=%d", calls.Load())
 			}
 			healthy, total, _ := p.Headroom()
 			if total != 2 || healthy != 2 {
-				t.Fatalf("invalid successful response cooled a key: healthy=%d total=%d", healthy, total)
+				t.Fatalf("non-retryable response cooled a key: healthy=%d total=%d", healthy, total)
 			}
 		})
 	}
