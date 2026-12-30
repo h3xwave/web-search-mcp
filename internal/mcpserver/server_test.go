@@ -314,11 +314,11 @@ func TestWebFetchBatchEndToEnd(t *testing.T) {
 				"https://example.com/fail",
 				"https://example.com/long2",
 			},
-			"provider": "keenable",
-			"prompt": "focus",
+			"provider":      "keenable",
+			"prompt":        "focus",
 			"extract_depth": "advanced",
 			"max_age_hours": 1.0,
-			"max_chars": 120,
+			"max_chars":     120,
 		},
 	})
 	if err != nil || res.IsError {
