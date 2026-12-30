@@ -331,3 +331,43 @@ func TestFinishFlightDoesNotForgetNormalCompletion(t *testing.T) {
 		t.Fatalf("callback executions = %d, want 1", got)
 	}
 }
+
+
+func TestFlightRefsKeepSharedContextForDelayedDoChan(t *testing.T) {
+	cfg := config.Default()
+	r := NewWithProviders(cfg, nil, nil)
+
+	key := "delayed-dochan-flight"
+	_, flight, releaseLeader := r.acquireFlight(context.Background(), key, true)
+	defer releaseLeader()
+	workWaiter, _, releaseWaiter := r.acquireFlight(context.Background(), key, true)
+	defer releaseWaiter()
+
+	started := make(chan struct{})
+	allowReturn := make(chan struct{})
+	first := r.searchSF.DoChan(key, func() (any, error) {
+		close(started)
+		r.finishFlight(key, true, flight)
+		<-allowReturn
+		return "done", nil
+	})
+	<-started
+	close(allowReturn)
+	if got := (<-first).Val; got != "done" {
+		t.Fatalf("first result = %v, want done", got)
+	}
+
+	second := r.searchSF.DoChan(key, func() (any, error) {
+		if err := workWaiter.Err(); err != nil {
+			return nil, err
+		}
+		return "fresh", nil
+	})
+	result := <-second
+	if result.Err != nil {
+		t.Fatalf("delayed DoChan used canceled flight context: %v", result.Err)
+	}
+	if result.Val != "fresh" {
+		t.Fatalf("second result = %v, want fresh", result.Val)
+	}
+}
