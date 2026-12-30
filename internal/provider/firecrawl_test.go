@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,5 +96,42 @@ func TestFirecrawlScrapeAcceptsMetadataTitleArray(t *testing.T) {
 	}
 	if got.Title != "First title | Second title" {
 		t.Fatalf("title = %q, want joined metadata title", got.Title)
+	}
+}
+
+
+func TestFirecrawlInvalidSuccessfulResponsesDoNotCoolKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		fetch bool
+	}{
+		{name: "malformed search json", body: "{", fetch: false},
+		{name: "empty scrape markdown", body: `{"success":true,"data":{"markdown":"","metadata":{}}}`, fetch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			p := NewFirecrawl(config.FirecrawlConfig{
+				Enabled: true, APIKeys: []string{"fc-one", "fc-two"}, BaseURL: server.URL, KeyStrategy: "ordered",
+			}, server.Client(), time.Minute)
+			if tc.fetch {
+				_, _ = p.Fetch(context.Background(), FetchRequest{URL: "https://example.com"})
+			} else {
+				_, _ = p.Search(context.Background(), SearchRequest{Query: "firecrawl"})
+			}
+			server.Close()
+			if calls.Load() != 1 {
+				t.Fatalf("invalid successful response should not rotate keys, calls=%d", calls.Load())
+			}
+			healthy, total, _ := p.Headroom()
+			if total != 2 || healthy != 2 {
+				t.Fatalf("invalid successful response cooled a key: healthy=%d total=%d", healthy, total)
+			}
+		})
 	}
 }
