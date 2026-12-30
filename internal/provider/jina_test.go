@@ -150,3 +150,20 @@ func TestJinaReaderRejectsNonJSONSuccess(t *testing.T) {
 		t.Fatal("expected non-JSON Jina Reader 200 to fail")
 	}
 }
+
+func TestJinaSearchRejectsSuccessfulHTMLAndJSONErrors(t *testing.T) {
+	for _, body := range []string{
+		"\ufeff <!doctype html><html><title>Just a moment...</title></html>",
+		"{\"error\":{\"message\":\"rate limited\"}}",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		j := NewJina(config.JinaConfig{Enabled: true, APIKey: "jina-test-key", SearchBaseURL: srv.URL, ReaderBaseURL: srv.URL}, srv.Client())
+		_, err := j.Search(context.Background(), SearchRequest{Query: "error response"})
+		srv.Close()
+		if err == nil || !IsProviderFault(err) {
+			t.Errorf("body %q should be a provider fault, got %v", body, err)
+		}
+	}
+}

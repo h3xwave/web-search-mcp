@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,6 +168,78 @@ func TestSingleflightAllCallersCancelStopsProviderWork(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Fatal("search caller did not unblock after cancellation")
 		}
+	}
+}
+
+func TestSingleflightCancelledSearchFlightCanBeReentered(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.SearchOrder = []string{"keenable"}
+	cfg.Server.RequestTimeout = 5 * time.Second
+	cfg.Server.ProviderTimeout = 5 * time.Second
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	oldDone := make(chan struct{})
+	var calls atomic.Int32
+	p := &stubProvider{
+		name:       "keenable",
+		configured: true,
+		searchFn: func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			if calls.Add(1) == 1 {
+				close(firstStarted)
+				defer close(oldDone)
+				<-releaseFirst // deliberately ignore cancellation while the old singleflight call unwinds
+				return nil, context.Canceled
+			}
+			return &provider.SearchResponse{Provider: "keenable", Query: req.Query, Results: []provider.SearchResult{{Title: "fresh", URL: "https://example.com/fresh"}}}, nil
+		},
+	}
+	r := NewWithProviders(cfg, []provider.Searcher{p}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := r.Search(ctx, provider.SearchRequest{Query: "reenter"})
+		firstErr <- err
+	}()
+	<-firstStarted
+	cancel()
+	select {
+	case <-firstErr:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("canceled caller did not return")
+	}
+
+	secondResp := make(chan *provider.SearchResponse, 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "reenter"})
+		secondResp <- resp
+		secondErr <- err
+	}()
+	select {
+	case err := <-secondErr:
+		if err != nil {
+			t.Fatalf("new caller attached to canceled flight: %v", err)
+		}
+		resp := <-secondResp
+		if resp == nil || len(resp.Results) != 1 || resp.Results[0].Title != "fresh" {
+			t.Fatalf("unexpected new caller response: %+v", resp)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("new caller did not start a fresh provider call")
+	}
+
+	close(releaseFirst)
+	select {
+	case <-oldDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("old singleflight callback did not unwind")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("provider calls = %d, want 2", got)
 	}
 }
 

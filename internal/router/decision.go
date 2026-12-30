@@ -59,11 +59,12 @@ type DecisionResult struct {
 }
 
 type decisionCacheEntry struct {
-	result    *DecisionResult
-	protocol  string
-	model     string
-	fallback  string
-	expiresAt time.Time
+	result            *DecisionResult
+	protocol          string
+	model             string
+	fallback          string
+	usedFallbackModel bool
+	expiresAt         time.Time
 }
 
 type decisionEndpoint struct {
@@ -335,7 +336,7 @@ func (d *DecisionRouter) Decide(
 	if d.cfg.CacheTTL > 0 {
 		if entry, ok := d.getCache(cacheKey); ok {
 			d.cacheHits.Add(1)
-			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, entry.fallback == "fallback_model", "")
+			trace := d.buildTrace(entry.protocol, entry.model, entry.result, entry.fallback, 0, true, entry.usedFallbackModel, "")
 			if entry.result != nil {
 				d.applied.Add(1)
 				return cloneDecisionResult(entry.result), trace
@@ -476,7 +477,12 @@ func (d *DecisionRouter) runFallbackModel(
 		if ttl > fallbackDecisionCacheTTL {
 			ttl = fallbackDecisionCacheTTL
 		}
-		d.putCache(cacheKey, decisionCacheEntry{result: cloneDecisionResult(res), protocol: d.fallback.protocol, model: d.fallback.model, fallback: "fallback_model", expiresAt: d.now().Add(ttl)})
+		if cooldownRemaining := d.primaryCooldownRemaining(d.now()); cooldownRemaining > 0 {
+			if ttl > cooldownRemaining {
+				ttl = cooldownRemaining
+			}
+			d.putCache(cacheKey, decisionCacheEntry{result: cloneDecisionResult(res), protocol: d.fallback.protocol, model: d.fallback.model, usedFallbackModel: true, expiresAt: d.now().Add(ttl)})
+		}
 	}
 	return res, d.buildTrace(d.fallback.protocol, d.fallback.model, res, "", elapsedMs, false, true, primaryErr)
 }
@@ -891,11 +897,20 @@ func (d *DecisionRouter) getCache(key string) (decisionCacheEntry, bool) {
 	if !ok {
 		return decisionCacheEntry{}, false
 	}
-	if d.now().After(entry.expiresAt) {
+	if !d.now().Before(entry.expiresAt) {
 		delete(d.cache, key)
 		return decisionCacheEntry{}, false
 	}
 	return entry, true
+}
+
+func (d *DecisionRouter) primaryCooldownRemaining(now time.Time) time.Duration {
+	d.primaryMu.Lock()
+	defer d.primaryMu.Unlock()
+	if d.primaryCooldown.IsZero() || !now.Before(d.primaryCooldown) {
+		return 0
+	}
+	return d.primaryCooldown.Sub(now)
 }
 
 func (d *DecisionRouter) putCache(key string, entry decisionCacheEntry) {

@@ -113,6 +113,9 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 		return nil, err
 	}
 	results := parseJinaSearchText(string(raw), count)
+	if len(results) == 0 && jinaSearchBodyLooksLikeError(raw) {
+		return nil, NewAPIErrorWithPolicy(jinaProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Jina search returned an HTML or JSON error response", nil)
+	}
 	return &SearchResponse{
 		Provider: jinaProviderName,
 		KeyHint:  config.MaskKey(j.cfg.APIKey),
@@ -120,6 +123,34 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 		Results:  results,
 		Elapsed:  time.Since(start),
 	}, nil
+}
+
+func jinaSearchBodyLooksLikeError(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	trimmed = bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte{0xef, 0xbb, 0xbf}))
+	if len(trimmed) == 0 || strings.EqualFold(string(trimmed), "no results") {
+		return false
+	}
+	lower := strings.ToLower(string(trimmed))
+	if strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html") {
+		return true
+	}
+	if !bytes.HasPrefix(trimmed, []byte("{")) {
+		return false
+	}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &envelope) != nil {
+		return false
+	}
+	for _, key := range []string{"error", "errors", "detail"} {
+		if rawValue, ok := envelope[key]; ok && len(bytes.TrimSpace(rawValue)) > 0 && string(bytes.TrimSpace(rawValue)) != "null" {
+			return true
+		}
+	}
+	_, hasCode := envelope["code"]
+	_, hasStatus := envelope["status"]
+	_, hasMessage := envelope["message"]
+	return hasMessage && (hasCode || hasStatus)
 }
 
 func validateJinaSearchConstraints(req SearchRequest) error {

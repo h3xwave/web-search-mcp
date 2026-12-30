@@ -276,10 +276,13 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			snippet = strings.TrimSpace(page.Content)
 		}
 		results = append(results, SearchResult{Title: strings.TrimSpace(page.Title), URL: strings.TrimSpace(page.URL), Snippet: snippet, PublishedAt: strings.TrimSpace(page.Date), Sources: []string{yuanbaoProviderName}})
-		if resultLimit > 0 && len(results) >= resultLimit {
-			break
-		}
+	}
+	if len(results) == 0 {
+		return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Yuanbao response has no parseable pages", nil)
 	}
 	results = filterResultsByDomains(results, allowedDomains, blockedDomains)
+	if resultLimit > 0 && len(results) > resultLimit {
+		results = results[:resultLimit]
+	}
 	return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
 }

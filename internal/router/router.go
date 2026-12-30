@@ -450,6 +450,9 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if len(chain) == 0 {
 			return nil, errors.New("no search provider supports the requested constraints")
 		}
+		preDecisionReq := effectiveReq
+		preDecisionStrategy := effectiveStrategy
+		preDecisionChain := append([]provider.Searcher(nil), chain...)
 		var decTrace *provider.DecisionTrace
 
 		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
@@ -474,6 +477,19 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 				}
 				if dec.RewrittenQuery != "" {
 					effectiveReq.Query = dec.RewrittenQuery
+				}
+				// Decision-model rewrites can introduce constraints that the initially
+				// compatible chain did not have (for example a long query for Doubao or
+				// a time range for Jina). Re-filter after mutation; if the decision leaves
+				// no compatible provider, ignore the incompatible rewrite/selection and
+				// keep the chain and request that were valid before the decision.
+				filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
+				if len(filtered) == 0 {
+					chain = preDecisionChain
+					effectiveReq = preDecisionReq
+					effectiveStrategy = preDecisionStrategy
+				} else {
+					chain = filtered
 				}
 			}
 		}
@@ -576,6 +592,11 @@ func (r *Router) releaseFlight(key string, search bool, target *flightRef) {
 	}
 	flight.refs--
 	if flight.refs <= 0 {
+		if search {
+			r.searchSF.Forget(key)
+		} else {
+			r.fetchSF.Forget(key)
+		}
 		delete(flights, key)
 		flight.cancel()
 	}
@@ -591,6 +612,11 @@ func (r *Router) finishFlight(key string, search bool, target *flightRef) {
 	flight, ok := flights[key]
 	if !ok || flight != target {
 		return
+	}
+	if search {
+		r.searchSF.Forget(key)
+	} else {
+		r.fetchSF.Forget(key)
 	}
 	delete(flights, key)
 	flight.cancel()
