@@ -1,6 +1,6 @@
 # web-search-mcp
 
-轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、Firecrawl、知乎开放平台、腾讯元宝搜索、Jina、Exa、You.com、SearXNG、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
+轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、豆包搜索、Firecrawl、知乎开放平台、腾讯元宝搜索、Jina、Exa、You.com、SearXNG、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
 
 ## 核心能力
 
@@ -31,7 +31,7 @@
 - **Singleflight 并发合并 + 双层缓存**：同一时刻并发发出相同 `web_search` 或 `web_fetch` 请求时自动合并为 1 次上游调用；`web_search` 默认 2m 短缓存（可 `no_cache=true` 绕过），`web_fetch` 默认 10m 缓存（`offset` 分页与 `web_read` 零重复扣费）。
 
 ### 3. 5 个 MCP 工具与双传输
-- `web_search`：支持 `provider`（`keenable`、`tavily`、`firecrawl`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`yuanbao`、`jina`、`exa`、`you`、`searxng`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `firecrawl`、`zhihu_global`、`yuanbao`、`jina` 与 `searxng`（`searxng` 默认 `enabled: false`，启用前需在实例 `settings.yml` 的 `search.formats` 中开启 `json`）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
+- `web_search`：支持 `provider`（`keenable`、`tavily`、`doubao`、`firecrawl`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`yuanbao`、`jina`、`exa`、`you`、`searxng`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `doubao`、`firecrawl`、`zhihu_global`、`yuanbao`、`jina` 与 `searxng`（`searxng` 默认 `enabled: false`，启用前需在实例 `settings.yml` 的 `search.formats` 中开启 `json`）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `image_search`：沿用当前 `web_search` 路由顺序与健康度（支持 `tavily` 自动故障转移至 `duck`，也可通过 `provider` 显式指定），返回图片直链与来源元数据。
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → Firecrawl Scrape → Jina Reader → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别），支持单页 `url` 分页（`offset`）及 `urls` 批量并发抓取（最多 5 个 URL，受控并发 + 部分成功容错 + 水桶字数预算分配，全量正文自动缓存供 `web_read`/`offset` 零费用续读）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。

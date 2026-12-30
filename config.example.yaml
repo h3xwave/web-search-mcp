@@ -33,10 +33,11 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | zhihu | yuanbao | jina | exa | you | searxng | duck
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | doubao | firecrawl | zhihu_global | zhihu | yuanbao | jina | exa | you | searxng | duck
   search_order:
     - keenable
     - tavily
+    - doubao
     - firecrawl
     - zhihu_global
     - yuanbao
@@ -219,3 +220,10 @@ providers:
     base_url: https://api.wsa.cloud.tencent.com
     version_id: ""              # 可选：留空 | general | flagship
     switch: open_summary        # open_summary | close_summary
+
+  doubao:
+    enabled: true
+    # 火山引擎豆包搜索 Custom 版 API Key（豆包搜索控制台生成，非火山方舟 Ark Key；也可用 DOUBAO_API_KEY / DOUBAO_API_KEYS 注入）
+    api_keys: []
+    key_strategy: smart         # smart | least_used | round_robin | ordered
+    base_url: https://open.feedcoopapi.com/search_api/web_search

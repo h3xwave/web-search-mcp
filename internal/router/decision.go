@@ -106,6 +106,7 @@ var providerDescriptions = map[string]string{
 	"zhihu_global": "Chinese-language general web search, Chinese news, domestic products, Chinese tutorials, weather/local facts.",
 	"zhihu":        "Zhihu Q&A community opinions, real user reviews, comparisons, practical experience, and Chinese tech/product discussions.",
 	"yuanbao":      "Tencent Cloud Yuanbao Chinese web search with fresh Chinese news, domestic services, and Tencent/WeChat ecosystem coverage.",
+	"doubao":       "Volcengine Doubao Custom web search with LLM-friendly summaries, strong Chinese and general web coverage, and site/blocklist filters.",
 	"jina":         "General web search and clean Markdown extraction for JS-rendered or PDF pages (best when no domain/time filters are required).",
 	"firecrawl":    "Web search and JavaScript-rendered page scraping with clean Markdown output and domain/recency filtering.",
 	"exa":          "Neural semantic search for research papers, niche technical blogs, company profiles, and conceptual discovery.",

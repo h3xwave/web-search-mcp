@@ -106,6 +106,14 @@ type ProvidersConfig struct {
 	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
 	SearXNG              SearXNGConfig   `yaml:"searxng"`
 	Yuanbao              YuanbaoConfig   `yaml:"yuanbao"`
+	Doubao               DoubaoConfig    `yaml:"doubao"`
+}
+
+type DoubaoConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
 }
 
 type YuanbaoConfig struct {
@@ -225,7 +233,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
+			SearchOrder:        []string{"keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -289,6 +297,7 @@ func Default() *Config {
 			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 			Yuanbao:   YuanbaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.wsa.cloud.tencent.com", Switch: "open_summary"},
+			Doubao:    DoubaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://open.feedcoopapi.com/search_api/web_search"},
 		},
 	}
 }
@@ -332,6 +341,15 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := firstEnv("DOUBAO_API_KEYS", "DOUBAO_API_KEY"); v != "" {
+		cfg.Providers.Doubao.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DOUBAO_BASE_URL")); v != "" {
+		cfg.Providers.Doubao.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DOUBAO_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Doubao.KeyStrategy = v
+	}
 	if v := firstEnv("YUANBAO_API_KEYS", "YUANBAO_API_KEY"); v != "" {
 		cfg.Providers.Yuanbao.APIKeys = SplitKeys(v)
 	}
@@ -533,6 +551,12 @@ func applyEnvOverrides(cfg *Config) {
 }
 
 func normalize(cfg *Config, configDir string) {
+	cfg.Providers.Doubao.APIKeys = dedupeKeys(cfg.Providers.Doubao.APIKeys)
+	cfg.Providers.Doubao.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Doubao.BaseURL), "/")
+	if cfg.Providers.Doubao.BaseURL == "" {
+		cfg.Providers.Doubao.BaseURL = "https://open.feedcoopapi.com/search_api/web_search"
+	}
+	cfg.Providers.Doubao.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Doubao.KeyStrategy)
 	cfg.Providers.Yuanbao.APIKeys = dedupeKeys(cfg.Providers.Yuanbao.APIKeys)
 	cfg.Providers.Yuanbao.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Yuanbao.BaseURL), "/")
 	if cfg.Providers.Yuanbao.BaseURL == "" {
@@ -863,9 +887,9 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
+		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
