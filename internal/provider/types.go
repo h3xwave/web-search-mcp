@@ -19,7 +19,7 @@ type SearchRequest struct {
 	RequestID      string
 	Query          string
 	Count          int
-	Provider       string // "", "auto", "keenable", "tavily", "firecrawl", "zhihu", "zhihu_global", "jina", "exa", "you", "searxng", "duck"
+	Provider       string // "", "auto", "keenable", "tavily", "firecrawl", "zhihu", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"
 	Strategy       string // "", "single", "hedged", "fused", "auto"
 	AllowedDomains []string
 	BlockedDomains []string

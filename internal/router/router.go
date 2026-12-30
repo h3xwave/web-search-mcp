@@ -83,11 +83,12 @@ func New(cfg *config.Config) *Router {
 	jina := provider.NewJina(cfg.Providers.Jina, apiClient)
 	firecrawl := provider.NewFirecrawl(cfg.Providers.Firecrawl, apiClient, cfg.Providers.CooldownMax)
 	searxng := provider.NewSearXNG(cfg.Providers.SearXNG, apiClient)
+	yuanbao := provider.NewYuanbao(cfg.Providers.Yuanbao, apiClient, cfg.Providers.CooldownMax)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, firecrawl, zhihu, zhihuGlobal, jina, exa, you, searxng, duck},
+		[]provider.Searcher{keenable, tavily, firecrawl, zhihu, zhihuGlobal, jina, exa, you, searxng, duck, yuanbao},
 		[]provider.Fetcher{keenable, tavily, firecrawl, jina, local},
 	)
 }

@@ -33,12 +33,13 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | zhihu | jina | exa | you | searxng | duck
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | zhihu | yuanbao | jina | exa | you | searxng | duck
   search_order:
     - keenable
     - tavily
     - firecrawl
     - zhihu_global
+    - yuanbao
     - jina
     - exa
     - you
@@ -209,3 +210,12 @@ providers:
     engines: []                 # 可选引擎 ID 列表（大小写敏感；与 categories 同时设置时为并集）
     language: ""                # 可选语言，如 zh-CN / en-US
     safesearch: 1               # 0（关闭）| 1（中等）| 2（严格）
+
+  yuanbao:
+    enabled: true
+    # 腾讯云元宝搜索 APIKEY 模式（Bearer Token，非 TC3 AK/SK；也可用 YUANBAO_API_KEY / YUANBAO_API_KEYS 注入）
+    api_keys: []
+    key_strategy: smart         # smart | least_used | round_robin | ordered
+    base_url: https://api.wsa.cloud.tencent.com
+    version_id: ""              # 可选：留空 | general | flagship
+    switch: open_summary        # open_summary | close_summary

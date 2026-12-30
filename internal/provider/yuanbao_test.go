@@ -1,0 +1,149 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+)
+
+func TestYuanbaoSearchContract(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer yb-test" {
+			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if body["Query"] != "go" || body["Site"] != "go.dev" {
+			t.Errorf("body = %+v", body)
+		}
+		if _, hasNeedContent := body["NeedContent"]; hasNeedContent {
+			t.Errorf("NeedContent should be omitted by default, got %+v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":["{\"title\":\"Go\",\"url\":\"https://go.dev\",\"passage\":\"docs\"}","{\"title\":\"Go2\",\"url\":\"https://go.dev/2\",\"passage\":\"docs2\"}"]}}`))
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	resp, err := p.Search(context.Background(), SearchRequest{Query: "go", Count: 1, AllowedDomains: []string{"go.dev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].URL != "https://go.dev" {
+		t.Fatalf("results = %+v", resp.Results)
+	}
+}
+
+func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
+	if _, err := p.Search(context.Background(), SearchRequest{}); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestYuanbaoRejectsConflictingDomainFilters(t *testing.T) {
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go", AllowedDomains: []string{"go.dev"}, BlockedDomains: []string{"example.com"}})
+	if err == nil {
+		t.Fatalf("expected conflicting-domain error, got %v", err)
+	}
+}
+
+func TestYuanbaoPreservesSmallRequestedCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Response": map[string]any{"Pages": []any{
+			map[string]any{"title": "1", "url": "https://one.example"},
+			map[string]any{"title": "2", "url": "https://two.example"},
+			map[string]any{"title": "3", "url": "https://three.example"},
+		}}})
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	resp, err := p.Search(context.Background(), SearchRequest{Query: "go", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("want one result, got %d", len(resp.Results))
+	}
+}
+
+func TestYuanbaoFreshnessOfficialBounds(t *testing.T) {
+	cases := []struct {
+		days int
+		want string
+	}{
+		{1, "d1"}, {30, "d30"}, {31, "m2"}, {360, "m12"}, {361, "y1"}, {365, "y1"}, {1825, "y5"}, {1826, "y5"},
+	}
+	for _, tc := range cases {
+		if got := yuanbaoFreshness(SearchRequest{RecencyDays: tc.days}); got != tc.want {
+			t.Errorf("days=%d got %q want %q", tc.days, got, tc.want)
+		}
+	}
+	if got := yuanbaoFreshness(SearchRequest{TimeRange: "year"}); got != "y1" {
+		t.Errorf("year got %q", got)
+	}
+}
+
+func TestYuanbaoInvalidParameterDoesNotRotateKeys(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Error":{"Code":"InvalidParameter","Message":"bad"}}}`))
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"y-one", "y-two"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	if err == nil || !strings.Contains(err.Error(), "InvalidParameter") {
+		t.Fatalf("expected coded error, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("invalid parameter rotated keys, calls=%d", calls)
+	}
+	healthy, total, _ := p.Headroom()
+	if healthy != 2 || total != 2 {
+		t.Fatalf("invalid parameter cooled a key: healthy=%d total=%d", healthy, total)
+	}
+}
+
+func TestYuanbaoBlockedQueryMsgAndErrorPolicies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"hit black query"}}`))
+	}))
+	defer srv.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"y-one", "y-two"}, BaseURL: srv.URL}, srv.Client(), time.Minute)
+	if _, err := p.Search(context.Background(), SearchRequest{Query: "blocked"}); err == nil || !strings.Contains(err.Error(), "hit black query") {
+		t.Fatalf("expected hit black query error, got %v", err)
+	}
+	if healthy, total, _ := p.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("hit black query must not cool down keys: healthy=%d total=%d", healthy, total)
+	}
+
+	for _, tc := range []struct {
+		code       string
+		wantRetry  bool
+		wantStatus int
+	}{
+		{"RequestLimitExceeded", true, http.StatusTooManyRequests},
+		{"UnauthorizedOperation", true, http.StatusUnauthorized},
+		{"ResourceNotFound", true, http.StatusForbidden},
+		{"InvalidParameter.VersionNotEnabled", false, http.StatusBadRequest},
+		{"InternalError", true, http.StatusBadGateway},
+	} {
+		_, retryable, status := yuanbaoErrorPolicy(tc.code)
+		if retryable != tc.wantRetry || status != tc.wantStatus {
+			t.Errorf("code=%q got (retry=%v, status=%d) want (retry=%v, status=%d)", tc.code, retryable, status, tc.wantRetry, tc.wantStatus)
+		}
+	}
+}
