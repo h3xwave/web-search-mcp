@@ -84,8 +84,8 @@ func New(cfg *config.Config) *Router {
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, exa, you, duck},
-		[]provider.Fetcher{keenable, tavily, local},
+		[]provider.Searcher{keenable, tavily, zhihu, zhihuGlobal, jina, exa, you, duck},
+		[]provider.Fetcher{keenable, tavily, jina, local},
 	)
 }
 
