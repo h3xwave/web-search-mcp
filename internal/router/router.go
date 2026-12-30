@@ -324,9 +324,23 @@ func (r *Router) Search(ctx context.Context, req provider.SearchRequest) (*provi
 	return r.searchCoordinator.Search(ctx, req)
 }
 
+const (
+	// MaxBatchFetchURLs caps the number of URLs fetched in a single concurrent
+	// batch call to protect upstream quotas and client context budgets.
+	MaxBatchFetchURLs            = 5
+	defaultBatchFetchConcurrency = 3
+)
+
 // Fetch delegates to the dedicated fetch coordinator.
 func (r *Router) Fetch(ctx context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 	return r.fetchCoordinator.Fetch(ctx, req)
+}
+
+// FetchBatch concurrently fetches up to MaxBatchFetchURLs URLs with bounded
+// concurrency, preserving input order and isolating per-URL failures so partial
+// results are still returned.
+func (r *Router) FetchBatch(ctx context.Context, reqs []provider.FetchRequest) ([]provider.BatchFetchItem, error) {
+	return r.fetchCoordinator.FetchBatch(ctx, reqs)
 }
 
 func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
@@ -807,6 +821,56 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	}
 	out := *(val.(*provider.FetchResponse))
 	return &out, nil
+}
+
+func (r *Router) fetchBatchInternal(ctx context.Context, reqs []provider.FetchRequest) ([]provider.BatchFetchItem, error) {
+	if len(reqs) == 0 {
+		return nil, errors.New("at least one URL is required")
+	}
+	if len(reqs) > MaxBatchFetchURLs {
+		return nil, fmt.Errorf("batch fetch accepts at most %d URLs (got %d)", MaxBatchFetchURLs, len(reqs))
+	}
+
+	results := make([]provider.BatchFetchItem, len(reqs))
+	concurrency := defaultBatchFetchConcurrency
+	if len(reqs) < concurrency {
+		concurrency = len(reqs)
+	}
+	sem := make(chan struct{}, concurrency)
+
+	var wg sync.WaitGroup
+	for i, req := range reqs {
+		req.URL = strings.TrimSpace(req.URL)
+		wg.Add(1)
+		go func(idx int, sub provider.FetchRequest) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = provider.BatchFetchItem{URL: sub.URL, Err: ctx.Err()}
+				return
+			}
+			resp, err := r.fetchInternal(ctx, sub)
+			results[idx] = provider.BatchFetchItem{
+				URL:      sub.URL,
+				Response: resp,
+				Err:      err,
+			}
+		}(i, req)
+	}
+	wg.Wait()
+
+	succeeded := 0
+	for _, item := range results {
+		if item.Err == nil && item.Response != nil {
+			succeeded++
+		}
+	}
+	if succeeded == 0 {
+		return results, fmt.Errorf("all %d URLs failed to fetch", len(results))
+	}
+	return results, nil
 }
 
 func (r *Router) resolveSearchChain(requested string) ([]provider.Searcher, error) {

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -210,5 +212,192 @@ func TestStreamableHTTPAndBearerAuth(t *testing.T) {
 	defer resp200.Body.Close()
 	if resp200.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid Bearer token, got %d", resp200.StatusCode)
+	}
+}
+
+type mapFetchBackend struct {
+	name  string
+	pages map[string]string
+	errs  map[string]error
+	calls atomic.Int64
+}
+
+func (m *mapFetchBackend) Name() string     { return m.name }
+func (m *mapFetchBackend) Configured() bool { return true }
+func (m *mapFetchBackend) Status() provider.ProviderStatus {
+	return provider.ProviderStatus{Name: m.name, Enabled: true, Configured: true, Supports: []string{"fetch"}}
+}
+func (m *mapFetchBackend) Fetch(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+	m.calls.Add(1)
+	if err, ok := m.errs[req.URL]; ok {
+		return nil, err
+	}
+	content, ok := m.pages[req.URL]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return &provider.FetchResponse{
+		Provider: m.name,
+		KeyHint:  "keen…1234",
+		URL:      req.URL,
+		Title:    "Title " + req.URL,
+		Content:  content,
+	}, nil
+}
+
+func TestAllocateBatchBudgetsWaterFilling(t *testing.T) {
+	// Short page (20) keeps full content; remaining 100 splits 50/50 across two long pages.
+	got := allocateBatchBudgets([]int{20, 200, 0, 200}, 120)
+	want := []int{20, 50, 0, 50}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("water-filling mismatch: got %v want %v", got, want)
+		}
+	}
+
+	// Remainder smaller than active count distributes cleanly without panic.
+	gotSmall := allocateBatchBudgets([]int{10, 10, 10}, 2)
+	if gotSmall[0]+gotSmall[1]+gotSmall[2] != 2 {
+		t.Fatalf("expected sum 2, got %v", gotSmall)
+	}
+
+	// Zero budget produces zero allocations.
+	gotZero := allocateBatchBudgets([]int{10, 20}, 0)
+	if gotZero[0] != 0 || gotZero[1] != 0 {
+		t.Fatalf("expected all zeros, got %v", gotZero)
+	}
+}
+
+func TestWebFetchBatchEndToEnd(t *testing.T) {
+	cfg := config.Default()
+	cfg.Routing.FetchOrder = []string{"keenable"}
+
+	shortText := "短页面完整正文。"                  // 8 runes
+	longText1 := strings.Repeat("甲乙丙丁戊", 30) // 150 runes
+	longText2 := strings.Repeat("子丑寅卯辰", 30) // 150 runes
+
+	backend := &mapFetchBackend{
+		name: "keenable",
+		pages: map[string]string{
+			"https://example.com/short": shortText,
+			"https://example.com/long1": longText1,
+			"https://example.com/long2": longText2,
+		},
+		errs: map[string]error{
+			"https://example.com/fail": errors.New("HTTP 403 blocked"),
+		},
+	}
+
+	r := router.NewWithProviders(cfg, nil, []provider.Fetcher{backend})
+	srv := New(cfg, r)
+
+	ct, st := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.MCPServer().Run(ctx, st) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+	defer session.Close()
+
+	// 1. Partial success + dedupe + water-filling budget (8 + 56 + 56 = 120).
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "web_fetch",
+		Arguments: map[string]any{
+			"urls": []string{
+				"https://example.com/short",
+				"https://example.com/long1",
+				"https://example.com/short", // duplicate collapsed
+				"https://example.com/fail",
+				"https://example.com/long2",
+			},
+			"max_chars": 120,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("batch web_fetch failed: err=%v isError=%v", err, res.IsError)
+	}
+	txt := res.Content[0].(*mcp.TextContent).Text
+	for _, want := range []string{
+		"Batch Fetch: 3/4 succeeded | Budget: 120 chars",
+		"Returned: 8/8 chars",
+		shortText,
+		"Returned: 56/150 chars",
+		"### [3/4] https://example.com/fail (FAILED)",
+		"403 blocked",
+		"offset=56",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("batch output missing %q:\n%s", want, txt)
+		}
+	}
+
+	// 2. Follow-up single-URL pagination hits fetchCache without calling backend again.
+	callsBefore := backend.calls.Load()
+	followUp, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "web_fetch",
+		Arguments: map[string]any{
+			"url":       "https://example.com/long1",
+			"offset":    56,
+			"max_chars": 200,
+		},
+	})
+	if err != nil || followUp.IsError {
+		t.Fatalf("cached follow-up web_fetch failed: err=%v isError=%v", err, followUp.IsError)
+	}
+	fTxt := followUp.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(fTxt, "cached") || backend.calls.Load() != callsBefore {
+		t.Fatalf("expected cache hit with 0 backend calls, got calls delta=%d text:\n%s", backend.calls.Load()-callsBefore, fTxt)
+	}
+
+	// 3. Validation errors: empty input, >5 URLs, offset in batch, all-failed batch.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "missing_url_and_urls",
+			args: map[string]any{},
+			want: "url or urls is required",
+		},
+		{
+			name: "too_many_urls",
+			args: map[string]any{"urls": []string{
+				"https://example.com/1", "https://example.com/2", "https://example.com/3",
+				"https://example.com/4", "https://example.com/5", "https://example.com/6",
+			}},
+			want: "at most 5 unique URLs",
+		},
+		{
+			name: "offset_in_batch",
+			args: map[string]any{
+				"urls":   []string{"https://example.com/short", "https://example.com/long1"},
+				"offset": 10,
+			},
+			want: "offset is only supported for single-URL",
+		},
+		{
+			name: "all_failed",
+			args: map[string]any{
+				"urls": []string{"https://example.com/fail", "https://example.com/missing"},
+			},
+			want: "all 2 URLs failed",
+		},
+	} {
+		errRes, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: "web_fetch", Arguments: tc.args})
+		if callErr != nil {
+			t.Fatalf("%s: unexpected transport error: %v", tc.name, callErr)
+		}
+		if !errRes.IsError {
+			t.Fatalf("%s: expected IsError=true, got text:\n%s", tc.name, errRes.Content[0].(*mcp.TextContent).Text)
+		}
+		gotErr := errRes.Content[0].(*mcp.TextContent).Text
+		if !strings.Contains(gotErr, tc.want) {
+			t.Errorf("%s: expected error containing %q, got:\n%s", tc.name, tc.want, gotErr)
+		}
 	}
 }
