@@ -52,16 +52,32 @@ type RoutingConfig struct {
 // DecisionRouterConfig configures an optional external decision model (System One
 // /v1/systemone or OpenAI-compatible /v1/chat/completions) that classifies queries
 // across healthy search providers and silently falls back to local rules on timeout/error.
+type DecisionRouterFallbackConfig struct {
+	Protocol string        `yaml:"protocol"` // openai (default) | systemone | gemini
+	BaseURL  string        `yaml:"base_url"` // e.g. http://127.0.0.1:3000, https://generativelanguage.googleapis.com, or https://api.siliconflow.com/v1
+	APIKey   string        `yaml:"api_key"`  // optional API key / Bearer token (never logged/exported)
+	Model    string        `yaml:"model"`    // e.g. gemini-decision-1 or Qwen/Qwen2.5-7B-Instruct
+	Timeout  time.Duration `yaml:"timeout"`  // defaults to primary decision_router.timeout
+}
+
+// Configured reports whether a fallback decision endpoint has been configured.
+func (f DecisionRouterFallbackConfig) Configured() bool {
+	return strings.TrimSpace(f.BaseURL) != "" || strings.TrimSpace(f.Model) != ""
+}
+
 type DecisionRouterConfig struct {
-	Enabled       bool          `yaml:"enabled"`
-	Protocol      string        `yaml:"protocol"`       // systemone (default) | openai
-	BaseURL       string        `yaml:"base_url"`       // e.g. http://127.0.0.1:3000
-	APIKey        string        `yaml:"api_key"`        // optional Bearer token (never logged/exported)
-	Model         string        `yaml:"model"`          // e.g. drex-latest
-	Timeout       time.Duration `yaml:"timeout"`        // hard ceiling before silent fallback to rules
-	CacheTTL      time.Duration `yaml:"cache_ttl"`      // decision cache TTL (0 disables decision cache)
-	MinConfidence float64       `yaml:"min_confidence"` // minimum confidence to override rule ranking (0..1)
-	AllowStrategy bool          `yaml:"allow_strategy"` // allow upgrading single -> fused/hedged when strategy unset/auto
+	Enabled                 bool                         `yaml:"enabled"`
+	Protocol                string                       `yaml:"protocol"`                  // systemone (default) | gemini | openai
+	BaseURL                 string                       `yaml:"base_url"`                  // e.g. http://127.0.0.1:3000 or https://generativelanguage.googleapis.com
+	APIKey                  string                       `yaml:"api_key"`                   // optional API key / Bearer token (never logged/exported)
+	Model                   string                       `yaml:"model"`                     // e.g. drex-latest or gemini-decision-1
+	Timeout                 time.Duration                `yaml:"timeout"`                   // hard ceiling before silent fallback to rules
+	CacheTTL                time.Duration                `yaml:"cache_ttl"`                 // decision cache TTL (0 disables decision cache)
+	MinConfidence           float64                      `yaml:"min_confidence"`            // minimum confidence to override rule ranking (0..1)
+	AllowStrategy           bool                         `yaml:"allow_strategy"`            // allow upgrading single -> fused/hedged when strategy unset/auto
+	PrimaryFailureThreshold int                          `yaml:"primary_failure_threshold"` // consecutive primary failures before entering cooldown (default 3)
+	PrimaryCooldown         time.Duration                `yaml:"primary_cooldown"`          // cooldown duration to route directly to fallback (default 5m)
+	Fallback                DecisionRouterFallbackConfig `yaml:"fallback"`                  // optional cross-protocol backup decision model
 }
 
 type FetchConfig struct {
@@ -197,12 +213,17 @@ func Default() *Config {
 			QueryHints:         true,
 			DefaultSearchCount: 6,
 			DecisionRouter: DecisionRouterConfig{
-				Enabled:       false,
-				Protocol:      "systemone",
-				Timeout:       1500 * time.Millisecond,
-				CacheTTL:      10 * time.Minute,
-				MinConfidence: 0.55,
-				AllowStrategy: true,
+				Enabled:                 false,
+				Protocol:                "systemone",
+				Timeout:                 1500 * time.Millisecond,
+				CacheTTL:                10 * time.Minute,
+				MinConfidence:           0.55,
+				AllowStrategy:           true,
+				PrimaryFailureThreshold: 3,
+				PrimaryCooldown:         5 * time.Minute,
+				Fallback: DecisionRouterFallbackConfig{
+					Protocol: "openai",
+				},
 			},
 		},
 		Fetch: FetchConfig{
@@ -431,6 +452,23 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Routing.DecisionRouter.Timeout = d
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_PROTOCOL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.Protocol = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL")); v != "" {
+		cfg.Routing.DecisionRouter.Fallback.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Routing.DecisionRouter.Fallback.Timeout = d
+		}
+	}
 }
 
 func normalize(cfg *Config, configDir string) {
@@ -493,10 +531,7 @@ func normalize(cfg *Config, configDir string) {
 	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
 
 	dr := &cfg.Routing.DecisionRouter
-	dr.Protocol = strings.ToLower(strings.TrimSpace(dr.Protocol))
-	if dr.Protocol == "" || dr.Protocol == "typesafe" {
-		dr.Protocol = "systemone"
-	}
+	dr.Protocol = normalizeDecisionProtocol(dr.Protocol, "systemone")
 	dr.BaseURL = strings.TrimRight(strings.TrimSpace(dr.BaseURL), "/")
 	dr.APIKey = strings.TrimSpace(dr.APIKey)
 	dr.Model = strings.TrimSpace(dr.Model)
@@ -511,6 +546,20 @@ func normalize(cfg *Config, configDir string) {
 	}
 	if dr.MinConfidence > 1 {
 		dr.MinConfidence = 1
+	}
+	if dr.PrimaryFailureThreshold <= 0 {
+		dr.PrimaryFailureThreshold = 3
+	}
+	if dr.PrimaryCooldown <= 0 {
+		dr.PrimaryCooldown = 5 * time.Minute
+	}
+	fb := &dr.Fallback
+	fb.Protocol = normalizeDecisionProtocol(fb.Protocol, "openai")
+	fb.BaseURL = strings.TrimRight(strings.TrimSpace(fb.BaseURL), "/")
+	fb.APIKey = strings.TrimSpace(fb.APIKey)
+	fb.Model = strings.TrimSpace(fb.Model)
+	if fb.Timeout <= 0 {
+		fb.Timeout = dr.Timeout
 	}
 
 	if cfg.Fetch.DefaultMaxChars <= 0 {
@@ -650,9 +699,9 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid routing.search_strategy %q (want single, hedged, fused, or auto)", c.Routing.SearchStrategy))
 	}
 	switch c.Routing.DecisionRouter.Protocol {
-	case "systemone", "openai":
+	case "systemone", "gemini", "openai":
 	default:
-		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone or openai)", c.Routing.DecisionRouter.Protocol))
+		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Protocol))
 	}
 	if c.Routing.DecisionRouter.Enabled {
 		if c.Routing.DecisionRouter.BaseURL == "" {
@@ -660,6 +709,19 @@ func (c *Config) Validate() error {
 		}
 		if c.Routing.DecisionRouter.Model == "" {
 			errs = append(errs, errors.New("routing.decision_router.model is required when decision_router is enabled"))
+		}
+		if c.Routing.DecisionRouter.Fallback.Configured() {
+			switch c.Routing.DecisionRouter.Fallback.Protocol {
+			case "systemone", "gemini", "openai":
+			default:
+				errs = append(errs, fmt.Errorf("invalid routing.decision_router.fallback.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Fallback.Protocol))
+			}
+			if c.Routing.DecisionRouter.Fallback.BaseURL == "" {
+				errs = append(errs, errors.New("routing.decision_router.fallback.base_url is required when decision_router.fallback is configured"))
+			}
+			if c.Routing.DecisionRouter.Fallback.Model == "" {
+				errs = append(errs, errors.New("routing.decision_router.fallback.model is required when decision_router.fallback is configured"))
+			}
 		}
 	}
 	switch c.Providers.Keenable.SearchMode {
@@ -757,6 +819,19 @@ func parseBoolEnv(v string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func normalizeDecisionProtocol(raw, defaultProto string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return defaultProto
+	case "typesafe":
+		return "systemone"
+	case "gemini_decisions", "gemini-decisions":
+		return "gemini"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
 	}
 }
 

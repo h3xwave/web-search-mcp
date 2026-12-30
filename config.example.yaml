@@ -80,14 +80,24 @@ routing:
   # 可选决策模型路由（默认关闭，保持零外部模型依赖；开启后会将未缓存的查询文本发送到 base_url，可能改写查询/补全 time_range/升级 fused 并产生额外模型费用，超时或校验失败静默回退本地规则）
   decision_router:
     enabled: false
-    protocol: systemone         # systemone（/v1/systemone，如 drex-latest）| openai（/v1/chat/completions JSON）
-    base_url: ""                # 如 http://127.0.0.1:3000（回环地址自动绕过代理）
-    api_key: ""                 # 可选 Bearer Token（也可通过 WEB_SEARCH_MCP_DECISION_API_KEY 注入）
-    model: ""                   # 如 drex-latest 或轻量 OpenAI 兼容模型
+    protocol: systemone         # systemone（/v1/systemone，如 drex-latest）| gemini（/v1beta/decisions，如 gemini-decision-1）| openai（/v1/chat/completions JSON）
+    base_url: ""                # 如 http://127.0.0.1:3000（回环地址自动绕过代理）或 https://generativelanguage.googleapis.com
+    api_key: ""                 # 可选 API Key / Bearer Token（直连 Google AI Studio 时 gemini 协议自动发 x-goog-api-key；也可通过 WEB_SEARCH_MCP_DECISION_API_KEY 注入）
+    model: ""                   # 如 drex-latest、gemini-decision-1 或轻量 OpenAI 兼容模型
     timeout: 1500ms             # 决策硬超时，超时立即回退本地规则路由
     cache_ttl: 10m              # 决策结果缓存时长（0 表示不缓存）
     min_confidence: 0.55        # 低于该置信度时回退本地规则
     allow_strategy: true        # 是否允许决策模型在 strategy 未显式指定时升级为 fused/hedged
+    primary_failure_threshold: 3 # 主决策模型连续失败多少次后进入冷却期并直切备用模型
+    primary_cooldown: 5m        # 主决策模型冷却时长（到期自动探测恢复）
+    # 可选第二层备用决策模型（支持跨协议，如主 systemone -> 备 gemini / openai；不填 base_url/model 时不启用）
+    # 主模型快速报错（401/402/429/5xx 等）时当次自动切备；主模型超时时当次直接退本地 0ms 规则，避免双倍超时
+    fallback:
+      protocol: openai          # openai | gemini | systemone
+      base_url: ""              # 如 http://127.0.0.1:3000、https://generativelanguage.googleapis.com 或 https://api.siliconflow.com/v1
+      api_key: ""               # 可选 API Key / Bearer Token（或 WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY）
+      model: ""                 # 如 gemini-decision-1 或非思考轻量 Instruct 模型（如 Qwen/Qwen2.5-7B-Instruct）
+      timeout: 1800ms           # 留空默认沿用主 timeout
 
 fetch:
   # web_fetch 默认每次返回的最大字符数

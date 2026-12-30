@@ -66,7 +66,7 @@ providers:
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。
-- `decision_router`：可选外置决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。**注意**：开启后，未命中缓存且未显式指定 `provider`/`site:` 的查询文本会发送至配置的 `base_url`（不携带搜索引擎 API Key），可能触发 `fused` 策略、补全隐含 `time_range` 或改写查询词（经长度、控制字符与过滤符校验，不破坏原有过滤条件），并产生对应模型调用的额外延迟与费用；保持默认关闭即可完全避免。
+- `decision_router`：可选外置三层决策模型路由（默认关闭）。支持 `protocol: systemone`（`POST /v1/systemone`，如 `drex-latest`）、`protocol: gemini`（`POST /v1beta/decisions`，如 `gemini-decision-1`，直连 `generativelanguage.googleapis.com` 时自动使用 `x-goog-api-key`）与 `protocol: openai`（`POST /v1/chat/completions` JSON 输出，附带可选 Query 改写）；支持可选跨协议 `fallback` 备选模型、主模型连续故障冷却（`primary_failure_threshold` / `primary_cooldown`，带单飞半开恢复；不把调用方取消或 400/422 计为主故障）、回环地址直连免代理、硬超时静默回退本地规则、决策结果缓存、并在配置了知乎 Key 时按需自动调动 `zhihu` 站内搜索。**注意**：开启后，未命中缓存且未显式指定 `provider`/`site:` 的查询文本会发送至配置的 `base_url`（不携带搜索引擎 API Key），可能触发 `fused` 策略、补全隐含 `time_range` 或改写查询词（经长度、控制字符与过滤符校验，不破坏原有过滤条件），并产生对应模型调用的额外延迟与费用；保持默认关闭即可完全避免。`providers_status` 输出的 `base_url` / `fallback_base_url` 会自动剥离 userinfo 与 query 凭据。
 
 ### fetch
 
@@ -143,6 +143,11 @@ WEB_SEARCH_MCP_DECISION_BASE_URL
 WEB_SEARCH_MCP_DECISION_API_KEY
 WEB_SEARCH_MCP_DECISION_MODEL
 WEB_SEARCH_MCP_DECISION_TIMEOUT
+WEB_SEARCH_MCP_DECISION_FALLBACK_PROTOCOL
+WEB_SEARCH_MCP_DECISION_FALLBACK_BASE_URL
+WEB_SEARCH_MCP_DECISION_FALLBACK_API_KEY
+WEB_SEARCH_MCP_DECISION_FALLBACK_MODEL
+WEB_SEARCH_MCP_DECISION_FALLBACK_TIMEOUT
 JINA_API_KEY
 JINA_SEARCH_BASE_URL
 JINA_READER_BASE_URL
