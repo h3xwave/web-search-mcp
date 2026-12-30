@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -64,5 +65,77 @@ func TestHandleWebFetchExplainFlagOutputsRoutingTrace(t *testing.T) {
 	txt2 := res2.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(txt2, "Routing-Trace:") || !strings.Contains(txt2, `"provider":"keenable"`) || !strings.Contains(txt2, `"cached":true`) {
 		t.Fatalf("expected Routing-Trace with failover attempt and cached=true: %s", txt2)
+	}
+}
+
+func TestHandleWebFetchExplainFailureOutputsRoutingTrace(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	cfg.Fetch.AllowPrivateURLs = true
+	p := &stubFetchProvider{name: "keenable", fetchFn: func(context.Context, provider.FetchRequest) (*provider.FetchResponse, error) {
+		return nil, errors.New("upstream down")
+	}}
+	r := router.NewWithProviders(cfg, nil, []provider.Fetcher{p})
+	s := New(cfg, r)
+	res, _, err := s.handleWebFetch(context.Background(), nil, webFetchInput{URL: "https://example.com/fail", Explain: true})
+	if err != nil || res == nil || !res.IsError {
+		t.Fatalf("handleWebFetch error path err=%v res=%+v", err, res)
+	}
+	txt := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(txt, "Routing-Trace:") || !strings.Contains(txt, `"provider":"keenable"`) || !strings.Contains(txt, `"error":`) {
+		t.Fatalf("expected failure Routing-Trace, got: %s", txt)
+	}
+}
+
+func TestHandleWebFetchBatchExplainFailureOutputsRoutingTrace(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	cfg.Fetch.AllowPrivateURLs = true
+	p := &stubFetchProvider{name: "keenable", fetchFn: func(context.Context, provider.FetchRequest) (*provider.FetchResponse, error) {
+		return nil, errors.New("upstream down")
+	}}
+	r := router.NewWithProviders(cfg, nil, []provider.Fetcher{p})
+	s := New(cfg, r)
+	res, _, err := s.handleWebFetch(context.Background(), nil, webFetchInput{
+		URLs:    []string{"https://example.com/a", "https://example.com/b"},
+		Explain: true,
+	})
+	if err != nil || res == nil || !res.IsError {
+		t.Fatalf("batch failure err=%v res=%+v", err, res)
+	}
+	txt := res.Content[0].(*mcp.TextContent).Text
+	if strings.Count(txt, "Routing-Trace:") != 2 || !strings.Contains(txt, "all 2 URLs failed to fetch") {
+		t.Fatalf("expected one trace per failed batch item, got: %s", txt)
+	}
+}
+
+func TestHandleWebFetchBatchExplainPartialFailureCarriesFailedTrace(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.FetchOrder = []string{"keenable"}
+	cfg.Fetch.AllowPrivateURLs = true
+	p := &stubFetchProvider{name: "keenable", fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+		if strings.Contains(req.URL, "/bad") {
+			return nil, errors.New("bad target")
+		}
+		return &provider.FetchResponse{Provider: "keenable", URL: req.URL, Content: "good body"}, nil
+	}}
+	r := router.NewWithProviders(cfg, nil, []provider.Fetcher{p})
+	s := New(cfg, r)
+	res, _, err := s.handleWebFetch(context.Background(), nil, webFetchInput{
+		URLs:    []string{"https://example.com/good", "https://example.com/bad"},
+		Explain: true,
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("partial batch err=%v res=%+v", err, res)
+	}
+	txt := res.Content[0].(*mcp.TextContent).Text
+	if strings.Count(txt, "Routing-Trace:") != 2 || !strings.Contains(txt, "Batch Fetch: 1/2 succeeded") {
+		t.Fatalf("expected success and failed-item trace, got: %s", txt)
 	}
 }

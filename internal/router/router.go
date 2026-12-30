@@ -421,6 +421,9 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 	if req.ContextSize != "" && req.ContextSize != "low" && req.ContextSize != "medium" && req.ContextSize != "high" {
 		return nil, fmt.Errorf("invalid search_context_size %q (want low, medium, or high)", req.ContextSize)
 	}
+	if req.ContextSize == "" {
+		req.ContextSize = "medium"
+	}
 	if req.Query == "" {
 		return nil, errors.New("query is required")
 	}
@@ -903,6 +906,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 
 	var (
 		good       []*provider.SearchResponse
+		emptyResp  *provider.SearchResponse
 		failures   []string
 		graceTimer *time.Timer
 		graceCh    <-chan time.Time
@@ -927,6 +931,9 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 					Hits:      len(res.resp.Results),
 				})
 				good = append(good, res.resp)
+				if len(res.resp.Results) == 0 && emptyResp == nil {
+					emptyResp = res.resp
+				}
 				// Once the first provider succeeds, bound waiting for stragglers by fusion_grace.
 				if len(good) == 1 && received < fanout && r.cfg.Routing.FusionGrace > 0 {
 					graceTimer = time.NewTimer(r.cfg.Routing.FusionGrace)
@@ -956,15 +963,33 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 	}
 
 	if len(good) > 0 {
-		return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+		hasResults := false
+		for _, resp := range good {
+			if len(resp.Results) > 0 {
+				hasResults = true
+				break
+			}
+		}
+		if hasResults {
+			return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+		}
 	}
 
 	if len(chain) > fanout && ctx.Err() == nil {
 		resp, err := r.searchSequential(ctx, req, chain[fanout:], trace)
-		if err == nil {
-			return resp, nil
+		if err == nil && resp != nil {
+			if len(resp.Results) > 0 || emptyResp == nil {
+				return resp, nil
+			}
+			return emptyResp, nil
 		}
-		failures = append(failures, err.Error())
+		if err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+
+	if len(good) > 0 {
+		return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
 	}
 
 	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
@@ -1081,7 +1106,10 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 				break
 			}
 		}
-		return nil, fmt.Errorf("all fetch providers failed for %s (%s)", netutil.RedactURL(req.URL), strings.Join(failures, "; "))
+		return nil, &FetchError{
+			Err:   fmt.Errorf("all fetch providers failed for %s (%s)", netutil.RedactURL(req.URL), strings.Join(failures, "; ")),
+			Trace: trace,
+		}
 	})
 
 	var sfRes singleflight.Result
@@ -1135,6 +1163,13 @@ func (r *Router) fetchBatchInternal(ctx context.Context, reqs []provider.FetchRe
 				return
 			}
 			resp, err := r.fetchInternal(ctx, sub)
+			var trace *provider.RoutingTrace
+			if err != nil {
+				var fetchErr *FetchError
+				if errors.As(err, &fetchErr) {
+					trace = fetchErr.Trace
+				}
+			}
 			results[idx] = provider.BatchFetchItem{
 				URL:          sub.URL,
 				Response:     resp,
@@ -1143,6 +1178,7 @@ func (r *Router) fetchBatchInternal(ctx context.Context, reqs []provider.FetchRe
 				Prompt:       sub.Prompt,
 				ExtractDepth: sub.ExtractDepth,
 				MaxAgeHours:  sub.MaxAgeHours,
+				Trace:        trace,
 			}
 		}(i, req)
 	}
@@ -1884,10 +1920,20 @@ func isAuthOrChallengePath(rawURL string) bool {
 	if strings.HasPrefix(p, "/cdn-cgi/challenge") {
 		return true
 	}
-	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
-		switch seg {
-		case "signin", "sign-in", "login", "log-in", "unhuman", "captcha", "challenge":
-			return true
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	switch segs[0] {
+	case "signin", "sign-in", "login", "log-in", "unhuman", "captcha", "challenge":
+		return true
+	case "account", "accounts", "users", "user", "auth", "oauth", "sso":
+		if len(segs) > 1 {
+			switch segs[1] {
+			case "signin", "sign-in", "login", "log-in", "unhuman", "captcha", "challenge", "sign_in", "log_in":
+				return true
+			}
 		}
 	}
 	return false
@@ -1906,6 +1952,9 @@ func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) str
 	bodyRunes := len([]rune(strings.TrimSpace(resp.Content)))
 	titleLow := strings.ToLower(strings.TrimSpace(resp.Title))
 	if !reqIsAuth && bodyRunes < 800 && titleLow != "" {
+		if strings.HasPrefix(titleLow, "sign in to") {
+			return "blocked/challenge page (title matched \"sign in to\")"
+		}
 		for _, marker := range []string{
 			"just a moment",
 			"attention required",
@@ -1918,7 +1967,6 @@ func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) str
 			"验证您是真人",
 			"登录知乎",
 			"登录 - 知乎",
-			"sign in to",
 		} {
 			if strings.Contains(titleLow, marker) {
 				return fmt.Sprintf("blocked/challenge page (title matched %q)", marker)
@@ -1954,25 +2002,31 @@ func stripUTMParams(resp *provider.SearchResponse) {
 }
 
 func stripURLUTMParams(raw string) string {
-	if !strings.Contains(strings.ToLower(raw), "utm_") {
-		return raw
-	}
 	u, err := url.Parse(raw)
 	if err != nil || u.RawQuery == "" {
 		return raw
 	}
-	q := u.Query()
 	changed := false
-	for k := range q {
-		if strings.HasPrefix(strings.ToLower(k), "utm_") {
-			q.Del(k)
-			changed = true
+	parts := strings.Split(u.RawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		key := part
+		if i := strings.IndexByte(key, '='); i >= 0 {
+			key = key[:i]
 		}
+		if decoded, unescapeErr := url.QueryUnescape(key); unescapeErr == nil {
+			key = decoded
+		}
+		if strings.HasPrefix(strings.ToLower(key), "utm_") {
+			changed = true
+			continue
+		}
+		kept = append(kept, part)
 	}
 	if !changed {
 		return raw
 	}
-	u.RawQuery = q.Encode()
+	u.RawQuery = strings.Join(kept, "&")
 	return u.String()
 }
 

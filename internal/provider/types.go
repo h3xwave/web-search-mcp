@@ -29,7 +29,7 @@ type SearchRequest struct {
 	Mode           string // Keenable: "pro", "realtime"
 	NoCache        bool
 	Explain        bool
-	ContextSize    string // local output context budget: low | medium | high
+	ContextSize    string // local output context budget: low | medium | high (default medium)
 }
 
 var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
@@ -117,7 +117,6 @@ type FetchRequest struct {
 	ExtractDepth string // Tavily: "basic" | "advanced"
 	MaxAgeHours  *float64
 	MaxChars     int // Upstream ceiling requested when fetching full text
-	Explain      bool
 }
 
 // FetchResponse holds the full extracted Markdown/text of a page (before client-side offset slicing).
@@ -141,6 +140,7 @@ type BatchFetchItem struct {
 	Prompt       string         `json:"-"`
 	ExtractDepth string         `json:"-"`
 	MaxAgeHours  *float64       `json:"-"`
+	Trace        *RoutingTrace  `json:"trace,omitempty"`
 }
 
 // ProviderStatus reports runtime status for a single provider (strictly redacted).
