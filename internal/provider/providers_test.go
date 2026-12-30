@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -443,7 +444,6 @@ func TestNilAPIErrorReceiverIsSafe(t *testing.T) {
 		t.Fatalf("nil APIError receiver was not safe")
 	}
 }
-
 
 func TestLocalFetcherRejectsOversizedBodyAndRedactsURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
