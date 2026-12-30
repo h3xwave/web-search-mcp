@@ -137,7 +137,7 @@ func TestZhihuDefaultsAndValidation(t *testing.T) {
 	if cfg.Providers.Zhihu.BaseURL != "https://developer.zhihu.com" || cfg.Providers.Zhihu.SearchDB != "all" || cfg.Providers.Zhihu.KeyStrategy != "smart" {
 		t.Errorf("unexpected Zhihu defaults: %+v", cfg.Providers.Zhihu)
 	}
-	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,zhihu_global,exa,you,duck"; got != want {
+	if got, want := strings.Join(cfg.Routing.SearchOrder, ","), "keenable,tavily,firecrawl,zhihu_global,jina,exa,you,duck"; got != want {
 		t.Errorf("default search_order = %q, want %q", got, want)
 	}
 
@@ -356,4 +356,22 @@ func containsString(items []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestJinaEnvKeyEnablesDefaultProvider(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JINA_API_KEY", "jina-env-key")
+	t.Setenv("JINA_SEARCH_BASE_URL", "")
+	t.Setenv("JINA_READER_BASE_URL", "")
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.Providers.Jina.Enabled || cfg.Providers.Jina.APIKey != "jina-env-key" {
+		t.Fatalf("Jina should be enabled/configured from the environment: %+v", cfg.Providers.Jina)
+	}
 }

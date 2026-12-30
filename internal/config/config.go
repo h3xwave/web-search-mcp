@@ -90,14 +90,16 @@ type FetchConfig struct {
 }
 
 type ProvidersConfig struct {
-	QuotaRefreshInterval time.Duration  `yaml:"quota_refresh_interval"`
-	CooldownMax          time.Duration  `yaml:"cooldown_max"`
-	Keenable             KeenableConfig `yaml:"keenable"`
-	Tavily               TavilyConfig   `yaml:"tavily"`
-	Zhihu                ZhihuConfig    `yaml:"zhihu"`
-	Exa                  ExaConfig      `yaml:"exa"`
-	You                  YouConfig      `yaml:"you"`
-	Duck                 DuckConfig     `yaml:"duck"`
+	QuotaRefreshInterval time.Duration   `yaml:"quota_refresh_interval"`
+	CooldownMax          time.Duration   `yaml:"cooldown_max"`
+	Keenable             KeenableConfig  `yaml:"keenable"`
+	Tavily               TavilyConfig    `yaml:"tavily"`
+	Zhihu                ZhihuConfig     `yaml:"zhihu"`
+	Exa                  ExaConfig       `yaml:"exa"`
+	You                  YouConfig       `yaml:"you"`
+	Duck                 DuckConfig      `yaml:"duck"`
+	Jina                 JinaConfig      `yaml:"jina"`
+	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
 }
 
 type KeenableConfig struct {
@@ -160,12 +162,26 @@ type YouConfig struct {
 	SafeSearch  string   `yaml:"safe_search"`
 }
 
+type FirecrawlConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
+}
+
 type DuckConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	BaseURL    string `yaml:"base_url"`
 	Region     string `yaml:"region"`
 	SafeSearch string `yaml:"safe_search"`
 	UserAgent  string `yaml:"user_agent"`
+}
+
+type JinaConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	APIKey        string `yaml:"api_key"`
+	SearchBaseURL string `yaml:"search_base_url"`
+	ReaderBaseURL string `yaml:"reader_base_url"`
 }
 
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
@@ -185,8 +201,8 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "zhihu_global", "exa", "you", "duck"},
-			FetchOrder:         []string{"keenable", "tavily", "local"},
+			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "zhihu_global", "jina", "exa", "you", "duck"},
+			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
 			AdaptiveHedge:      true,
@@ -242,9 +258,11 @@ func Default() *Config {
 				BaseURL:     "https://developer.zhihu.com",
 				SearchDB:    "all",
 			},
-			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
-			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
-			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Exa:       ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
+			You:       YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
+			Duck:      DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Jina:      JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
+			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 		},
 	}
 }
@@ -288,6 +306,16 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := firstEnv("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"); v != "" {
+		cfg.Providers.Firecrawl.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_BASE_URL")); v != "" {
+		cfg.Providers.Firecrawl.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Firecrawl.KeyStrategy = v
+	}
+
 	if v := firstEnv("KEENABLE_API_KEYS", "KEENABLE_API_KEY"); v != "" {
 		cfg.Providers.Keenable.APIKeys = SplitKeys(v)
 	}
@@ -361,6 +389,15 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" {
 		cfg.Providers.Duck.UserAgent = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_API_KEY")); v != "" {
+		cfg.Providers.Jina.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_SEARCH_BASE_URL")); v != "" {
+		cfg.Providers.Jina.SearchBaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_READER_BASE_URL")); v != "" {
+		cfg.Providers.Jina.ReaderBaseURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
 		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
@@ -611,6 +648,13 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.You.SafeSearch == "" {
 		cfg.Providers.You.SafeSearch = "moderate"
 	}
+	cfg.Providers.Firecrawl.APIKeys = dedupeKeys(cfg.Providers.Firecrawl.APIKeys)
+	cfg.Providers.Firecrawl.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Firecrawl.BaseURL), "/")
+	if cfg.Providers.Firecrawl.BaseURL == "" {
+		cfg.Providers.Firecrawl.BaseURL = "https://api.firecrawl.dev/v2"
+	}
+	cfg.Providers.Firecrawl.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Firecrawl.KeyStrategy)
+
 	cfg.Providers.Duck.BaseURL = strings.TrimSpace(cfg.Providers.Duck.BaseURL)
 	if cfg.Providers.Duck.BaseURL == "" {
 		cfg.Providers.Duck.BaseURL = "https://html.duckduckgo.com/html/"
@@ -624,6 +668,15 @@ func normalize(cfg *Config, configDir string) {
 		cfg.Providers.Duck.UserAgent = defaultDuckUserAgent
 	} else {
 		cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent)
+	}
+	cfg.Providers.Jina.APIKey = strings.TrimSpace(cfg.Providers.Jina.APIKey)
+	cfg.Providers.Jina.SearchBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.SearchBaseURL), "/")
+	if cfg.Providers.Jina.SearchBaseURL == "" {
+		cfg.Providers.Jina.SearchBaseURL = "https://s.jina.ai"
+	}
+	cfg.Providers.Jina.ReaderBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.ReaderBaseURL), "/")
+	if cfg.Providers.Jina.ReaderBaseURL == "" {
+		cfg.Providers.Jina.ReaderBaseURL = "https://r.jina.ai"
 	}
 }
 
@@ -708,13 +761,13 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck":
+		case "keenable", "tavily", "firecrawl", "zhihu_global", "zhihu", "jina", "exa", "you", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, firecrawl, zhihu_global, zhihu, jina, exa, you, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
-		if p != "keenable" && p != "tavily" && p != "local" {
+		if p != "keenable" && p != "tavily" && p != "firecrawl" && p != "jina" && p != "local" {
 			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
 		}
 	}
