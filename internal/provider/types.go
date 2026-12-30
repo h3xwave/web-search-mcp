@@ -129,9 +129,13 @@ type FetchResponse struct {
 
 // BatchFetchItem holds the per-URL outcome of a concurrent FetchBatch call.
 type BatchFetchItem struct {
-	URL      string         `json:"url"`
-	Response *FetchResponse `json:"response,omitempty"`
-	Err      error          `json:"-"`
+	URL          string         `json:"url"`
+	Response     *FetchResponse `json:"response,omitempty"`
+	Err          error          `json:"-"`
+	Provider     string         `json:"-"`
+	Prompt       string         `json:"-"`
+	ExtractDepth string         `json:"-"`
+	MaxAgeHours  *float64       `json:"-"`
 }
 
 // ProviderStatus reports runtime status for a single provider (strictly redacted).
