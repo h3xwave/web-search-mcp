@@ -79,3 +79,22 @@ func TestFirecrawlRejectsEmptyInput(t *testing.T) {
 		t.Fatal("empty URL should fail")
 	}
 }
+
+
+func TestFirecrawlScrapeAcceptsMetadataTitleArray(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":{"markdown":"# Body","metadata":{"title":["First title","Second title"],"url":"https://example.com/final"}}}`))
+	}))
+	defer server.Close()
+	p := NewFirecrawl(config.FirecrawlConfig{
+		Enabled: true, APIKeys: []string{"fc-test"}, BaseURL: server.URL, KeyStrategy: "ordered",
+	}, server.Client(), time.Minute)
+	got, err := p.Fetch(context.Background(), FetchRequest{URL: "https://example.com"})
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if got.Title != "First title | Second title" {
+		t.Fatalf("title = %q, want joined metadata title", got.Title)
+	}
+}
