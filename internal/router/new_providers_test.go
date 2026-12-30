@@ -186,6 +186,7 @@ func TestRouterImageSearchFollowsWebSearchRoutingAndFailsOver(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.StateFile = ""
 	cfg.Routing.Policy = "adaptive"
+	cfg.Routing.SearchCacheTTL = 0
 	cfg.Routing.SearchOrder = []string{"keenable", "tavily", "duck"}
 	cfg.Providers.Tavily.BaseURL = srv.URL
 	cfg.Providers.Tavily.APIKeys = []string{"tvly-img-123456"}

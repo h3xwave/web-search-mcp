@@ -62,7 +62,7 @@ providers:
 
 - `policy`：`adaptive`、`ordered`、`round_robin`、`fastest`、`cheapest`。
 - `search_strategy`：`single`、`hedged`、`fused`、`auto`。
-- `search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`doubao`、`firecrawl`、`zhihu_global`、`yuanbao`、`jina`、`exa`、`you`、`searxng`、`duck`；也可显式加入 `zhihu`。`fetch_order` 支持 `keenable`、`tavily`、`firecrawl`、`jina`、`local`。
+- `search_order` / `image_search_order` / `fetch_order`：provider 顺序。默认 `search_order` 包含 `keenable`、`tavily`、`doubao`、`firecrawl`、`zhihu_global`、`yuanbao`、`jina`、`exa`、`you`、`searxng`、`duck`；也可显式加入 `zhihu`。`image_search_order` 可选（留空自动沿用 `search_order`），支持 `tavily`、`firecrawl`、`doubao`、`searxng`、`duck`（也可用 `WEB_SEARCH_MCP_IMAGE_SEARCH_ORDER` 覆盖）。`fetch_order` 支持 `keenable`、`tavily`、`firecrawl`、`jina`、`local`。
 - `search_cache_ttl`：搜索缓存 TTL；工具参数 `no_cache=true` 可以绕过。
 - `adaptive_hedge`、`hedge_delay`、`fusion_grace`：竞速和融合策略的延迟参数。
 - `query_hints`：默认 `true`，自动解析中英文 `site:`、时间词、语言（`zh`/`en`/`mixed`）与意图；在 `adaptive` 策略下中文查询会优先加权 `zhihu_global`，英文代码/学术查询优先加权 `keenable`/`tavily`/`exa`。

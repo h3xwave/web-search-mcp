@@ -165,11 +165,14 @@ type Provider interface {
 
 // ImageSearchRequest describes an image search request routed through configured providers.
 type ImageSearchRequest struct {
+	RequestID  string
 	Query      string
 	Count      int
-	Provider   string // "", "auto", "tavily", "duck"
+	Provider   string // "", "auto", "tavily", "firecrawl", "doubao", "searxng", "duck"
 	Region     string
 	SafeSearch string
+	NoCache    bool
+	Explain    bool
 }
 
 // ImageResult is an image URL plus its source page metadata.
@@ -190,6 +193,8 @@ type ImageSearchResponse struct {
 	Results   []ImageResult `json:"results"`
 	Elapsed   time.Duration `json:"-"`
 	ElapsedMs int64         `json:"elapsed_ms"`
+	Cached    bool          `json:"cached,omitempty"`
+	Trace     *RoutingTrace `json:"trace,omitempty"`
 }
 
 // ImageSearcher is implemented by providers that expose image search.
