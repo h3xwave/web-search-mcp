@@ -135,19 +135,19 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 		now = time.Now
 	}
 	r := &Router{
-		cfg:         cfg,
-		registry:    provider.NewRegistry(searchers, fetchers),
-		store:       state.NewStore(cfg.Server.StateFile),
-		searchStats: stats.NewTracker(now),
-		imageStats:  stats.NewTracker(now),
-		fetchStats:  stats.NewTracker(now),
-		fetchCache:  make(map[string]fetchCacheEntry),
-		searchCache: make(map[string]searchCacheEntry),
-		imageCache:  make(map[string]imageCacheEntry),
-		imageFlight: make(map[string]*imageFlightRef),
+		cfg:          cfg,
+		registry:     provider.NewRegistry(searchers, fetchers),
+		store:        state.NewStore(cfg.Server.StateFile),
+		searchStats:  stats.NewTracker(now),
+		imageStats:   stats.NewTracker(now),
+		fetchStats:   stats.NewTracker(now),
+		fetchCache:   make(map[string]fetchCacheEntry),
+		searchCache:  make(map[string]searchCacheEntry),
+		imageCache:   make(map[string]imageCacheEntry),
+		imageFlight:  make(map[string]*imageFlightRef),
 		searchFlight: make(map[string]*flightRef),
 		fetchFlight:  make(map[string]*flightRef),
-		now:         now,
+		now:          now,
 	}
 
 	r.searchCoordinator = &SearchCoordinator{router: r}
