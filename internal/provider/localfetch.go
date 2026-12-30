@@ -3,8 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -68,6 +68,7 @@ func (l *LocalFetcher) Status() ProviderStatus {
 
 func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
 	start := time.Now()
+	safeURL := netutil.RedactURL(req.URL)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
 	if err != nil {
@@ -82,17 +83,20 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	resp, err := l.client.Do(httpReq)
 	if err != nil {
-		return nil, NewTransportError("local", fmt.Errorf("local fetch %s: %w", req.URL, err))
+		return nil, NewTransportError("local", fmt.Errorf("local fetch %s: %s", safeURL, RedactAttemptError(err)))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, NewAPIError("local", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), fmt.Sprintf("HTTP %d for %s", resp.StatusCode, req.URL))
+		return nil, NewAPIError("local", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), fmt.Sprintf("HTTP %d for %s", resp.StatusCode, safeURL))
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalFetchBytes))
+	body, err := ReadBodyLimited(resp.Body, maxLocalFetchBytes)
 	if err != nil {
-		return nil, NewTransportError("local", fmt.Errorf("local fetch read body: %w", err))
+		if errors.Is(err, ErrResponseTooLarge) {
+			return nil, NewResponseError("local", "response exceeds maximum size", err)
+		}
+		return nil, NewTransportError("local", fmt.Errorf("local fetch read body: %s", RedactAttemptError(err)))
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -107,7 +111,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 	case isPlainTextMedia(mediaType):
 		text := strings.TrimSpace(string(body))
 		if text == "" {
-			return nil, NewRequestError("local", fmt.Sprintf("empty content for %s", finalURL))
+			return nil, NewRequestError("local", fmt.Sprintf("empty content for %s", netutil.RedactURL(finalURL)))
 		}
 		return &FetchResponse{
 			Provider: "local",
@@ -123,7 +127,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 			return nil, err
 		}
 		if strings.TrimSpace(md) == "" {
-			return nil, NewRequestError("local", fmt.Sprintf("extracted empty markdown for %s", finalURL))
+			return nil, NewRequestError("local", fmt.Sprintf("extracted empty markdown for %s", netutil.RedactURL(finalURL)))
 		}
 		return &FetchResponse{
 			Provider: "local",
@@ -134,7 +138,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 		}, nil
 
 	default:
-		return nil, NewRequestError("local", fmt.Sprintf("unsupported content-type %q for %s", mediaType, finalURL))
+		return nil, NewRequestError("local", fmt.Sprintf("unsupported content-type %q for %s", mediaType, netutil.RedactURL(finalURL)))
 	}
 }
 
