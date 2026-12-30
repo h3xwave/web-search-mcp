@@ -201,6 +201,10 @@ func (f *Firecrawl) Search(ctx context.Context, req SearchRequest) (*SearchRespo
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
+			if !apiErr.IsRetryable() {
+				f.pool.CancelAttempt(cand.Index)
+				return nil, err
+			}
 			if !f.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
 				return nil, err
 			}
@@ -232,7 +236,7 @@ func (f *Firecrawl) doSearch(ctx context.Context, apiKey, keyHint string, body f
 	}
 	var envelope firecrawlSearchResponse
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, "decode search response: "+err.Error(), err)
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "decode search response: "+err.Error(), err)
 	}
 	if !envelope.Success {
 		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, errorMessage(envelope.Error, "search response was not successful"))
@@ -275,7 +279,7 @@ func parseFirecrawlSearchData(raw json.RawMessage) ([]firecrawlSearchItem, error
 	if err := json.Unmarshal(raw, &direct); err == nil {
 		return direct, nil
 	}
-	return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, "search response data has no web results")
+	return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "search response data has no web results", nil)
 }
 
 func (f *Firecrawl) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
@@ -308,6 +312,10 @@ func (f *Firecrawl) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
+			if !apiErr.IsRetryable() {
+				f.pool.CancelAttempt(cand.Index)
+				return nil, err
+			}
 			if !f.pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message) {
 				return nil, err
 			}
@@ -326,14 +334,14 @@ func (f *Firecrawl) doFetch(ctx context.Context, apiKey, keyHint string, body fi
 	}
 	var parsed firecrawlScrapeResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, "decode scrape response: "+err.Error(), err)
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "decode scrape response: "+err.Error(), err)
 	}
 	if !parsed.Success {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, errorMessage(parsed.Error, "scrape response was not successful"))
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, errorMessage(parsed.Error, "scrape response was not successful"), nil)
 	}
 	content := strings.TrimSpace(parsed.Data.Markdown)
 	if content == "" {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, "scrape response has empty markdown")
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "scrape response has empty markdown", nil)
 	}
 	urlValue := strings.TrimSpace(parsed.Data.Metadata.SourceURL)
 	if urlValue == "" {
@@ -371,7 +379,9 @@ func (f *Firecrawl) postJSON(ctx context.Context, path, apiKey string, payload a
 		return nil, NewTransportError(firecrawlProviderName, err)
 	}
 	if len(raw) > firecrawlMaxResponseBytes {
-		return nil, NewAPIError(firecrawlProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "response exceeds maximum size", nil)
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, NewAPIError(
