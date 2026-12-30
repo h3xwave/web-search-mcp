@@ -3,6 +3,7 @@
 # 用法：复制本文件为 config.yaml 后填写 Key；config.yaml 与 state.json 已在 .gitignore 中忽略。
 # 也可以把 api_keys 留空，改用环境变量注入（多个 Key 用逗号、换行或分号分隔）：
 #   KEENABLE_API_KEY="keen_key1,keen_key2"
+#   FIRECRAWL_API_KEY="fc-key1,fc-key2"
 #   TAVILY_API_KEY="tvly-key1,tvly-key2,tvly-key3"
 #   ZHIHU_ACCESS_SECRET="your_access_secret"
 # ============================================================================
@@ -32,7 +33,7 @@ network:
   proxy: auto
 
 routing:
-  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | zhihu_global | exa | you | duck | zhihu
+  # 搜索 provider 优先级（配置了哪个就启用哪个）：keenable | tavily | firecrawl | zhihu_global | exa | you | duck | zhihu
   search_order:
     - keenable
     - tavily
@@ -41,7 +42,7 @@ routing:
     - you
     - duck
     # - zhihu              # 可选知乎站内搜索（20 元/千次，对比 zhihu_global 为 5 元/千次）
-  # 抓取正文 provider 优先级：keenable | tavily | local（本地正文提取兜底）
+  # 抓取正文 provider 优先级：keenable | tavily | firecrawl | local（本地正文提取兜底）
   fetch_order:
     - keenable
     - tavily
@@ -160,6 +161,13 @@ providers:
     country: ""                 # 可选国家代码，如 US
     language: ""                # 可选语言代码，如 zh-hans
     safe_search: moderate       # off | moderate | strict
+
+  firecrawl:
+    enabled: true
+    # Firecrawl API Key 列表；也可以通过 FIRECRAWL_API_KEY 注入
+    api_keys: []
+    key_strategy: smart
+    base_url: https://api.firecrawl.dev/v2
 
   duck:
     enabled: true
