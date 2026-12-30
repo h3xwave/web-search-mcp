@@ -364,15 +364,91 @@ func TestJinaEnvKeyEnablesDefaultProvider(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("JINA_API_KEYS", "")
 	t.Setenv("JINA_API_KEY", "jina-env-key")
+	t.Setenv("JINA_KEY_STRATEGY", "")
 	t.Setenv("JINA_SEARCH_BASE_URL", "")
 	t.Setenv("JINA_READER_BASE_URL", "")
 	cfg, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("Load() unexpected error: %v", err)
 	}
-	if !cfg.Providers.Jina.Enabled || cfg.Providers.Jina.APIKey != "jina-env-key" {
+	if !cfg.Providers.Jina.Enabled || strings.Join(cfg.Providers.Jina.APIKeys, ",") != "jina-env-key" || cfg.Providers.Jina.APIKey != "" || cfg.Providers.Jina.KeyStrategy != "smart" {
 		t.Fatalf("Jina should be enabled/configured from the environment: %+v", cfg.Providers.Jina)
+	}
+}
+
+func TestJinaMultiKeyConfigBackwardCompatAndEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlData := `
+providers:
+  jina:
+    enabled: true
+    api_key: "jina_legacy_1"
+    api_keys:
+      - "jina_pool_1, jina_pool_2"
+      - "jina_legacy_1"
+    key_strategy: round_robin
+    search_base_url: https://s.jina.ai/
+    reader_base_url: https://r.jina.ai/
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"JINA_API_KEYS", "JINA_API_KEY", "JINA_KEY_STRATEGY", "JINA_SEARCH_BASE_URL", "JINA_READER_BASE_URL"} {
+		t.Setenv(name, "")
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if got, want := strings.Join(cfg.Providers.Jina.APIKeys, ","), "jina_pool_1,jina_pool_2,jina_legacy_1"; got != want {
+		t.Fatalf("Jina APIKeys = %q, want %q", got, want)
+	}
+	if cfg.Providers.Jina.APIKey != "" {
+		t.Fatalf("expected legacy singular api_key to be normalized away, got %q", cfg.Providers.Jina.APIKey)
+	}
+	if cfg.Providers.Jina.KeyStrategy != "round_robin" {
+		t.Fatalf("Jina KeyStrategy = %q, want round_robin", cfg.Providers.Jina.KeyStrategy)
+	}
+
+	// Legacy YAML with only api_key still works.
+	legacyPath := filepath.Join(dir, "legacy.yaml")
+	if err := os.WriteFile(legacyPath, []byte("providers:\n  jina:\n    api_key: jina_only_legacy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyCfg, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load(legacy) unexpected error: %v", err)
+	}
+	if got, want := strings.Join(legacyCfg.Providers.Jina.APIKeys, ","), "jina_only_legacy"; got != want {
+		t.Fatalf("legacy Jina APIKeys = %q, want %q", got, want)
+	}
+
+	// JINA_API_KEY overrides YAML (including legacy api_key) and splits comma-separated keys.
+	t.Setenv("JINA_API_KEY", "jina_env_1, jina_env_2, jina_env_1")
+	cfgEnv1, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with JINA_API_KEY error: %v", err)
+	}
+	if got, want := strings.Join(cfgEnv1.Providers.Jina.APIKeys, ","), "jina_env_1,jina_env_2"; got != want {
+		t.Fatalf("JINA_API_KEY override = %q, want %q", got, want)
+	}
+
+	// JINA_API_KEYS takes precedence over JINA_API_KEY; JINA_KEY_STRATEGY overrides strategy.
+	t.Setenv("JINA_API_KEYS", "jina_multi_1, jina_multi_2")
+	t.Setenv("JINA_KEY_STRATEGY", "ordered")
+	cfgEnv2, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() with JINA_API_KEYS error: %v", err)
+	}
+	if got, want := strings.Join(cfgEnv2.Providers.Jina.APIKeys, ","), "jina_multi_1,jina_multi_2"; got != want {
+		t.Fatalf("JINA_API_KEYS override = %q, want %q", got, want)
+	}
+	if cfgEnv2.Providers.Jina.KeyStrategy != "ordered" {
+		t.Fatalf("JINA_KEY_STRATEGY override = %q, want ordered", cfgEnv2.Providers.Jina.KeyStrategy)
 	}
 }
 

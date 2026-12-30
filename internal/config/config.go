@@ -211,10 +211,23 @@ type DuckConfig struct {
 }
 
 type JinaConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	APIKey        string `yaml:"api_key"`
-	SearchBaseURL string `yaml:"search_base_url"`
-	ReaderBaseURL string `yaml:"reader_base_url"`
+	Enabled       bool     `yaml:"enabled"`
+	APIKey        string   `yaml:"api_key"`  // single key shorthand (legacy / backward-compatible)
+	APIKeys       []string `yaml:"api_keys"` // multi-key pool
+	KeyStrategy   string   `yaml:"key_strategy"`
+	SearchBaseURL string   `yaml:"search_base_url"`
+	ReaderBaseURL string   `yaml:"reader_base_url"`
+}
+
+// Keys returns the deduplicated list of configured Jina API keys, combining
+// api_keys with the legacy singular api_key field.
+func (c JinaConfig) Keys() []string {
+	keys := make([]string, 0, len(c.APIKeys)+1)
+	keys = append(keys, c.APIKeys...)
+	if k := strings.TrimSpace(c.APIKey); k != "" {
+		keys = append(keys, k)
+	}
+	return dedupeKeys(keys)
 }
 
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
@@ -294,7 +307,7 @@ func Default() *Config {
 			Exa:       ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
 			You:       YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
 			Duck:      DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
-			Jina:      JinaConfig{Enabled: true, SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
+			Jina:      JinaConfig{Enabled: true, KeyStrategy: "smart", SearchBaseURL: "https://s.jina.ai", ReaderBaseURL: "https://r.jina.ai"},
 			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 			Yuanbao:   YuanbaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.wsa.cloud.tencent.com", Switch: "open_summary"},
@@ -470,8 +483,12 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" {
 		cfg.Providers.Duck.UserAgent = v
 	}
-	if v := strings.TrimSpace(os.Getenv("JINA_API_KEY")); v != "" {
-		cfg.Providers.Jina.APIKey = v
+	if v := firstEnv("JINA_API_KEYS", "JINA_API_KEY"); v != "" {
+		cfg.Providers.Jina.APIKeys = SplitKeys(v)
+		cfg.Providers.Jina.APIKey = ""
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Jina.KeyStrategy = v
 	}
 	if v := strings.TrimSpace(os.Getenv("JINA_SEARCH_BASE_URL")); v != "" {
 		cfg.Providers.Jina.SearchBaseURL = v
@@ -781,7 +798,9 @@ func normalize(cfg *Config, configDir string) {
 	} else {
 		cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent)
 	}
-	cfg.Providers.Jina.APIKey = strings.TrimSpace(cfg.Providers.Jina.APIKey)
+	cfg.Providers.Jina.APIKeys = cfg.Providers.Jina.Keys()
+	cfg.Providers.Jina.APIKey = ""
+	cfg.Providers.Jina.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Jina.KeyStrategy)
 	cfg.Providers.Jina.SearchBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.SearchBaseURL), "/")
 	if cfg.Providers.Jina.SearchBaseURL == "" {
 		cfg.Providers.Jina.SearchBaseURL = "https://s.jina.ai"

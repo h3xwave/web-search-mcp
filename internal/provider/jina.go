@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/keypool"
+	"github.com/h3xwave/web-search-mcp/internal/state"
 )
 
 const (
@@ -21,35 +24,59 @@ const (
 
 var jinaURLPattern = regexp.MustCompile("https?://[^\\s<>\"')]+")
 
-// Jina implements Searcher and Fetcher using Jina's Search and Reader APIs.
+// Jina implements Searcher, Fetcher, and PoolAware using Jina's Search and Reader APIs.
 type Jina struct {
 	cfg    config.JinaConfig
+	pool   *keypool.Pool
 	client *http.Client
 }
 
 var (
-	_ Searcher = (*Jina)(nil)
-	_ Fetcher  = (*Jina)(nil)
+	_ Searcher  = (*Jina)(nil)
+	_ Fetcher   = (*Jina)(nil)
+	_ PoolAware = (*Jina)(nil)
 )
 
-// NewJina constructs a Jina provider.
-func NewJina(cfg config.JinaConfig, client *http.Client) *Jina {
-	return &Jina{cfg: cfg, client: client}
+// NewJina constructs a Jina provider with a multi-key pool.
+func NewJina(cfg config.JinaConfig, client *http.Client, maxCooldown time.Duration) *Jina {
+	return &Jina{
+		cfg:    cfg,
+		pool:   keypool.NewWithOptions(jinaProviderName, cfg.Keys(), cfg.KeyStrategy, maxCooldown, time.Now),
+		client: client,
+	}
 }
 
 func (j *Jina) Name() string { return jinaProviderName }
 
 func (j *Jina) Configured() bool {
-	return j.cfg.Enabled && strings.TrimSpace(j.cfg.APIKey) != ""
+	return j.cfg.Enabled && j.pool.Len() > 0
 }
 
+func (j *Jina) Headroom() (int, int, float64) { return j.pool.Headroom() }
+
+func (j *Jina) ExportKeyState() map[string]state.KeySnapshot {
+	return j.pool.ExportState()
+}
+
+func (j *Jina) ImportKeyState(saved map[string]state.KeySnapshot) {
+	j.pool.ImportState(saved)
+}
+
+func (j *Jina) SetOnKeyStateChange(fn func()) { j.pool.SetOnChange(fn) }
+
 func (j *Jina) Status() ProviderStatus {
+	healthy, total, ratio := j.Headroom()
 	return ProviderStatus{
-		Name:       jinaProviderName,
-		Enabled:    j.cfg.Enabled,
-		Configured: j.Configured(),
-		Supports:   []string{"search", "fetch"},
-		BaseURL:    j.searchBaseURL(),
+		Name:        jinaProviderName,
+		Enabled:     j.cfg.Enabled,
+		Configured:  j.Configured(),
+		Supports:    []string{"search", "fetch"},
+		BaseURL:     j.searchBaseURL(),
+		KeyStrategy: j.pool.Strategy(),
+		HealthyKeys: healthy,
+		TotalKeys:   total,
+		QuotaRatio:  math.Round(ratio*1000) / 1000,
+		Keys:        j.pool.Snapshot(),
 	}
 }
 
@@ -87,10 +114,10 @@ type jinaReaderResponse struct {
 	} `json:"data"`
 }
 
-// Search searches the web through s.jina.ai and normalizes the plain-text result list.
+// Search searches the web through s.jina.ai with key rotation and normalizes the plain-text result list.
 func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
 	if !j.Configured() {
-		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")
+		return nil, errors.New("jina is not configured (set JINA_API_KEY, JINA_API_KEYS, or providers.jina.api_keys)")
 	}
 	q := strings.TrimSpace(req.Query)
 	if q == "" {
@@ -106,9 +133,19 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	if count > 20 {
 		count = 20
 	}
-	start := time.Now()
 	body := jinaSearchBody{Query: q, Count: count}
-	raw, err := j.postJSON(ctx, j.searchBaseURL()+"/search", body, "text/plain")
+	return runKeyedPool(ctx, j.pool, func(cand keypool.Candidate) (*SearchResponse, time.Duration, error) {
+		resp, err := j.doSearch(ctx, cand.Key, cand.Masked, body, count)
+		if err != nil {
+			return nil, 0, err
+		}
+		return resp, resp.Elapsed, nil
+	})
+}
+
+func (j *Jina) doSearch(ctx context.Context, apiKey, keyHint string, body jinaSearchBody, count int) (*SearchResponse, error) {
+	start := time.Now()
+	raw, err := j.postJSON(ctx, j.searchBaseURL()+"/search", apiKey, body, "text/plain")
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +155,8 @@ func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, 
 	}
 	return &SearchResponse{
 		Provider: jinaProviderName,
-		KeyHint:  config.MaskKey(j.cfg.APIKey),
-		Query:    q,
+		KeyHint:  keyHint,
+		Query:    body.Query,
 		Results:  results,
 		Elapsed:  time.Since(start),
 	}, nil
@@ -179,17 +216,28 @@ func validateJinaSearchConstraints(req SearchRequest) error {
 	return nil
 }
 
-// Fetch reads a URL as LLM-friendly Markdown through r.jina.ai.
+// Fetch reads a URL as LLM-friendly Markdown through r.jina.ai with key rotation.
 func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
 	if !j.Configured() {
-		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")
+		return nil, errors.New("jina is not configured (set JINA_API_KEY, JINA_API_KEYS, or providers.jina.api_keys)")
 	}
 	target := strings.TrimSpace(req.URL)
 	if target == "" {
 		return nil, NewRequestError(jinaProviderName, "url is required")
 	}
+	body := jinaReaderBody{URL: target}
+	return runKeyedPool(ctx, j.pool, func(cand keypool.Candidate) (*FetchResponse, time.Duration, error) {
+		resp, err := j.doFetch(ctx, cand.Key, cand.Masked, body, target)
+		if err != nil {
+			return nil, 0, err
+		}
+		return resp, resp.Elapsed, nil
+	})
+}
+
+func (j *Jina) doFetch(ctx context.Context, apiKey, keyHint string, body jinaReaderBody, fallbackURL string) (*FetchResponse, error) {
 	start := time.Now()
-	raw, err := j.postJSON(ctx, j.readerBaseURL()+"/", jinaReaderBody{URL: target}, "application/json")
+	raw, err := j.postJSON(ctx, j.readerBaseURL()+"/", apiKey, body, "application/json")
 	if err != nil {
 		return nil, err
 	}
@@ -199,9 +247,10 @@ func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, err
 	}
 	content := parsed.Data.Content
 	if strings.TrimSpace(content) == "" {
-		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina Reader returned empty content")
+		return nil, NewAPIErrorWithPolicy(jinaProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Jina Reader returned empty content", nil)
 	}
 	title := strings.TrimSpace(parsed.Data.Title)
+	target := fallbackURL
 	if parsed.Data.URL != "" {
 		target = parsed.Data.URL
 	}
@@ -210,7 +259,7 @@ func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, err
 	}
 	return &FetchResponse{
 		Provider: jinaProviderName,
-		KeyHint:  config.MaskKey(j.cfg.APIKey),
+		KeyHint:  keyHint,
 		URL:      target,
 		Title:    title,
 		Content:  content,
@@ -218,7 +267,7 @@ func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, err
 	}, nil
 }
 
-func (j *Jina) postJSON(ctx context.Context, endpoint string, payload any, accept string) ([]byte, error) {
+func (j *Jina) postJSON(ctx context.Context, endpoint, apiKey string, payload any, accept string) ([]byte, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return nil, NewRequestError(jinaProviderName, "marshal request body", err)
@@ -229,7 +278,7 @@ func (j *Jina) postJSON(ctx context.Context, endpoint string, payload any, accep
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", accept)
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(j.cfg.APIKey))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	if endpoint == j.searchBaseURL()+"/search" {
 		req.Header.Set("X-Respond-With", "no-content")
 	}
@@ -248,11 +297,16 @@ func (j *Jina) postJSON(ctx context.Context, endpoint string, payload any, accep
 		}
 		return nil, NewTransportError(jinaProviderName, err)
 	}
-	if len(raw) > jinaMaxResponseBytes {
-		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
+	if len(raw) > jinaMaxResponseBytes && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil, NewResponseError(jinaProviderName, "response exceeds maximum size", ErrResponseTooLarge)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, NewAPIError(jinaProviderName, resp.StatusCode, 0, extractErrorMessage(raw, resp.Status))
+		return nil, NewAPIError(
+			jinaProviderName,
+			resp.StatusCode,
+			keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			extractErrorMessage(raw, resp.Status),
+		)
 	}
 	return raw, nil
 }

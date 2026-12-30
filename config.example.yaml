@@ -204,8 +204,9 @@ providers:
 
   jina:
     enabled: true
-    # Jina API key（也可通过 JINA_API_KEY 环境变量注入；本 provider 需配置 Key 才启用 Search 与 Reader）
-    api_key: ""
+    # Jina API Key 列表（也兼容旧单字段 api_key，或通过 JINA_API_KEY / JINA_API_KEYS 注入；需配置 Key 才启用 Search 与 Reader）
+    api_keys: []
+    key_strategy: smart         # smart | least_used | round_robin | ordered
     search_base_url: https://s.jina.ai
     reader_base_url: https://r.jina.ai
 
