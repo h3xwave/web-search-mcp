@@ -481,7 +481,9 @@ func TestFetchFailureRedactsURLAndProviderError(t *testing.T) {
 	stub := &stubProvider{
 		name:       "keenable",
 		configured: true,
-		searchFn:   func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) { return nil, errors.New("unused") },
+		searchFn: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+			return nil, errors.New("unused")
+		},
 		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
 			return nil, fmt.Errorf("upstream GET %s failed", req.URL)
 		},
