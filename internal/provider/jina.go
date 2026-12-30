@@ -1,0 +1,272 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/h3xwave/web-search-mcp/internal/config"
+)
+
+const (
+	jinaProviderName     = "jina"
+	jinaMaxResponseBytes = 8 << 20
+)
+
+var jinaURLPattern = regexp.MustCompile("https?://[^\\s<>\"')]+")
+
+// Jina implements Searcher and Fetcher using Jina's Search and Reader APIs.
+type Jina struct {
+	cfg    config.JinaConfig
+	client *http.Client
+}
+
+var (
+	_ Searcher = (*Jina)(nil)
+	_ Fetcher  = (*Jina)(nil)
+)
+
+// NewJina constructs a Jina provider.
+func NewJina(cfg config.JinaConfig, client *http.Client) *Jina {
+	return &Jina{cfg: cfg, client: client}
+}
+
+func (j *Jina) Name() string { return jinaProviderName }
+
+func (j *Jina) Configured() bool {
+	return j.cfg.Enabled && strings.TrimSpace(j.cfg.APIKey) != ""
+}
+
+func (j *Jina) Status() ProviderStatus {
+	return ProviderStatus{
+		Name:       jinaProviderName,
+		Enabled:    j.cfg.Enabled,
+		Configured: j.Configured(),
+		Supports:   []string{"search", "fetch"},
+		BaseURL:    j.searchBaseURL(),
+	}
+}
+
+func (j *Jina) searchBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(j.cfg.SearchBaseURL), "/")
+	if base == "" {
+		return "https://s.jina.ai"
+	}
+	return base
+}
+
+func (j *Jina) readerBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(j.cfg.ReaderBaseURL), "/")
+	if base == "" {
+		return "https://r.jina.ai"
+	}
+	return base
+}
+
+type jinaSearchBody struct {
+	Query string `json:"q"`
+	Count int    `json:"num,omitempty"`
+	Page  int    `json:"page,omitempty"`
+}
+
+type jinaReaderBody struct {
+	URL string `json:"url"`
+}
+
+type jinaReaderResponse struct {
+	Data struct {
+		Content string `json:"content"`
+		Title   string `json:"title"`
+		URL     string `json:"url"`
+	} `json:"data"`
+}
+
+// Search searches the web through s.jina.ai and normalizes the plain-text result list.
+func (j *Jina) Search(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
+	if !j.Configured() {
+		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return nil, NewRequestError(jinaProviderName, "query is required")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 10
+	}
+	if count > 20 {
+		count = 20
+	}
+	body := jinaSearchBody{Query: q, Count: count}
+	raw, err := j.postJSON(ctx, j.searchBaseURL()+"/search", body, "text/plain")
+	if err != nil {
+		return nil, err
+	}
+	results := parseJinaSearchText(string(raw), count)
+	if len(results) == 0 {
+		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina returned no parseable search results")
+	}
+	return &SearchResponse{
+		Provider: jinaProviderName,
+		KeyHint:  config.MaskKey(j.cfg.APIKey),
+		Query:    q,
+		Results:  results,
+	}, nil
+}
+
+// Fetch reads a URL as LLM-friendly Markdown through r.jina.ai.
+func (j *Jina) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+	if !j.Configured() {
+		return nil, errors.New("jina is not configured (set JINA_API_KEY or providers.jina.api_key)")
+	}
+	target := strings.TrimSpace(req.URL)
+	if target == "" {
+		return nil, NewRequestError(jinaProviderName, "url is required")
+	}
+	start := time.Now()
+	raw, err := j.postJSON(ctx, j.readerBaseURL()+"/", jinaReaderBody{URL: target}, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	var parsed jinaReaderResponse
+	content := string(raw)
+	title := ""
+	if err := json.Unmarshal(raw, &parsed); err == nil && strings.TrimSpace(parsed.Data.Content) != "" {
+		content = parsed.Data.Content
+		title = strings.TrimSpace(parsed.Data.Title)
+		if parsed.Data.URL != "" {
+			target = parsed.Data.URL
+		}
+	}
+	if strings.TrimSpace(content) == "" {
+		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "Jina Reader returned empty content")
+	}
+	if title == "" {
+		title = ExtractMarkdownTitle(content)
+	}
+	return &FetchResponse{
+		Provider: jinaProviderName,
+		KeyHint:  config.MaskKey(j.cfg.APIKey),
+		URL:      target,
+		Title:    title,
+		Content:  content,
+		Elapsed:  time.Since(start),
+	}, nil
+}
+
+func (j *Jina) postJSON(ctx context.Context, endpoint string, payload any, accept string) ([]byte, error) {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, NewRequestError(jinaProviderName, "marshal request body", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return nil, NewRequestError(jinaProviderName, "create request", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", accept)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(j.cfg.APIKey))
+	if endpoint == j.searchBaseURL()+"/search" {
+		req.Header.Set("X-Respond-With", "no-content")
+	}
+	resp, err := j.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, NewTransportError(jinaProviderName, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, jinaMaxResponseBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, NewTransportError(jinaProviderName, err)
+	}
+	if len(raw) > jinaMaxResponseBytes {
+		return nil, NewAPIError(jinaProviderName, http.StatusBadGateway, 0, "response exceeds maximum size")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, NewAPIError(jinaProviderName, resp.StatusCode, 0, extractErrorMessage(raw, resp.Status))
+	}
+	return raw, nil
+}
+
+func parseJinaSearchText(raw string, limit int) []SearchResult {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var out []SearchResult
+	var current SearchResult
+	var snippet []string
+	flush := func() {
+		if current.URL == "" {
+			if match := jinaURLPattern.FindString(strings.Join(snippet, " ")); match != "" {
+				current.URL = strings.TrimRight(match, ".,;:)]")
+			}
+		}
+		if current.Title == "" && current.URL != "" {
+			current.Title = current.URL
+		}
+		current.Snippet = strings.TrimSpace(strings.Join(snippet, " "))
+		if current.URL != "" {
+			current.Sources = []string{jinaProviderName}
+			out = append(out, current)
+		}
+		current = SearchResult{}
+		snippet = nil
+	}
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			if current.URL != "" {
+				flush()
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			if current.URL != "" {
+				flush()
+			}
+			current.Title = strings.TrimSpace(strings.TrimPrefix(line, "## "))
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "title:") {
+			current.Title = strings.TrimSpace(line[len("title:"):])
+			continue
+		}
+		if strings.HasPrefix(lower, "url:") {
+			current.URL = strings.TrimSpace(line[len("url:"):])
+			continue
+		}
+		if strings.HasPrefix(lower, "published:") {
+			current.PublishedAt = strings.TrimSpace(line[len("published:"):])
+			continue
+		}
+		if match := jinaURLPattern.FindString(line); match != "" && current.URL == "" {
+			current.URL = strings.TrimRight(match, ".,;:)]")
+			rest := strings.TrimSpace(strings.TrimSuffix(line, match))
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, "-"))
+			if rest != "" && current.Title == "" {
+				current.Title = rest
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "### ") {
+			snippet = append(snippet, line)
+		}
+	}
+	if current.URL != "" {
+		flush()
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
