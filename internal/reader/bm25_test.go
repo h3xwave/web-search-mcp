@@ -73,3 +73,19 @@ func TestBM25BreadcrumbDoesNotOutrankSubstantiveSection(t *testing.T) {
 		t.Fatalf("expected only substantive section s1 (dropping low-score 7-char breadcrumb s0), got %+v", res.Selected)
 	}
 }
+
+func TestParseChineseHeadingsWithoutSpace(t *testing.T) {
+	md := "#主标题不当标题\n正文开篇\n\n##一、背景介绍\n这里是中文背景说明。\n\n###二、架构设计\n#hashtag 不是标题\n详细架构内容。\n"
+	doc := Parse(md)
+	var headings []string
+	for _, s := range doc.Sections {
+		headings = append(headings, s.Heading)
+	}
+	joined := strings.Join(headings, " | ")
+	if !strings.Contains(joined, "一、背景介绍") || !strings.Contains(joined, "二、架构设计") {
+		t.Fatalf("expected CJK ## headings parsed, got: %s", joined)
+	}
+	if strings.Contains(joined, "主标题不当标题") || strings.Contains(joined, "hashtag") {
+		t.Fatalf("single-# tags must not be parsed as headings, got: %s", joined)
+	}
+}

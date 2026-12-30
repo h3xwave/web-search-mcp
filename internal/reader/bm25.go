@@ -365,10 +365,23 @@ func parseATXHeading(line string) (int, string, bool) {
 	for lvl < len(line) && lvl < 6 && line[lvl] == '#' {
 		lvl++
 	}
-	if lvl == 0 || lvl >= len(line) || line[lvl] != ' ' {
+	if lvl == 0 || lvl >= len(line) {
 		return 0, "", false
 	}
-	title := strings.TrimSpace(strings.TrimRight(line[lvl+1:], "# "))
+	rest := line[lvl:]
+	if rest[0] == ' ' {
+		rest = rest[1:]
+	} else if lvl >= 2 {
+		// Accept CJK headings written without a space after "##" (e.g. "##一、概述")
+		// while keeping "#tag" and "#123" as plain text.
+		r := []rune(rest)[0]
+		if !unicode.Is(unicode.Han, r) {
+			return 0, "", false
+		}
+	} else {
+		return 0, "", false
+	}
+	title := strings.TrimSpace(strings.TrimRight(rest, "# "))
 	if title == "" {
 		return 0, "", false
 	}

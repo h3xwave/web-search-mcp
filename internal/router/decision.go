@@ -225,6 +225,20 @@ func isLoopbackURL(raw string) bool {
 	return false
 }
 
+func redactDecisionStatusURL(raw string) string {
+	redacted := netutil.RedactURL(raw)
+	if redacted == "" {
+		return ""
+	}
+	if isLoopbackURL(raw) {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Scheme != "" {
+			return u.Scheme + "://loopback"
+		}
+		return "loopback"
+	}
+	return redacted
+}
+
 func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d == nil {
 		return nil
@@ -233,7 +247,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 		Enabled:            d.cfg.Enabled,
 		Protocol:           d.primary.protocol,
 		Model:              d.primary.model,
-		BaseURL:            netutil.RedactURL(d.primary.baseURL),
+		BaseURL:            redactDecisionStatusURL(d.primary.baseURL),
 		PrimaryCoolingDown: d.isPrimaryCoolingDown(d.now()),
 		Calls:              d.calls.Load(),
 		Applied:            d.applied.Load(),
@@ -243,7 +257,7 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	if d.fallback != nil {
 		st.FallbackProtocol = d.fallback.protocol
 		st.FallbackModel = d.fallback.model
-		st.FallbackBaseURL = netutil.RedactURL(d.fallback.baseURL)
+		st.FallbackBaseURL = redactDecisionStatusURL(d.fallback.baseURL)
 		st.FallbackModelCalls = d.fallbackModelCalls.Load()
 		st.FallbackModelApplied = d.fallbackModelApplied.Load()
 	}

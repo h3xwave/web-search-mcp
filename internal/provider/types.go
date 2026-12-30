@@ -29,7 +29,7 @@ type SearchRequest struct {
 	Mode           string // Keenable: "pro", "realtime"
 	NoCache        bool
 	Explain        bool
-	ContextSize    string // local output context budget: low | medium | high
+	ContextSize    string // local output context budget: low | medium | high (default medium)
 }
 
 var attemptURLPattern = regexp.MustCompile(`https?://[^\s;,)]+`)
@@ -112,7 +112,7 @@ type SearchResponse struct {
 type FetchRequest struct {
 	RequestID    string
 	URL          string
-	Provider     string // "", "auto", "keenable", "tavily", "local"
+	Provider     string // "", "auto", "keenable", "tavily", "firecrawl", "jina", "local"
 	Prompt       string // Optional extraction prompt (Keenable prompt / Tavily query)
 	ExtractDepth string // Tavily: "basic" | "advanced"
 	MaxAgeHours  *float64
@@ -128,6 +128,7 @@ type FetchResponse struct {
 	Content  string        `json:"content"`
 	Cached   bool          `json:"cached,omitempty"`
 	Elapsed  time.Duration `json:"elapsed_ms"`
+	Trace    *RoutingTrace `json:"trace,omitempty"`
 }
 
 // BatchFetchItem holds the per-URL outcome of a concurrent FetchBatch call.
@@ -139,6 +140,7 @@ type BatchFetchItem struct {
 	Prompt       string         `json:"-"`
 	ExtractDepth string         `json:"-"`
 	MaxAgeHours  *float64       `json:"-"`
+	Trace        *RoutingTrace  `json:"trace,omitempty"`
 }
 
 // ProviderStatus reports runtime status for a single provider (strictly redacted).
