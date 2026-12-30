@@ -74,10 +74,12 @@ type webSearchInput struct {
 
 type imageSearchInput struct {
 	Query      string `json:"query" jsonschema:"Image search query"`
-	Count      int    `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10)"`
-	Provider   string `json:"provider,omitempty" jsonschema:"Optional provider override: auto, tavily, or duck (defaults to active web_search routing)"`
-	Region     string `json:"region,omitempty" jsonschema:"Optional region hint (e.g. us-en for DuckDuckGo)"`
+	Count      int    `json:"count,omitempty" jsonschema:"Number of image results (1-20, default 10; Doubao caps at 5)"`
+	Provider   string `json:"provider,omitempty" jsonschema:"Optional provider override: auto, tavily, firecrawl, doubao, searxng, or duck (defaults to routing.image_search_order or active web_search routing)"`
+	Region     string `json:"region,omitempty" jsonschema:"Optional region/language hint (e.g. us-en for DuckDuckGo, zh-CN for SearXNG)"`
 	SafeSearch string `json:"safe_search,omitempty" jsonschema:"off, moderate, or strict"`
+	NoCache    bool   `json:"no_cache,omitempty" jsonschema:"Bypass the short-TTL image search cache and fetch live results"`
+	Explain    bool   `json:"explain,omitempty" jsonschema:"Include routing policy, candidate order, and per-provider attempt timings in the response"`
 }
 
 type webFetchInput struct {
@@ -139,7 +141,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "image_search",
-		Description: "Search images using the active web_search routing order (e.g. Tavily with automatic failover to DuckDuckGo) and return direct image URLs plus source metadata.",
+		Description: "Search images with policy-based adaptive routing (Tavily / Firecrawl / Doubao / SearXNG / DuckDuckGo), short-TTL caching, singleflight coalescing, and automatic failover. Uses routing.image_search_order when set or derives order from routing.search_order.",
 		Annotations: readOnlyOpen,
 	}, s.handleImageSearch)
 
@@ -250,19 +252,25 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, in imageSearchInput) (*mcp.CallToolResult, any, error) {
-	ctx, _ = requestID(ctx)
+	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
 
 	resp, err := s.router.ImageSearch(reqCtx, provider.ImageSearchRequest{
+		RequestID:  id,
 		Query:      in.Query,
 		Count:      in.Count,
 		Provider:   in.Provider,
 		Region:     in.Region,
 		SafeSearch: in.SafeSearch,
+		NoCache:    in.NoCache,
+		Explain:    in.Explain,
 	})
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
+	}
+	if !in.Explain {
+		resp.Trace = nil
 	}
 	raw, err := json.MarshalIndent(resp, "", "  ")
 	if err != nil {

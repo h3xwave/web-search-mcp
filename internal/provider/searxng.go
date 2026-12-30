@@ -21,13 +21,16 @@ const (
 	searxngMaxResponseBytes = 8 << 20
 )
 
-// SearXNG implements Searcher against a SearXNG instance's JSON search endpoint.
+// SearXNG implements Searcher and ImageSearcher against a SearXNG instance's JSON search endpoint.
 type SearXNG struct {
 	cfg    config.SearXNGConfig
 	client *http.Client
 }
 
-var _ Searcher = (*SearXNG)(nil)
+var (
+	_ Searcher      = (*SearXNG)(nil)
+	_ ImageSearcher = (*SearXNG)(nil)
+)
 
 // NewSearXNG constructs a SearXNG provider.
 func NewSearXNG(cfg config.SearXNGConfig, client *http.Client) *SearXNG {
@@ -49,7 +52,7 @@ func (s *SearXNG) Status() ProviderStatus {
 		Name:       s.Name(),
 		Enabled:    s.cfg.Enabled,
 		Configured: s.Configured(),
-		Supports:   []string{"search"},
+		Supports:   []string{"search", "image_search"},
 		BaseURL:    netutil.RedactURL(s.baseURL()),
 	}
 }
@@ -70,6 +73,10 @@ type searxngSearchResponse struct {
 		PublishedDate string   `json:"publishedDate"`
 		Engine        string   `json:"engine"`
 		Engines       []string `json:"engines"`
+		ImgSrc        string   `json:"img_src"`
+		ThumbnailSrc  string   `json:"thumbnail_src"`
+		Thumbnail     string   `json:"thumbnail"`
+		Resolution    string   `json:"resolution"`
 	} `json:"results"`
 	UnresponsiveEngines []json.RawMessage `json:"unresponsive_engines"`
 	Error               string            `json:"error"`
@@ -138,6 +145,135 @@ func (s *SearXNG) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 		Results:  results,
 		Elapsed:  time.Since(start),
 	}, nil
+}
+
+// SearchImages queries SearXNG's JSON endpoint under categories=images.
+func (s *SearXNG) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
+	if !s.Configured() {
+		return nil, errors.New("searxng is not configured (enable providers.searxng and set base_url)")
+	}
+	query := strings.TrimSpace(req.Query)
+	if query == "" {
+		return nil, NewRequestError(searxngProviderName, "image query is required")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 10
+	}
+	if count > 20 {
+		count = 20
+	}
+	endpoint, err := s.imageSearchURL(req)
+	if err != nil {
+		return nil, NewRequestError(searxngProviderName, "build image search URL", err)
+	}
+	start := time.Now()
+	raw, err := s.doGet(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var parsed searxngSearchResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, NewAPIError(searxngProviderName, http.StatusBadGateway, 0, "decode image search response: "+err.Error(), err)
+	}
+	if strings.TrimSpace(parsed.Error) != "" {
+		return nil, NewAPIError(searxngProviderName, http.StatusBadGateway, 0, strings.TrimSpace(parsed.Error))
+	}
+	if len(parsed.Results) == 0 && len(parsed.UnresponsiveEngines) > 0 {
+		return nil, NewAPIError(searxngProviderName, http.StatusServiceUnavailable, 0, summarizeUnresponsiveEngines(parsed.UnresponsiveEngines))
+	}
+	results := make([]ImageResult, 0, len(parsed.Results))
+	seen := make(map[string]struct{}, len(parsed.Results))
+	for _, item := range parsed.Results {
+		imgURL := strings.TrimSpace(item.ImgSrc)
+		if imgURL == "" {
+			continue
+		}
+		if u, err := url.Parse(imgURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			continue
+		}
+		if _, dup := seen[imgURL]; dup {
+			continue
+		}
+		seen[imgURL] = struct{}{}
+		thumb := strings.TrimSpace(item.ThumbnailSrc)
+		if thumb == "" {
+			thumb = strings.TrimSpace(item.Thumbnail)
+		}
+		w, h := parseImageResolution(item.Resolution)
+		results = append(results, ImageResult{
+			Title:        strings.TrimSpace(item.Title),
+			ImageURL:     imgURL,
+			ThumbnailURL: thumb,
+			SourceURL:    strings.TrimSpace(item.URL),
+			Width:        w,
+			Height:       h,
+		})
+		if len(results) >= count {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	return &ImageSearchResponse{
+		Provider:  searxngProviderName,
+		Query:     query,
+		Results:   results,
+		Elapsed:   elapsed,
+		ElapsedMs: elapsed.Milliseconds(),
+	}, nil
+}
+
+func (s *SearXNG) imageSearchURL(req ImageSearchRequest) (string, error) {
+	parsed, err := url.Parse(s.baseURL() + "/search")
+	if err != nil {
+		return "", err
+	}
+	values := parsed.Query()
+	values.Set("q", strings.TrimSpace(req.Query))
+	values.Set("format", "json")
+	values.Set("pageno", "1")
+	values.Set("categories", "images")
+
+	lang := strings.TrimSpace(req.Region)
+	if lang == "" {
+		lang = strings.TrimSpace(s.cfg.Language)
+	}
+	if lang != "" {
+		values.Set("language", lang)
+	}
+	switch strings.ToLower(strings.TrimSpace(req.SafeSearch)) {
+	case "off":
+		values.Set("safesearch", "0")
+	case "moderate":
+		values.Set("safesearch", "1")
+	case "strict":
+		values.Set("safesearch", "2")
+	default:
+		if s.cfg.SafeSearch >= 0 && s.cfg.SafeSearch <= 2 {
+			values.Set("safesearch", strconv.Itoa(s.cfg.SafeSearch))
+		}
+	}
+	parsed.RawQuery = values.Encode()
+	return parsed.String(), nil
+}
+
+func parseImageResolution(raw string) (int, int) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, 0
+	}
+	s = strings.ReplaceAll(s, "×", "x")
+	s = strings.ReplaceAll(s, "*", "x")
+	parts := strings.Split(s, "x")
+	if len(parts) != 2 {
+		return 0, 0
+	}
+	w, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	return w, h
 }
 
 func summarizeUnresponsiveEngines(rawList []json.RawMessage) string {

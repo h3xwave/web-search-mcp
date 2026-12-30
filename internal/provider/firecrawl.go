@@ -21,7 +21,7 @@ const (
 	firecrawlMaxResponseBytes = 8 << 20
 )
 
-// Firecrawl implements Searcher and Fetcher against Firecrawl v2 Search and Scrape.
+// Firecrawl implements Searcher, Fetcher, and ImageSearcher against Firecrawl v2 Search and Scrape.
 type Firecrawl struct {
 	cfg    config.FirecrawlConfig
 	pool   *keypool.Pool
@@ -29,9 +29,10 @@ type Firecrawl struct {
 }
 
 var (
-	_ Searcher  = (*Firecrawl)(nil)
-	_ Fetcher   = (*Firecrawl)(nil)
-	_ PoolAware = (*Firecrawl)(nil)
+	_ Searcher      = (*Firecrawl)(nil)
+	_ Fetcher       = (*Firecrawl)(nil)
+	_ ImageSearcher = (*Firecrawl)(nil)
+	_ PoolAware     = (*Firecrawl)(nil)
 )
 
 // NewFirecrawl constructs a Firecrawl provider with a multi-key pool.
@@ -67,7 +68,7 @@ func (f *Firecrawl) Status() ProviderStatus {
 		Name:        firecrawlProviderName,
 		Enabled:     f.cfg.Enabled,
 		Configured:  f.Configured(),
-		Supports:    []string{"search", "fetch"},
+		Supports:    []string{"search", "fetch", "image_search"},
 		BaseURL:     f.baseURL(),
 		KeyStrategy: f.pool.Strategy(),
 		HealthyKeys: healthy,
@@ -91,6 +92,20 @@ type firecrawlSearchBody struct {
 	IncludeDomains []string `json:"includeDomains,omitempty"`
 	ExcludeDomains []string `json:"excludeDomains,omitempty"`
 	TBS            string   `json:"tbs,omitempty"`
+}
+
+type firecrawlImageSearchBody struct {
+	Query   string   `json:"query"`
+	Limit   int      `json:"limit,omitempty"`
+	Sources []string `json:"sources"`
+}
+
+type firecrawlImageItem struct {
+	Title       string `json:"title"`
+	ImageURL    string `json:"imageUrl"`
+	ImageWidth  int    `json:"imageWidth"`
+	ImageHeight int    `json:"imageHeight"`
+	URL         string `json:"url"`
 }
 
 // firecrawlText accepts the string or string-array title shapes returned by
@@ -125,7 +140,8 @@ type firecrawlSearchItem struct {
 }
 
 type firecrawlSearchData struct {
-	Web []firecrawlSearchItem `json:"web"`
+	Web    []firecrawlSearchItem `json:"web"`
+	Images []firecrawlImageItem  `json:"images"`
 }
 
 type firecrawlSearchResponse struct {
@@ -257,6 +273,102 @@ func parseFirecrawlSearchData(raw json.RawMessage) ([]firecrawlSearchItem, error
 		return direct, nil
 	}
 	return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "search response data has no web results", nil)
+}
+
+// SearchImages executes Firecrawl's v2 image search (`sources: ["images"]`) with key rotation.
+func (f *Firecrawl) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
+	if !f.Configured() {
+		return nil, errors.New("firecrawl is not configured (set FIRECRAWL_API_KEY or providers.firecrawl.api_keys)")
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return nil, NewRequestError(firecrawlProviderName, "image query is required")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 10
+	}
+	if count > 20 {
+		count = 20
+	}
+	body := firecrawlImageSearchBody{
+		Query:   q,
+		Limit:   count,
+		Sources: []string{"images"},
+	}
+	return runKeyedPool(ctx, f.pool, func(cand keypool.Candidate) (*ImageSearchResponse, time.Duration, error) {
+		resp, err := f.doImageSearch(ctx, cand.Key, cand.Masked, body, count)
+		if err != nil {
+			return nil, 0, err
+		}
+		return resp, resp.Elapsed, nil
+	})
+}
+
+func (f *Firecrawl) doImageSearch(ctx context.Context, apiKey, keyHint string, body firecrawlImageSearchBody, limit int) (*ImageSearchResponse, error) {
+	start := time.Now()
+	raw, err := f.postJSON(ctx, "/search", apiKey, body)
+	if err != nil {
+		return nil, err
+	}
+	var envelope firecrawlSearchResponse
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "decode image search response: "+err.Error(), err)
+	}
+	if !envelope.Success {
+		return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, errorMessage(envelope.Error, "image search response was not successful"), nil)
+	}
+	items, err := parseFirecrawlImageData(envelope.Data)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]ImageResult, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		imgURL := strings.TrimSpace(item.ImageURL)
+		if imgURL == "" {
+			continue
+		}
+		if _, dup := seen[imgURL]; dup {
+			continue
+		}
+		seen[imgURL] = struct{}{}
+		results = append(results, ImageResult{
+			Title:     strings.TrimSpace(item.Title),
+			ImageURL:  imgURL,
+			SourceURL: strings.TrimSpace(item.URL),
+			Width:     item.ImageWidth,
+			Height:    item.ImageHeight,
+		})
+		if limit > 0 && len(results) >= limit {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	return &ImageSearchResponse{
+		Provider:  firecrawlProviderName,
+		KeyHint:   keyHint,
+		Query:     strings.TrimSpace(body.Query),
+		Results:   results,
+		Elapsed:   elapsed,
+		ElapsedMs: elapsed.Milliseconds(),
+	}, nil
+}
+
+func parseFirecrawlImageData(raw json.RawMessage) ([]firecrawlImageItem, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var grouped firecrawlSearchData
+	if err := json.Unmarshal(trimmed, &grouped); err == nil {
+		return grouped.Images, nil
+	}
+	var direct []firecrawlImageItem
+	if err := json.Unmarshal(trimmed, &direct); err == nil {
+		return direct, nil
+	}
+	return nil, NewAPIErrorWithPolicy(firecrawlProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "image search response data has invalid format", nil)
 }
 
 func (f *Firecrawl) Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error) {

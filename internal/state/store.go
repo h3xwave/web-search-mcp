@@ -69,6 +69,7 @@ type File struct {
 	UpdatedAt   time.Time                         `json:"updated_at"`
 	Keys        map[string]map[string]KeySnapshot `json:"keys,omitempty"`
 	SearchStats map[string]ProviderStatsSnapshot  `json:"search_stats,omitempty"`
+	ImageStats  map[string]ProviderStatsSnapshot  `json:"image_stats,omitempty"`
 	FetchStats  map[string]ProviderStatsSnapshot  `json:"fetch_stats,omitempty"`
 }
 
@@ -227,6 +228,7 @@ func mergeFiles(existing, incoming *File) *File {
 		Version:     currentVersion,
 		Keys:        cloneKeys(existing.Keys),
 		SearchStats: cloneStats(existing.SearchStats),
+		ImageStats:  cloneStats(existing.ImageStats),
 		FetchStats:  cloneStats(existing.FetchStats),
 	}
 	for provider, snapshots := range incoming.Keys {
@@ -239,6 +241,9 @@ func mergeFiles(existing, incoming *File) *File {
 	}
 	for provider, snapshot := range incoming.SearchStats {
 		merged.SearchStats[provider] = snapshot
+	}
+	for provider, snapshot := range incoming.ImageStats {
+		merged.ImageStats[provider] = snapshot
 	}
 	for provider, snapshot := range incoming.FetchStats {
 		merged.FetchStats[provider] = snapshot
@@ -270,6 +275,7 @@ func emptyFile() *File {
 		Version:     currentVersion,
 		Keys:        make(map[string]map[string]KeySnapshot),
 		SearchStats: make(map[string]ProviderStatsSnapshot),
+		ImageStats:  make(map[string]ProviderStatsSnapshot),
 		FetchStats:  make(map[string]ProviderStatsSnapshot),
 	}
 }
@@ -280,6 +286,9 @@ func ensureMaps(f *File) {
 	}
 	if f.SearchStats == nil {
 		f.SearchStats = make(map[string]ProviderStatsSnapshot)
+	}
+	if f.ImageStats == nil {
+		f.ImageStats = make(map[string]ProviderStatsSnapshot)
 	}
 	if f.FetchStats == nil {
 		f.FetchStats = make(map[string]ProviderStatsSnapshot)

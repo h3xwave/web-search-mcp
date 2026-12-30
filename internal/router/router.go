@@ -35,25 +35,33 @@ type Router struct {
 	decisionRouter    *DecisionRouter
 
 	searchStats *stats.Tracker
+	imageStats  *stats.Tracker
 	fetchStats  *stats.Tracker
 
 	rrSearch atomic.Uint64
+	rrImage  atomic.Uint64
 	rrFetch  atomic.Uint64
 
 	coalescedCount atomic.Int64
 	searchCacheHit atomic.Int64
+	imageCacheHit  atomic.Int64
 	fetchCacheHit  atomic.Int64
 
 	searchSF singleflight.Group
+	imageSF  singleflight.Group
 	fetchSF  singleflight.Group
 
 	cacheMu     sync.Mutex
 	fetchCache  map[string]fetchCacheEntry
 	searchCache map[string]searchCacheEntry
+	imageCache  map[string]imageCacheEntry
 	cacheBytes  int64
 
 	saveMu    sync.Mutex
 	saveTimer *time.Timer
+
+	imageFlightMu sync.Mutex
+	imageFlight   map[string]*imageFlightRef
 
 	now func() time.Time
 
@@ -66,6 +74,18 @@ type flightRef struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	refs   int
+}
+
+type imageFlightRef struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	refs   int
+}
+
+type imageCacheEntry struct {
+	resp      provider.ImageSearchResponse
+	expiresAt time.Time
+	sizeBytes int64
 }
 
 type fetchCacheEntry struct {
@@ -115,16 +135,19 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 		now = time.Now
 	}
 	r := &Router{
-		cfg:          cfg,
-		registry:     provider.NewRegistry(searchers, fetchers),
-		store:        state.NewStore(cfg.Server.StateFile),
-		searchStats:  stats.NewTracker(now),
-		fetchStats:   stats.NewTracker(now),
-		fetchCache:   make(map[string]fetchCacheEntry),
-		searchCache:  make(map[string]searchCacheEntry),
+		cfg:         cfg,
+		registry:    provider.NewRegistry(searchers, fetchers),
+		store:       state.NewStore(cfg.Server.StateFile),
+		searchStats: stats.NewTracker(now),
+		imageStats:  stats.NewTracker(now),
+		fetchStats:  stats.NewTracker(now),
+		fetchCache:  make(map[string]fetchCacheEntry),
+		searchCache: make(map[string]searchCacheEntry),
+		imageCache:  make(map[string]imageCacheEntry),
+		imageFlight: make(map[string]*imageFlightRef),
 		searchFlight: make(map[string]*flightRef),
 		fetchFlight:  make(map[string]*flightRef),
-		now:          now,
+		now:         now,
 	}
 
 	r.searchCoordinator = &SearchCoordinator{router: r}
@@ -135,6 +158,7 @@ func NewWithProvidersAndClock(cfg *config.Config, searchers []provider.Searcher,
 
 	if r.store.Path() != "" {
 		r.searchStats.SetOnChange(r.scheduleSave)
+		r.imageStats.SetOnChange(r.scheduleSave)
 		r.fetchStats.SetOnChange(r.scheduleSave)
 		for _, p := range r.allProviders() {
 			if pa, ok := p.(provider.PoolAware); ok {
@@ -222,6 +246,7 @@ func (r *Router) FlushState() error {
 		Version:     1,
 		Keys:        make(map[string]map[string]state.KeySnapshot),
 		SearchStats: r.searchStats.Export(),
+		ImageStats:  r.imageStats.Export(),
 		FetchStats:  r.fetchStats.Export(),
 	}
 	for _, p := range r.allProviders() {
@@ -241,6 +266,7 @@ func (r *Router) loadState() {
 		return
 	}
 	r.searchStats.Import(f.SearchStats)
+	r.imageStats.Import(f.ImageStats)
 	r.fetchStats.Import(f.FetchStats)
 	for _, p := range r.allProviders() {
 		if pa, ok := p.(provider.PoolAware); ok {
@@ -271,31 +297,35 @@ func (r *Router) scheduleSave() {
 // StatusReport summarizes routing policy, retrieval strategy, cache/coalescing counters,
 // 24h rolling search/fetch metrics, and redacted per-key pool health.
 type StatusReport struct {
-	Policy         string                    `json:"policy"`
-	SearchStrategy string                    `json:"search_strategy"`
-	AdaptiveHedge  bool                      `json:"adaptive_hedge"`
-	SearchOrder    []string                  `json:"search_order"`
-	FetchOrder     []string                  `json:"fetch_order"`
-	ProxyMode      string                    `json:"proxy_mode"`
-	StateFile      string                    `json:"state_file,omitempty"`
-	SearchCache    int                       `json:"search_cache_entries"`
-	FetchCache     int                       `json:"fetch_cache_entries"`
-	SearchCacheHit int64                     `json:"search_cache_hits"`
-	FetchCacheHit  int64                     `json:"fetch_cache_hits"`
-	CacheBytes     int64                     `json:"cache_bytes"`
-	CacheBudget    int64                     `json:"cache_budget_bytes"`
-	CoalescedHits  int64                     `json:"singleflight_coalesced_hits"`
-	DecisionRouter *DecisionRouterStatus     `json:"decision_router,omitempty"`
-	SearchStats24h map[string]stats.Summary  `json:"search_stats_24h"`
-	FetchStats24h  map[string]stats.Summary  `json:"fetch_stats_24h"`
-	Providers      []provider.ProviderStatus `json:"providers"`
-	SyncErrors     map[string]string         `json:"quota_sync_errors,omitempty"`
+	Policy           string                    `json:"policy"`
+	SearchStrategy   string                    `json:"search_strategy"`
+	AdaptiveHedge    bool                      `json:"adaptive_hedge"`
+	SearchOrder      []string                  `json:"search_order"`
+	ImageSearchOrder []string                  `json:"image_search_order,omitempty"`
+	FetchOrder       []string                  `json:"fetch_order"`
+	ProxyMode        string                    `json:"proxy_mode"`
+	StateFile        string                    `json:"state_file,omitempty"`
+	SearchCache      int                       `json:"search_cache_entries"`
+	ImageCache       int                       `json:"image_cache_entries"`
+	FetchCache       int                       `json:"fetch_cache_entries"`
+	SearchCacheHit   int64                     `json:"search_cache_hits"`
+	ImageCacheHit    int64                     `json:"image_cache_hits"`
+	FetchCacheHit    int64                     `json:"fetch_cache_hits"`
+	CacheBytes       int64                     `json:"cache_bytes"`
+	CacheBudget      int64                     `json:"cache_budget_bytes"`
+	CoalescedHits    int64                     `json:"singleflight_coalesced_hits"`
+	DecisionRouter   *DecisionRouterStatus     `json:"decision_router,omitempty"`
+	SearchStats24h   map[string]stats.Summary  `json:"search_stats_24h"`
+	ImageStats24h    map[string]stats.Summary  `json:"image_stats_24h"`
+	FetchStats24h    map[string]stats.Summary  `json:"fetch_stats_24h"`
+	Providers        []provider.ProviderStatus `json:"providers"`
+	SyncErrors       map[string]string         `json:"quota_sync_errors,omitempty"`
 }
 
 func (r *Router) Status() StatusReport {
 	provs := r.allProviders()
 	list := make([]provider.ProviderStatus, 0, len(provs))
-	var searchNames, fetchNames []string
+	var searchNames, imageNames, fetchNames []string
 	for _, p := range provs {
 		st := p.Status()
 		st.BaseURL = netutil.RedactURL(st.BaseURL)
@@ -308,6 +338,9 @@ func (r *Router) Status() StatusReport {
 		if _, ok := r.registry.Searcher(p.Name()); ok {
 			searchNames = append(searchNames, p.Name())
 		}
+		if _, ok := p.(provider.ImageSearcher); ok {
+			imageNames = append(imageNames, p.Name())
+		}
 		if _, ok := r.registry.Fetcher(p.Name()); ok {
 			fetchNames = append(fetchNames, p.Name())
 		}
@@ -315,29 +348,34 @@ func (r *Router) Status() StatusReport {
 
 	r.cacheMu.Lock()
 	scCount := len(r.searchCache)
+	icCount := len(r.imageCache)
 	fcCount := len(r.fetchCache)
 	cacheBytes := r.cacheBytes
 	r.cacheMu.Unlock()
 
 	return StatusReport{
-		Policy:         r.cfg.Routing.Policy,
-		SearchStrategy: r.cfg.Routing.SearchStrategy,
-		AdaptiveHedge:  r.cfg.Routing.AdaptiveHedge,
-		SearchOrder:    append([]string(nil), r.cfg.Routing.SearchOrder...),
-		FetchOrder:     append([]string(nil), r.cfg.Routing.FetchOrder...),
-		ProxyMode:      netutil.RedactURL(r.cfg.Network.Proxy),
-		StateFile:      r.store.Path(),
-		SearchCache:    scCount,
-		FetchCache:     fcCount,
-		SearchCacheHit: r.searchCacheHit.Load(),
-		FetchCacheHit:  r.fetchCacheHit.Load(),
-		CacheBytes:     cacheBytes,
-		CacheBudget:    r.cfg.Routing.CacheMaxBytes,
-		CoalescedHits:  r.coalescedCount.Load(),
-		DecisionRouter: r.decisionRouter.Status(),
-		SearchStats24h: r.searchStats.AllSummaries(searchNames),
-		FetchStats24h:  r.fetchStats.AllSummaries(fetchNames),
-		Providers:      list,
+		Policy:           r.cfg.Routing.Policy,
+		SearchStrategy:   r.cfg.Routing.SearchStrategy,
+		AdaptiveHedge:    r.cfg.Routing.AdaptiveHedge,
+		SearchOrder:      append([]string(nil), r.cfg.Routing.SearchOrder...),
+		ImageSearchOrder: r.effectiveImageSearchOrder(),
+		FetchOrder:       append([]string(nil), r.cfg.Routing.FetchOrder...),
+		ProxyMode:        netutil.RedactURL(r.cfg.Network.Proxy),
+		StateFile:        r.store.Path(),
+		SearchCache:      scCount,
+		ImageCache:       icCount,
+		FetchCache:       fcCount,
+		SearchCacheHit:   r.searchCacheHit.Load(),
+		ImageCacheHit:    r.imageCacheHit.Load(),
+		FetchCacheHit:    r.fetchCacheHit.Load(),
+		CacheBytes:       cacheBytes,
+		CacheBudget:      r.cfg.Routing.CacheMaxBytes,
+		CoalescedHits:    r.coalescedCount.Load(),
+		DecisionRouter:   r.decisionRouter.Status(),
+		SearchStats24h:   r.searchStats.AllSummaries(searchNames),
+		ImageStats24h:    r.imageStats.AllSummaries(imageNames),
+		FetchStats24h:    r.fetchStats.AllSummaries(fetchNames),
+		Providers:        list,
 	}
 }
 
@@ -1564,6 +1602,12 @@ func (r *Router) removeExpiredCachesLocked() {
 			r.cacheBytes -= ent.sizeBytes
 		}
 	}
+	for key, ent := range r.imageCache {
+		if now.After(ent.expiresAt) {
+			delete(r.imageCache, key)
+			r.cacheBytes -= ent.sizeBytes
+		}
+	}
 	for key, ent := range r.fetchCache {
 		if now.After(ent.expiresAt) {
 			delete(r.fetchCache, key)
@@ -1579,12 +1623,18 @@ func (r *Router) evictOldestCacheLocked() bool {
 	var (
 		kind      string
 		searchKey string
+		imageKey  string
 		fetchKey  string
 		oldest    time.Time
 	)
 	for key, ent := range r.searchCache {
 		if kind == "" || ent.expiresAt.Before(oldest) {
 			kind, searchKey, oldest = "search", key, ent.expiresAt
+		}
+	}
+	for key, ent := range r.imageCache {
+		if kind == "" || ent.expiresAt.Before(oldest) {
+			kind, imageKey, oldest = "image", key, ent.expiresAt
 		}
 	}
 	for key, ent := range r.fetchCache {
@@ -1596,6 +1646,10 @@ func (r *Router) evictOldestCacheLocked() bool {
 	case "search":
 		ent := r.searchCache[searchKey]
 		delete(r.searchCache, searchKey)
+		r.cacheBytes -= ent.sizeBytes
+	case "image":
+		ent := r.imageCache[imageKey]
+		delete(r.imageCache, imageKey)
 		r.cacheBytes -= ent.sizeBytes
 	case "fetch":
 		ent := r.fetchCache[fetchKey]
@@ -1694,8 +1748,9 @@ func applySearchContextSize(resp *provider.SearchResponse, size string) {
 	}
 }
 
-// ImageSearch executes an image search following the active web_search routing order and policy
-// (with sequential failover across configured ImageSearcher providers).
+// ImageSearch executes an image search with TTL caching, singleflight coalescing,
+// policy-ranked provider selection (via routing.image_search_order or search_order),
+// dedicated 24h rolling stats, explain tracing, and sequential failover.
 func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchRequest) (*provider.ImageSearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
 	if req.Query == "" {
@@ -1708,47 +1763,211 @@ func (r *Router) ImageSearch(ctx context.Context, req provider.ImageSearchReques
 		req.Count = 20
 	}
 
-	chain, err := r.resolveImageSearchChain(req.Provider)
-	if err != nil {
+	cacheKey := buildImageSearchCacheKey(req)
+	if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
+		if cached, ok := r.getCachedImageSearch(cacheKey); ok {
+			r.imageCacheHit.Add(1)
+			cached.Cached = true
+			if cached.Trace != nil {
+				tr := *cached.Trace
+				tr.Cached = true
+				cached.Trace = &tr
+			}
+			return &cached, nil
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	var failures []string
-	var lastEmpty *provider.ImageSearchResponse
-	for _, p := range chain {
-		start := time.Now()
-		attemptCtx, cancel := context.WithTimeout(ctx, r.cfg.Server.ProviderTimeout)
-		resp, err := p.SearchImages(attemptCtx, req)
-		cancel()
-		elapsed := time.Since(start)
+	sfKey := cacheKey
+	if req.NoCache {
+		sfKey = fmt.Sprintf("live:%d:%s", time.Now().UnixNano(), cacheKey)
+	}
+	workCtx, flight, releaseFlight := r.acquireImageFlight(ctx, sfKey)
+	defer releaseFlight()
 
-		if err == nil && resp != nil {
-			r.searchStats.RecordSuccess(p.Name(), elapsed)
-			if len(resp.Results) > 0 {
-				return resp, nil
+	var ranAsLeader atomic.Bool
+	ch := r.imageSF.DoChan(sfKey, func() (result any, err error) {
+		defer r.finishImageFlight(sfKey, flight)
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				result = nil
+				err = fmt.Errorf("image search pipeline panic: %v", recovered)
 			}
-			lastEmpty = resp
-			continue
-		}
-		if ctx.Err() == nil && provider.IsProviderFault(err) {
-			r.searchStats.RecordFailure(p.Name())
-		}
-		errMsg := "nil response"
+		}()
+		ranAsLeader.Store(true)
+
+		chain, err := r.resolveImageSearchChain(req.Provider, req.Query)
 		if err != nil {
-			errMsg = err.Error()
+			return nil, err
 		}
-		failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), errMsg))
-		if ctx.Err() != nil {
-			break
+
+		names := make([]string, len(chain))
+		for i, p := range chain {
+			names[i] = p.Name()
+		}
+		trace := &provider.RoutingTrace{
+			RequestID:      req.RequestID,
+			DeadlineUnixMs: deadlineUnixMs(workCtx),
+			Policy:         r.cfg.Routing.Policy,
+			Strategy:       "single",
+			CandidateOrder: names,
+		}
+
+		var failures []string
+		var lastEmpty *provider.ImageSearchResponse
+		for _, p := range chain {
+			start := time.Now()
+			attemptCtx, cancel := context.WithTimeout(workCtx, r.cfg.Server.ProviderTimeout)
+			resp, err := p.SearchImages(attemptCtx, req)
+			cancel()
+			elapsed := time.Since(start)
+
+			if err == nil && resp != nil {
+				r.imageStats.RecordSuccess(p.Name(), elapsed)
+				resp.Elapsed = elapsed
+				resp.ElapsedMs = elapsed.Milliseconds()
+				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+					Provider:  p.Name(),
+					KeyHint:   resp.KeyHint,
+					ElapsedMs: elapsed.Milliseconds(),
+					Hits:      len(resp.Results),
+				})
+				if len(resp.Results) > 0 {
+					resp.Trace = trace
+					if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
+						r.putCachedImageSearch(cacheKey, cloneImageSearchResponse(*resp))
+					}
+					return resp, nil
+				}
+				lastEmpty = resp
+				continue
+			}
+
+			if workCtx.Err() == nil && provider.IsProviderFault(err) {
+				r.imageStats.RecordFailure(p.Name())
+			}
+			errMsg := "nil response"
+			if err != nil {
+				errMsg = provider.RedactAttemptError(err)
+			}
+			trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
+				Provider:  p.Name(),
+				ElapsedMs: elapsed.Milliseconds(),
+				Error:     errMsg,
+			})
+			failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), errMsg))
+			if workCtx.Err() != nil {
+				break
+			}
+		}
+		if lastEmpty != nil {
+			lastEmpty.Trace = trace
+			if len(failures) == 0 && !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 {
+				r.putCachedImageSearch(cacheKey, cloneImageSearchResponse(*lastEmpty))
+			}
+			return lastEmpty, nil
+		}
+		return nil, fmt.Errorf("all image search providers failed (%s)", strings.Join(failures, "; "))
+	})
+
+	var sfRes singleflight.Result
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case sfRes = <-ch:
+	}
+	if sfRes.Err != nil {
+		return nil, sfRes.Err
+	}
+
+	out := cloneImageSearchResponse(*(sfRes.Val.(*provider.ImageSearchResponse)))
+	if sfRes.Shared && !ranAsLeader.Load() {
+		r.coalescedCount.Add(1)
+		if out.Trace != nil {
+			out.Trace.Coalesced = true
 		}
 	}
-	if lastEmpty != nil {
-		return lastEmpty, nil
-	}
-	return nil, fmt.Errorf("all image search providers failed (%s)", strings.Join(failures, "; "))
+	return &out, nil
 }
 
-func (r *Router) resolveImageSearchChain(requested string) ([]provider.ImageSearcher, error) {
+func (r *Router) acquireImageFlight(parent context.Context, key string) (context.Context, *imageFlightRef, func()) {
+	r.imageFlightMu.Lock()
+	defer r.imageFlightMu.Unlock()
+	if flight, ok := r.imageFlight[key]; ok {
+		flight.refs++
+		return flight.ctx, flight, func() { r.releaseImageFlight(key, flight) }
+	}
+	timeout := r.cfg.Server.RequestTimeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
+	flight := &imageFlightRef{ctx: ctx, cancel: cancel, refs: 1}
+	r.imageFlight[key] = flight
+	return ctx, flight, func() { r.releaseImageFlight(key, flight) }
+}
+
+func (r *Router) releaseImageFlight(key string, target *imageFlightRef) {
+	r.imageFlightMu.Lock()
+	defer r.imageFlightMu.Unlock()
+	flight, ok := r.imageFlight[key]
+	if !ok || flight != target {
+		return
+	}
+	flight.refs--
+	if flight.refs <= 0 {
+		r.imageSF.Forget(key)
+		delete(r.imageFlight, key)
+		flight.cancel()
+	}
+}
+
+func (r *Router) finishImageFlight(key string, target *imageFlightRef) {
+	r.imageFlightMu.Lock()
+	defer r.imageFlightMu.Unlock()
+	flight, ok := r.imageFlight[key]
+	if !ok || flight != target {
+		return
+	}
+	r.imageSF.Forget(key)
+	delete(r.imageFlight, key)
+	flight.cancel()
+}
+
+func (r *Router) effectiveImageSearchOrder() []string {
+	if len(r.cfg.Routing.ImageSearchOrder) > 0 {
+		return append([]string(nil), r.cfg.Routing.ImageSearchOrder...)
+	}
+	byName := make(map[string]provider.ImageSearcher)
+	for _, p := range r.registry.Providers() {
+		if img, ok := p.(provider.ImageSearcher); ok {
+			byName[p.Name()] = img
+		}
+	}
+	out := make([]string, 0, len(byName))
+	seen := make(map[string]struct{}, len(byName))
+	for _, name := range r.cfg.Routing.SearchOrder {
+		if _, ok := byName[name]; ok {
+			out = append(out, name)
+			seen[name] = struct{}{}
+		}
+	}
+	for _, p := range r.registry.Providers() {
+		if _, ok := p.(provider.ImageSearcher); !ok {
+			continue
+		}
+		if _, dup := seen[p.Name()]; dup {
+			continue
+		}
+		out = append(out, p.Name())
+	}
+	return out
+}
+
+func (r *Router) resolveImageSearchChain(requested string, queryText string) ([]provider.ImageSearcher, error) {
 	var allNames []string
 	byName := make(map[string]provider.ImageSearcher)
 	for _, p := range r.registry.Providers() {
@@ -1770,26 +1989,231 @@ func (r *Router) resolveImageSearchChain(requested string) ([]provider.ImageSear
 		return []provider.ImageSearcher{img}, nil
 	}
 
-	var out []provider.ImageSearcher
-	if searchChain, err := r.resolveSearchChain(""); err == nil {
-		for _, s := range searchChain {
-			if img, ok := s.(provider.ImageSearcher); ok {
-				out = append(out, img)
-			}
-		}
+	order := r.cfg.Routing.ImageSearchOrder
+	if len(order) == 0 {
+		order = r.cfg.Routing.SearchOrder
 	}
-	if len(out) == 0 {
+	var base []provider.ImageSearcher
+	seen := make(map[string]struct{}, len(byName))
+	for _, name := range order {
+		img, ok := byName[name]
+		if !ok || !img.Configured() {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		base = append(base, img)
+	}
+	if len(base) == 0 && len(r.cfg.Routing.ImageSearchOrder) == 0 {
 		for _, p := range r.registry.Providers() {
 			if !p.Configured() {
 				continue
 			}
 			if img, ok := p.(provider.ImageSearcher); ok {
-				out = append(out, img)
+				base = append(base, img)
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(base) == 0 {
 		return nil, errors.New("no image search provider is configured")
 	}
-	return out, nil
+
+	// Skip providers that cannot satisfy the query constraints in automatic routing.
+	compatible := make([]provider.ImageSearcher, 0, len(base))
+	for _, p := range base {
+		if p.Name() == "doubao" && len([]rune(queryText)) > 100 {
+			continue
+		}
+		compatible = append(compatible, p)
+	}
+	if len(compatible) == 0 {
+		return nil, errors.New("no image search provider supports the requested query constraints")
+	}
+	return r.rankImageSearchers(compatible), nil
+}
+
+func (r *Router) rankImageSearchers(base []provider.ImageSearcher) []provider.ImageSearcher {
+	if len(base) <= 1 {
+		return base
+	}
+	orderIdx := make(map[string]int, len(base))
+	for i, p := range base {
+		orderIdx[p.Name()] = i
+	}
+	if r.cfg.Routing.Policy == "ordered" || isFallbackProvider(base[0]) {
+		return r.sortImageSearchersOrdered(base, orderIdx)
+	}
+
+	var activePrimary, fallbacks, degradedPrimary []provider.ImageSearcher
+	for _, p := range base {
+		if isFallbackProvider(p) {
+			fallbacks = append(fallbacks, p)
+			continue
+		}
+		if r.imageStats.IsCircuitOpen(p.Name()) || !r.hasHealthyCapacity(p) {
+			degradedPrimary = append(degradedPrimary, p)
+			continue
+		}
+		activePrimary = append(activePrimary, p)
+	}
+	if len(fallbacks) == 0 {
+		return r.rankImageSearcherGroup(base, orderIdx)
+	}
+
+	out := make([]provider.ImageSearcher, 0, len(base))
+	out = append(out, r.rankImageSearcherGroup(activePrimary, orderIdx)...)
+	out = append(out, r.rankImageSearcherGroup(fallbacks, orderIdx)...)
+	out = append(out, r.rankImageSearcherGroup(degradedPrimary, orderIdx)...)
+	return out
+}
+
+func (r *Router) sortImageSearchersOrdered(group []provider.ImageSearcher, orderIdx map[string]int) []provider.ImageSearcher {
+	out := append([]provider.ImageSearcher(nil), group...)
+	sort.SliceStable(out, func(i, j int) bool {
+		oi := r.imageStats.IsCircuitOpen(out[i].Name())
+		oj := r.imageStats.IsCircuitOpen(out[j].Name())
+		if oi != oj {
+			return !oi
+		}
+		return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+	})
+	return out
+}
+
+func (r *Router) rankImageSearcherGroup(group []provider.ImageSearcher, orderIdx map[string]int) []provider.ImageSearcher {
+	if len(group) <= 1 {
+		return append([]provider.ImageSearcher(nil), group...)
+	}
+	out := append([]provider.ImageSearcher(nil), group...)
+	switch r.cfg.Routing.Policy {
+	case "ordered":
+		return r.sortImageSearchersOrdered(out, orderIdx)
+	case "round_robin":
+		shift := int((r.rrImage.Add(1) - 1) % uint64(len(out)))
+		rotated := make([]provider.ImageSearcher, len(out))
+		for i := range out {
+			rotated[i] = out[(i+shift)%len(out)]
+		}
+		return rotated
+	case "fastest":
+		sort.SliceStable(out, func(i, j int) bool {
+			si := r.imageStats.Summary(out[i].Name())
+			sj := r.imageStats.Summary(out[j].Name())
+			if (si.CircuitState == "open") != (sj.CircuitState == "open") {
+				return si.CircuitState != "open"
+			}
+			li := effectiveLatencyMs(si)
+			lj := effectiveLatencyMs(sj)
+			if li != lj {
+				return li < lj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+	case "cheapest":
+		sort.SliceStable(out, func(i, j int) bool {
+			hi, _, ri := r.providerHeadroom(out[i])
+			hj, _, rj := r.providerHeadroom(out[j])
+			if (hi > 0) != (hj > 0) {
+				return hi > 0
+			}
+			if math.Abs(ri-rj) > 1e-6 {
+				return ri > rj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+	default: // adaptive
+		sort.SliceStable(out, func(i, j int) bool {
+			_, _, ri := r.providerHeadroom(out[i])
+			_, _, rj := r.providerHeadroom(out[j])
+			si := r.imageStats.AdaptiveScore(out[i].Name(), ri)
+			sj := r.imageStats.AdaptiveScore(out[j].Name(), rj)
+			if math.Abs(si-sj) > 1e-4 {
+				return si > sj
+			}
+			return orderIdx[out[i].Name()] < orderIdx[out[j].Name()]
+		})
+	}
+	return out
+}
+
+func buildImageSearchCacheKey(req provider.ImageSearchRequest) string {
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(req.Provider)),
+		req.Query,
+		fmt.Sprintf("%d", req.Count),
+		strings.ToLower(strings.TrimSpace(req.Region)),
+		strings.ToLower(strings.TrimSpace(req.SafeSearch)),
+	}, "\x00")
+}
+
+func (r *Router) getCachedImageSearch(key string) (provider.ImageSearchResponse, bool) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	ent, ok := r.imageCache[key]
+	if !ok {
+		return provider.ImageSearchResponse{}, false
+	}
+	if r.now().After(ent.expiresAt) {
+		delete(r.imageCache, key)
+		r.cacheBytes -= ent.sizeBytes
+		if r.cacheBytes < 0 {
+			r.cacheBytes = 0
+		}
+		return provider.ImageSearchResponse{}, false
+	}
+	return cloneImageSearchResponse(ent.resp), true
+}
+
+func (r *Router) putCachedImageSearch(key string, resp provider.ImageSearchResponse) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+
+	r.removeExpiredCachesLocked()
+	if old, ok := r.imageCache[key]; ok {
+		r.cacheBytes -= old.sizeBytes
+		delete(r.imageCache, key)
+	}
+	size := imageSearchResponseSize(resp)
+	if size > r.cfg.Routing.CacheMaxBytes {
+		return
+	}
+	for len(r.imageCache) >= 128 || r.cacheBytes+size > r.cfg.Routing.CacheMaxBytes {
+		if !r.evictOldestCacheLocked() {
+			return
+		}
+	}
+	r.imageCache[key] = imageCacheEntry{
+		resp:      resp,
+		expiresAt: r.now().Add(r.cfg.Routing.SearchCacheTTL),
+		sizeBytes: size,
+	}
+	r.cacheBytes += size
+}
+
+func imageSearchResponseSize(resp provider.ImageSearchResponse) int64 {
+	size := int64(len(resp.Provider) + len(resp.KeyHint) + len(resp.Query) + 64)
+	for _, img := range resp.Results {
+		size += int64(len(img.Title) + len(img.ImageURL) + len(img.ThumbnailURL) + len(img.SourceURL) + 48)
+	}
+	return size
+}
+
+func cloneImageSearchResponse(in provider.ImageSearchResponse) provider.ImageSearchResponse {
+	out := in
+	if in.Results != nil {
+		out.Results = append([]provider.ImageResult(nil), in.Results...)
+	}
+	if in.Trace != nil {
+		tr := *in.Trace
+		if in.Trace.CandidateOrder != nil {
+			tr.CandidateOrder = append([]string(nil), in.Trace.CandidateOrder...)
+		}
+		if in.Trace.Attempts != nil {
+			tr.Attempts = append([]provider.AttemptTrace(nil), in.Trace.Attempts...)
+		}
+		out.Trace = &tr
+	}
+	return out
 }

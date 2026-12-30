@@ -40,6 +40,7 @@ type NetworkConfig struct {
 
 type RoutingConfig struct {
 	SearchOrder        []string             `yaml:"search_order"`
+	ImageSearchOrder   []string             `yaml:"image_search_order"`
 	FetchOrder         []string             `yaml:"fetch_order"`
 	Policy             string               `yaml:"policy"`
 	SearchStrategy     string               `yaml:"search_strategy"`
@@ -502,6 +503,9 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_SEARCH_ORDER")); v != "" {
 		cfg.Routing.SearchOrder = SplitCSV(v)
 	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_IMAGE_SEARCH_ORDER")); v != "" {
+		cfg.Routing.ImageSearchOrder = SplitCSV(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_FETCH_ORDER")); v != "" {
 		cfg.Routing.FetchOrder = SplitCSV(v)
 	}
@@ -635,6 +639,7 @@ func normalize(cfg *Config, configDir string) {
 		cfg.Routing.DefaultSearchCount = 20
 	}
 	cfg.Routing.SearchOrder = normalizeProviderList(cfg.Routing.SearchOrder)
+	cfg.Routing.ImageSearchOrder = normalizeProviderList(cfg.Routing.ImageSearchOrder)
 	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
 
 	dr := &cfg.Routing.DecisionRouter
@@ -890,6 +895,13 @@ func (c *Config) Validate() error {
 		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
 		default:
 			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
+		}
+	}
+	for _, p := range c.Routing.ImageSearchOrder {
+		switch p {
+		case "tavily", "firecrawl", "doubao", "searxng", "duck":
+		default:
+			errs = append(errs, fmt.Errorf("unknown image search provider in routing.image_search_order: %q (want tavily, firecrawl, doubao, searxng, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {

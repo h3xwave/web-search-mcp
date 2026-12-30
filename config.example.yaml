@@ -47,6 +47,13 @@ routing:
     - searxng
     - duck
     # - zhihu              # 可选知乎站内搜索（20 元/千次，对比 zhihu_global 为 5 元/千次）
+  # 可选搜图 provider 优先级（留空时自动沿用 search_order 中支持搜图的 provider）：tavily | firecrawl | doubao | searxng | duck
+  # image_search_order:
+  #   - firecrawl
+  #   - tavily
+  #   - doubao
+  #   - searxng
+  #   - duck
   # 抓取正文 provider 优先级：keenable | tavily | firecrawl | jina | local（本地正文提取兜底）
   fetch_order:
     - keenable

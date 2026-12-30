@@ -28,8 +28,9 @@ type Doubao struct {
 }
 
 var (
-	_ Searcher  = (*Doubao)(nil)
-	_ PoolAware = (*Doubao)(nil)
+	_ Searcher      = (*Doubao)(nil)
+	_ ImageSearcher = (*Doubao)(nil)
+	_ PoolAware     = (*Doubao)(nil)
 )
 
 func NewDoubao(cfg config.DoubaoConfig, client *http.Client, maxCooldown time.Duration) *Doubao {
@@ -45,7 +46,7 @@ func (d *Doubao) SetOnKeyStateChange(fn func())                     { d.pool.Set
 
 func (d *Doubao) Status() ProviderStatus {
 	healthy, total, ratio := d.Headroom()
-	return ProviderStatus{Name: d.Name(), Enabled: d.cfg.Enabled, Configured: d.Configured(), Supports: []string{"search"}, BaseURL: d.baseURL(), KeyStrategy: d.pool.Strategy(), HealthyKeys: healthy, TotalKeys: total, QuotaRatio: ratio, Keys: d.pool.Snapshot()}
+	return ProviderStatus{Name: d.Name(), Enabled: d.cfg.Enabled, Configured: d.Configured(), Supports: []string{"search", "image_search"}, BaseURL: d.baseURL(), KeyStrategy: d.pool.Strategy(), HealthyKeys: healthy, TotalKeys: total, QuotaRatio: ratio, Keys: d.pool.Snapshot()}
 }
 
 func (d *Doubao) baseURL() string {
@@ -72,6 +73,12 @@ type doubaoSearchBody struct {
 	} `json:"QueryControl,omitempty"`
 }
 
+type doubaoImageSearchBody struct {
+	Query      string `json:"Query"`
+	SearchType string `json:"SearchType"`
+	Count      int    `json:"Count,omitempty"`
+}
+
 type doubaoResponse struct {
 	Result *struct {
 		WebResults []struct {
@@ -82,6 +89,19 @@ type doubaoResponse struct {
 			Content     string `json:"Content"`
 			PublishTime string `json:"PublishTime"`
 		} `json:"WebResults"`
+		ImageResults []struct {
+			Title    string `json:"Title"`
+			SiteName string `json:"SiteName"`
+			URL      string `json:"Url"`
+			Image    *struct {
+				URL      string `json:"Url"`
+				Width    int    `json:"Width"`
+				Height   int    `json:"Height"`
+				Features *struct {
+					Description string `json:"Description"`
+				} `json:"Features"`
+			} `json:"Image"`
+		} `json:"ImageResults"`
 	} `json:"Result"`
 	Response *struct {
 		Error *struct {
@@ -191,6 +211,98 @@ func doubaoErrorPolicy(code string) (ErrorScope, bool, int) {
 
 func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSearchBody, sites, blocked []string) (*SearchResponse, error) {
 	start := time.Now()
+	parsed, err := d.doRequest(ctx, key, body)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]SearchResult, 0, len(parsed.Result.WebResults))
+	for _, item := range parsed.Result.WebResults {
+		snip := strings.TrimSpace(item.Summary)
+		if snip == "" {
+			snip = strings.TrimSpace(item.Snippet)
+		}
+		if snip == "" {
+			snip = strings.TrimSpace(item.Content)
+		}
+		results = append(results, SearchResult{Title: strings.TrimSpace(item.Title), URL: strings.TrimSpace(item.URL), Snippet: snip, PublishedAt: strings.TrimSpace(item.PublishTime), Sources: []string{doubaoProviderName}})
+	}
+	results = filterResultsByDomains(results, sites, blocked)
+	return &SearchResponse{Provider: doubaoProviderName, KeyHint: hint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
+}
+
+// SearchImages executes Doubao's SearchType="image" query (count capped at 5 per upstream limits).
+func (d *Doubao) SearchImages(ctx context.Context, req ImageSearchRequest) (*ImageSearchResponse, error) {
+	if !d.Configured() {
+		return nil, errors.New("doubao is not configured (set DOUBAO_API_KEY or providers.doubao.api_keys)")
+	}
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return nil, NewRequestError(doubaoProviderName, "image query is required")
+	}
+	if len([]rune(q)) > 100 {
+		return nil, NewRequestError(doubaoProviderName, "query accepts at most 100 characters")
+	}
+	count := req.Count
+	if count <= 0 || count > 5 {
+		count = 5
+	}
+	body := doubaoImageSearchBody{Query: q, SearchType: "image", Count: count}
+	return runKeyedPool(ctx, d.pool, func(cand keypool.Candidate) (*ImageSearchResponse, time.Duration, error) {
+		resp, err := d.doImageSearch(ctx, cand.Key, cand.Masked, body, count)
+		if err != nil {
+			return nil, 0, err
+		}
+		return resp, resp.Elapsed, nil
+	})
+}
+
+func (d *Doubao) doImageSearch(ctx context.Context, key, hint string, body doubaoImageSearchBody, limit int) (*ImageSearchResponse, error) {
+	start := time.Now()
+	parsed, err := d.doRequest(ctx, key, body)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]ImageResult, 0, len(parsed.Result.ImageResults))
+	seen := make(map[string]struct{}, len(parsed.Result.ImageResults))
+	for _, item := range parsed.Result.ImageResults {
+		if item.Image == nil {
+			continue
+		}
+		imgURL := strings.TrimSpace(item.Image.URL)
+		if imgURL == "" {
+			continue
+		}
+		if _, dup := seen[imgURL]; dup {
+			continue
+		}
+		seen[imgURL] = struct{}{}
+		title := strings.TrimSpace(item.Title)
+		if title == "" && item.Image.Features != nil {
+			title = strings.TrimSpace(item.Image.Features.Description)
+		}
+		results = append(results, ImageResult{
+			Title:     title,
+			ImageURL:  imgURL,
+			SourceURL: strings.TrimSpace(item.URL),
+			Width:     item.Image.Width,
+			Height:    item.Image.Height,
+		})
+		if limit > 0 && len(results) >= limit {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	return &ImageSearchResponse{
+		Provider:  doubaoProviderName,
+		KeyHint:   hint,
+		Query:     body.Query,
+		Results:   results,
+		Elapsed:   elapsed,
+		ElapsedMs: elapsed.Milliseconds(),
+	}, nil
+}
+
+func (d *Doubao) doRequest(ctx context.Context, key string, body any) (*doubaoResponse, error) {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return nil, NewRequestError(doubaoProviderName, "marshal request body", err)
@@ -212,6 +324,9 @@ func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSear
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, doubaoMaxResponseBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, NewTransportError(doubaoProviderName, err)
 	}
 	if len(raw) > doubaoMaxResponseBytes {
@@ -255,17 +370,5 @@ func (d *Doubao) doSearch(ctx context.Context, key, hint string, body doubaoSear
 	if parsed.Result == nil {
 		return nil, NewAPIErrorWithPolicy(doubaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Doubao response missing Result", nil)
 	}
-	results := make([]SearchResult, 0, len(parsed.Result.WebResults))
-	for _, item := range parsed.Result.WebResults {
-		snip := strings.TrimSpace(item.Summary)
-		if snip == "" {
-			snip = strings.TrimSpace(item.Snippet)
-		}
-		if snip == "" {
-			snip = strings.TrimSpace(item.Content)
-		}
-		results = append(results, SearchResult{Title: strings.TrimSpace(item.Title), URL: strings.TrimSpace(item.URL), Snippet: snip, PublishedAt: strings.TrimSpace(item.PublishTime), Sources: []string{doubaoProviderName}})
-	}
-	results = filterResultsByDomains(results, sites, blocked)
-	return &SearchResponse{Provider: doubaoProviderName, KeyHint: hint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
+	return &parsed, nil
 }
