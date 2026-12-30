@@ -848,14 +848,21 @@ func (r *Router) fetchBatchInternal(ctx context.Context, reqs []provider.FetchRe
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[idx] = provider.BatchFetchItem{URL: sub.URL, Err: ctx.Err()}
+				results[idx] = provider.BatchFetchItem{
+					URL: sub.URL, Err: ctx.Err(), Provider: sub.Provider,
+					Prompt: sub.Prompt, ExtractDepth: sub.ExtractDepth, MaxAgeHours: sub.MaxAgeHours,
+				}
 				return
 			}
 			resp, err := r.fetchInternal(ctx, sub)
 			results[idx] = provider.BatchFetchItem{
-				URL:      sub.URL,
-				Response: resp,
-				Err:      err,
+				URL:          sub.URL,
+				Response:     resp,
+				Err:          err,
+				Provider:     sub.Provider,
+				Prompt:       sub.Prompt,
+				ExtractDepth: sub.ExtractDepth,
+				MaxAgeHours:  sub.MaxAgeHours,
 			}
 		}(i, req)
 	}
