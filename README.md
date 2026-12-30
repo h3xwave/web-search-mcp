@@ -1,6 +1,6 @@
 # web-search-mcp
 
-轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、知乎开放平台、Exa、You.com、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
+轻量、单二进制的 Go MCP 服务器，基于官方 [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) 构建，面向 **Keenable、Tavily、知乎开放平台、Jina、Exa、You.com、DuckDuckGo** 联网搜索与网页正文提取，在**路由检索策略**与**多 Key 轮询/冷却/配额管理**两个维度做了深度工程强化。
 
 ## 核心能力
 
@@ -33,7 +33,7 @@
 ### 3. 5 个 MCP 工具与双传输
 - `web_search`：支持 `provider`（`keenable`、`tavily`、`zhihu` 站内搜索、`zhihu_global` 全网搜索、`exa`、`you`、`duck`）、`strategy`（`single`/`hedged`/`fused`/`auto`）、`search_context_size`（`low`/`medium`/`high` 本地摘要字数预算，不透传给上游）、`no_cache`、`explain`（输出完整路由决策与各源耗时跟踪）。默认 `search_order` 自动包含 `zhihu_global`（已有配置显式写了 `search_order` 时需手动加入）；`zhihu` 站内搜索默认不在路由链里，可用 `provider=zhihu` 调用或手动加入 `search_order`。
 - `image_search`：沿用当前 `web_search` 路由顺序与健康度（支持 `tavily` 自动故障转移至 `duck`，也可通过 `provider` 显式指定），返回图片直链与来源元数据。
-- `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
+- `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → Jina Reader → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
 - `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
 
@@ -61,3 +61,8 @@ $env:GOOS="linux"; $env:GOARCH="amd64"; go build -ldflags="-s -w" -o bin/web-sea
 ```powershell
 go test -race ./...
 ```
+
+
+### Jina Search / Reader
+
+配置 `JINA_API_KEY` 后，`jina` provider 可同时提供网页搜索和 JS/PDF 页面清洁 Markdown。它默认加入搜索与抓取候选链，但未配置 Key 时不会参与路由。Reader 返回内容后仍经过现有 `web_read` 的本地 BM25 分段阅读。
