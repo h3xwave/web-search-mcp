@@ -22,6 +22,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Diagnostic formatting diff
+        shell: bash
+        run: gofmt -d internal/router/hedged_single_provider_test.go || true
+
       - name: Check formatting
         shell: bash
         run: |
