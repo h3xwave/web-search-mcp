@@ -74,14 +74,14 @@ type FetchConfig struct {
 }
 
 type ProvidersConfig struct {
-	QuotaRefreshInterval time.Duration  `yaml:"quota_refresh_interval"`
-	CooldownMax          time.Duration  `yaml:"cooldown_max"`
-	Keenable             KeenableConfig `yaml:"keenable"`
-	Tavily               TavilyConfig   `yaml:"tavily"`
-	Zhihu                ZhihuConfig    `yaml:"zhihu"`
-	Exa                  ExaConfig      `yaml:"exa"`
-	You                  YouConfig      `yaml:"you"`
-	Duck                 DuckConfig     `yaml:"duck"`
+	QuotaRefreshInterval time.Duration   `yaml:"quota_refresh_interval"`
+	CooldownMax          time.Duration   `yaml:"cooldown_max"`
+	Keenable             KeenableConfig  `yaml:"keenable"`
+	Tavily               TavilyConfig    `yaml:"tavily"`
+	Zhihu                ZhihuConfig     `yaml:"zhihu"`
+	Exa                  ExaConfig       `yaml:"exa"`
+	You                  YouConfig       `yaml:"you"`
+	Duck                 DuckConfig      `yaml:"duck"`
 	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
 }
 
@@ -229,9 +229,9 @@ func Default() *Config {
 				BaseURL:     "https://developer.zhihu.com",
 				SearchDB:    "all",
 			},
-			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
-			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
-			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Exa:       ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
+			You:       YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
+			Duck:      DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
 			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 		},
 	}
