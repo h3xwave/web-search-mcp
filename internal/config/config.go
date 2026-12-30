@@ -170,7 +170,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "searxng", "zhihu_global", "exa", "you", "duck"},
+			SearchOrder:        []string{"keenable", "tavily", "searxng", "zhihu_global", "exa", "you", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
