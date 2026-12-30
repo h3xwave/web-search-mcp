@@ -83,6 +83,16 @@ type ProvidersConfig struct {
 	Exa                  ExaConfig      `yaml:"exa"`
 	You                  YouConfig      `yaml:"you"`
 	Duck                 DuckConfig     `yaml:"duck"`
+	SearXNG              SearXNGConfig  `yaml:"searxng"`
+}
+
+type SearXNGConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	BaseURL    string   `yaml:"base_url"`
+	Categories string   `yaml:"categories"`
+	Engines    []string `yaml:"engines"`
+	Language   string   `yaml:"language"`
+	SafeSearch int      `yaml:"safesearch"`
 }
 
 type KeenableConfig struct {
@@ -225,6 +235,7 @@ func Default() *Config {
 			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
 			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
 			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			SearXNG: SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 		},
 	}
 }
@@ -416,6 +427,18 @@ func applyEnvOverrides(cfg *Config) {
 }
 
 func normalize(cfg *Config, configDir string) {
+	cfg.Providers.SearXNG.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.SearXNG.BaseURL), "/")
+	if cfg.Providers.SearXNG.BaseURL == "" {
+		cfg.Providers.SearXNG.BaseURL = "http://127.0.0.1:8888"
+	}
+	cfg.Providers.SearXNG.Categories = strings.TrimSpace(cfg.Providers.SearXNG.Categories)
+	cfg.Providers.SearXNG.Language = strings.TrimSpace(cfg.Providers.SearXNG.Language)
+	cfg.Providers.SearXNG.Engines = normalizeProviderList(cfg.Providers.SearXNG.Engines)
+	if cfg.Providers.SearXNG.SafeSearch < 0 || cfg.Providers.SearXNG.SafeSearch > 2 {
+		cfg.Providers.SearXNG.SafeSearch = 1
+	}
+
+
 	cfg.Server.Transport = strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
 	if cfg.Server.Transport == "" {
 		cfg.Server.Transport = "stdio"
