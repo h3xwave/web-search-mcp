@@ -82,6 +82,7 @@ type ProvidersConfig struct {
 	Exa                  ExaConfig      `yaml:"exa"`
 	You                  YouConfig      `yaml:"you"`
 	Duck                 DuckConfig     `yaml:"duck"`
+	Firecrawl            FirecrawlConfig `yaml:"firecrawl"`
 }
 
 type KeenableConfig struct {
@@ -142,6 +143,13 @@ type YouConfig struct {
 	Country     string   `yaml:"country"`
 	Language    string   `yaml:"language"`
 	SafeSearch  string   `yaml:"safe_search"`
+}
+
+type FirecrawlConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	APIKeys     []string `yaml:"api_keys"`
+	KeyStrategy string   `yaml:"key_strategy"`
+	BaseURL     string   `yaml:"base_url"`
 }
 
 type DuckConfig struct {
@@ -224,6 +232,7 @@ func Default() *Config {
 			Exa:  ExaConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.exa.ai", SearchType: "auto"},
 			You:  YouConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://ydc-index.io", SafeSearch: "moderate"},
 			Duck: DuckConfig{Enabled: true, BaseURL: "https://html.duckduckgo.com/html/", SafeSearch: "moderate", UserAgent: defaultDuckUserAgent},
+			Firecrawl: FirecrawlConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.firecrawl.dev/v2"},
 		},
 	}
 }
@@ -267,6 +276,16 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := firstEnv("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"); v != "" {
+		cfg.Providers.Firecrawl.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_BASE_URL")); v != "" {
+		cfg.Providers.Firecrawl.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FIRECRAWL_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Firecrawl.KeyStrategy = v
+	}
+
 	if v := firstEnv("KEENABLE_API_KEYS", "KEENABLE_API_KEY"); v != "" {
 		cfg.Providers.Keenable.APIKeys = SplitKeys(v)
 	}
@@ -562,6 +581,13 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.You.SafeSearch == "" {
 		cfg.Providers.You.SafeSearch = "moderate"
 	}
+	cfg.Providers.Firecrawl.APIKeys = dedupeKeys(cfg.Providers.Firecrawl.APIKeys)
+	cfg.Providers.Firecrawl.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Firecrawl.BaseURL), "/")
+	if cfg.Providers.Firecrawl.BaseURL == "" {
+		cfg.Providers.Firecrawl.BaseURL = "https://api.firecrawl.dev/v2"
+	}
+	cfg.Providers.Firecrawl.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Firecrawl.KeyStrategy)
+
 	cfg.Providers.Duck.BaseURL = strings.TrimSpace(cfg.Providers.Duck.BaseURL)
 	if cfg.Providers.Duck.BaseURL == "" {
 		cfg.Providers.Duck.BaseURL = "https://html.duckduckgo.com/html/"
@@ -646,13 +672,13 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck":
+		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck", "firecrawl":
 		default:
 			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
-		if p != "keenable" && p != "tavily" && p != "local" {
+		if p != "keenable" && p != "tavily" && p != "local" && p != "firecrawl" {
 			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
 		}
 	}
