@@ -319,6 +319,23 @@ func TestDecisionRouterFallbackConfigAndEnv(t *testing.T) {
 		t.Fatalf("expected fallback.model validation error, got %v", err)
 	}
 
+	// Alias gemini_decisions must normalize to gemini and pass validation for both primary and fallback.
+	gem := Default()
+	gem.Routing.DecisionRouter.Enabled = true
+	gem.Routing.DecisionRouter.Protocol = "gemini_decisions"
+	gem.Routing.DecisionRouter.BaseURL = "https://generativelanguage.googleapis.com/"
+	gem.Routing.DecisionRouter.Model = "gemini-decision-1"
+	gem.Routing.DecisionRouter.Fallback.Protocol = "systemone"
+	gem.Routing.DecisionRouter.Fallback.BaseURL = "http://127.0.0.1:3000/"
+	gem.Routing.DecisionRouter.Fallback.Model = "drex-latest"
+	normalize(gem, "")
+	if err := gem.Validate(); err != nil {
+		t.Fatalf("expected gemini decision config to validate, got %v", err)
+	}
+	if gem.Routing.DecisionRouter.Protocol != "gemini" {
+		t.Fatalf("expected normalized protocol gemini, got %q", gem.Routing.DecisionRouter.Protocol)
+	}
+
 	// Invalid fallback protocol must fail validation when fallback is configured.
 	badProto := Default()
 	badProto.Routing.DecisionRouter.Enabled = true

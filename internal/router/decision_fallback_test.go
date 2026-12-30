@@ -378,3 +378,110 @@ func TestDecisionRouterLowConfidenceDoesNotCallFallback(t *testing.T) {
 		t.Fatalf("low confidence must not trigger primary cooldown")
 	}
 }
+
+func TestDecisionRouterGeminiDecisionsFailoverAndEndpoints(t *testing.T) {
+	// 1. Verify endpoint resolution & auth header selection (Google AI Studio vs new-api gateway).
+	if got := resolveGeminiDecisionsEndpoint("https://generativelanguage.googleapis.com"); got != "https://generativelanguage.googleapis.com/v1beta/decisions" {
+		t.Fatalf("unexpected gemini endpoint: %q", got)
+	}
+	if got := resolveGeminiDecisionsEndpoint("http://127.0.0.1:3000/v1beta"); got != "http://127.0.0.1:3000/v1beta/decisions" {
+		t.Fatalf("unexpected v1beta gemini endpoint: %q", got)
+	}
+	if got := resolveOpenAIEndpoint("https://generativelanguage.googleapis.com/v1beta/openai"); got != "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" {
+		t.Fatalf("unexpected Google AI Studio openai endpoint: %q", got)
+	}
+
+	reqAIStudio, _ := http.NewRequest(http.MethodPost, "https://generativelanguage.googleapis.com/v1beta/decisions", nil)
+	applyDecisionAuthHeader(reqAIStudio, decisionEndpoint{protocol: "gemini", baseURL: "https://generativelanguage.googleapis.com", apiKey: "AIza-test"})
+	if reqAIStudio.Header.Get("x-goog-api-key") != "AIza-test" || reqAIStudio.Header.Get("Authorization") != "" {
+		t.Fatalf("expected x-goog-api-key for Google AI Studio, got headers=%v", reqAIStudio.Header)
+	}
+
+	reqGateway, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:3000/v1beta/decisions", nil)
+	applyDecisionAuthHeader(reqGateway, decisionEndpoint{protocol: "gemini", baseURL: "http://127.0.0.1:3000", apiKey: "sk-newapi"})
+	if reqGateway.Header.Get("Authorization") != "Bearer sk-newapi" || reqGateway.Header.Get("x-goog-api-key") != "" {
+		t.Fatalf("expected Bearer auth for new-api gateway, got headers=%v", reqGateway.Header)
+	}
+
+	// 2. End-to-end systemone primary 500 -> gemini fallback (/v1beta/decisions).
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "drex down", http.StatusInternalServerError)
+	}))
+	defer primarySrv.Close()
+
+	var gotPath, gotAuth string
+	var gotBody map[string]any
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"provider": map[string]any{
+					"type":       "choice",
+					"choice":     "zhihu",
+					"confidence": 0.78,
+					"probabilities": map[string]float64{
+						"zhihu":    0.78,
+						"keenable": 0.22,
+					},
+				},
+				"use_fused": map[string]any{"type": "noul", "noul": 0.12},
+				"is_fresh":  map[string]any{"type": "noul", "noul": 0.85},
+			},
+			"usage": map[string]int{"total_input_tokens": 120, "total_output_tokens": 0},
+		})
+	}))
+	defer geminiSrv.Close()
+
+	cfg := config.Default()
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchOrder = []string{"keenable", "zhihu"}
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.DecisionRouter = config.DecisionRouterConfig{
+		Enabled:       true,
+		Protocol:      "systemone",
+		BaseURL:       primarySrv.URL,
+		Model:         "drex-latest",
+		Timeout:       time.Second,
+		MinConfidence: 0.55,
+		AllowStrategy: true,
+		Fallback: config.DecisionRouterFallbackConfig{
+			Protocol: "gemini_decisions",
+			BaseURL:  geminiSrv.URL,
+			APIKey:   "sk-gw-key",
+			Model:    "gemini-decision-1",
+			Timeout:  time.Second,
+		},
+	}
+
+	k := &stubProvider{name: "keenable", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		return &provider.SearchResponse{Provider: "keenable", Query: req.Query, Results: []provider.SearchResult{{Title: "k", URL: "https://k.example"}}}, nil
+	}}
+	zh := &stubProvider{name: "zhihu", configured: true, searchFn: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+		return &provider.SearchResponse{Provider: "zhihu", Query: req.Query, Results: []provider.SearchResult{{Title: "z", URL: "https://zhihu.com/q/1"}}}, nil
+	}}
+
+	r := NewWithProviders(cfg, []provider.Searcher{k, zh}, nil)
+	resp, err := r.Search(context.Background(), provider.SearchRequest{Query: "最新 AI 搜索方案评价如何", Explain: true})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if resp.Provider != "zhihu" {
+		t.Fatalf("expected gemini fallback to pick zhihu, got %q trace=%+v", resp.Provider, resp.Trace)
+	}
+	if gotPath != "/v1beta/decisions" || gotAuth != "Bearer sk-gw-key" {
+		t.Fatalf("unexpected gemini request: path=%q auth=%q", gotPath, gotAuth)
+	}
+	if gotBody["input"] != "最新 AI 搜索方案评价如何" || gotBody["model"] != "gemini-decision-1" {
+		t.Fatalf("expected input+model in gemini payload, got %+v", gotBody)
+	}
+	if _, hasState := gotBody["state"]; hasState {
+		t.Fatalf("gemini payload must use input, not state: %+v", gotBody)
+	}
+	dec := resp.Trace.Decision
+	if dec == nil || !dec.UsedFallbackModel || dec.Protocol != "gemini" || dec.Model != "gemini-decision-1" || !dec.Fresh {
+		t.Fatalf("unexpected gemini decision trace: %+v", dec)
+	}
+}

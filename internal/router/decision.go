@@ -126,10 +126,7 @@ func newDecisionRouter(cfg config.DecisionRouterConfig, proxyMode string, now fu
 	if cfg.PrimaryCooldown <= 0 {
 		cfg.PrimaryCooldown = 5 * time.Minute
 	}
-	primaryProtocol := strings.ToLower(strings.TrimSpace(cfg.Protocol))
-	if primaryProtocol == "" || primaryProtocol == "typesafe" {
-		primaryProtocol = "systemone"
-	}
+	primaryProtocol := normalizeRouterProtocol(cfg.Protocol, "systemone")
 	primary := decisionEndpoint{
 		protocol: primaryProtocol,
 		baseURL:  strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
@@ -140,12 +137,7 @@ func newDecisionRouter(cfg config.DecisionRouterConfig, proxyMode string, now fu
 	}
 	var fb *decisionEndpoint
 	if cfg.Fallback.Configured() && strings.TrimSpace(cfg.Fallback.BaseURL) != "" && strings.TrimSpace(cfg.Fallback.Model) != "" {
-		fbProtocol := strings.ToLower(strings.TrimSpace(cfg.Fallback.Protocol))
-		if fbProtocol == "" {
-			fbProtocol = "openai"
-		} else if fbProtocol == "typesafe" {
-			fbProtocol = "systemone"
-		}
+		fbProtocol := normalizeRouterProtocol(cfg.Fallback.Protocol, "openai")
 		fbTimeout := cfg.Fallback.Timeout
 		if fbTimeout <= 0 {
 			fbTimeout = cfg.Timeout
@@ -189,6 +181,27 @@ func newDecisionHTTPClient(baseURL, proxyMode string, timeout time.Duration) *ht
 		}
 	}
 	return netutil.NewAPIClient(proxyMode, timeout)
+}
+
+func normalizeRouterProtocol(raw, defaultProto string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return defaultProto
+	case "typesafe":
+		return "systemone"
+	case "gemini_decisions", "gemini-decisions":
+		return "gemini"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func isGoogleAIStudioURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "generativelanguage.googleapis.com")
 }
 
 func isLoopbackURL(raw string) bool {
@@ -445,6 +458,8 @@ func (d *DecisionRouter) callEndpoint(
 	switch ep.protocol {
 	case "openai":
 		return d.decideOpenAI(ctx, ep, queryText, sortedCands, allowStrategy, needFresh)
+	case "gemini":
+		return d.decideGemini(ctx, ep, queryText, sortedCands, allowStrategy, needFresh)
 	default:
 		return d.decideSystemOne(ctx, ep, queryText, sortedCands, allowStrategy, needFresh)
 	}
@@ -502,7 +517,7 @@ type systemOneResponse struct {
 	Answers map[string]systemOneAnswer `json:"answers"`
 }
 
-func (d *DecisionRouter) decideSystemOne(ctx context.Context, ep decisionEndpoint, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
+func buildChoiceQuestions(candidates []string, allowStrategy, needFresh bool) map[string]any {
 	criteria := make(map[string]string, len(candidates))
 	for _, c := range candidates {
 		if desc, ok := providerDescriptions[c]; ok {
@@ -531,33 +546,17 @@ func (d *DecisionRouter) decideSystemOne(ctx context.Context, ep decisionEndpoin
 			"instructions": "Does this query ask for very recent/breaking news, latest releases, or current-day/week information?",
 		}
 	}
+	return questions
+}
 
-	payload := map[string]any{
-		"model":     ep.model,
-		"state":     map[string]string{"query": queryText},
-		"questions": questions,
-	}
-
-	endpoint := ep.baseURL
-	if !strings.HasSuffix(endpoint, "/v1/systemone") {
-		if strings.HasSuffix(endpoint, "/v1") {
-			endpoint += "/systemone"
-		} else {
-			endpoint += "/v1/systemone"
-		}
-	}
-
-	raw, err := d.postJSON(ctx, ep, endpoint, payload)
-	if err != nil {
-		return nil, err
-	}
+func parseStructuredChoiceResponse(proto string, raw []byte, allowStrategy, needFresh bool) (*DecisionResult, error) {
 	var parsed systemOneResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("decode systemone response: %w", err)
+		return nil, fmt.Errorf("decode %s response: %w", proto, err)
 	}
 	provAns, ok := parsed.Answers["provider"]
 	if !ok || strings.TrimSpace(provAns.Choice) == "" {
-		return nil, errors.New("systemone response missing provider choice")
+		return nil, fmt.Errorf("%s response missing provider choice", proto)
 	}
 
 	prov := strings.ToLower(strings.TrimSpace(provAns.Choice))
@@ -585,6 +584,55 @@ func (d *DecisionRouter) decideSystemOne(ctx context.Context, ep decisionEndpoin
 		}
 	}
 	return res, nil
+}
+
+func (d *DecisionRouter) decideSystemOne(ctx context.Context, ep decisionEndpoint, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
+	payload := map[string]any{
+		"model":     ep.model,
+		"state":     map[string]string{"query": queryText},
+		"questions": buildChoiceQuestions(candidates, allowStrategy, needFresh),
+	}
+
+	endpoint := ep.baseURL
+	if !strings.HasSuffix(endpoint, "/v1/systemone") {
+		if strings.HasSuffix(endpoint, "/v1") {
+			endpoint += "/systemone"
+		} else {
+			endpoint += "/v1/systemone"
+		}
+	}
+
+	raw, err := d.postJSON(ctx, ep, endpoint, payload)
+	if err != nil {
+		return nil, err
+	}
+	return parseStructuredChoiceResponse("systemone", raw, allowStrategy, needFresh)
+}
+
+func resolveGeminiDecisionsEndpoint(baseURL string) string {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(endpoint, "/decisions") {
+		return endpoint
+	}
+	if strings.HasSuffix(endpoint, "/v1beta") {
+		return endpoint + "/decisions"
+	}
+	return endpoint + "/v1beta/decisions"
+}
+
+func (d *DecisionRouter) decideGemini(ctx context.Context, ep decisionEndpoint, queryText string, candidates []string, allowStrategy, needFresh bool) (*DecisionResult, error) {
+	payload := map[string]any{
+		"model":     ep.model,
+		"input":     queryText,
+		"questions": buildChoiceQuestions(candidates, allowStrategy, needFresh),
+	}
+
+	endpoint := resolveGeminiDecisionsEndpoint(ep.baseURL)
+	raw, err := d.postJSON(ctx, ep, endpoint, payload)
+	if err != nil {
+		return nil, err
+	}
+	return parseStructuredChoiceResponse("gemini", raw, allowStrategy, needFresh)
 }
 
 type openAIChatResp struct {
@@ -629,14 +677,7 @@ func (d *DecisionRouter) decideOpenAI(ctx context.Context, ep decisionEndpoint, 
 		},
 	}
 
-	endpoint := ep.baseURL
-	if !strings.HasSuffix(endpoint, "/chat/completions") {
-		if strings.HasSuffix(endpoint, "/v1") {
-			endpoint += "/chat/completions"
-		} else {
-			endpoint += "/v1/chat/completions"
-		}
-	}
+	endpoint := resolveOpenAIEndpoint(ep.baseURL)
 
 	raw, err := d.postJSON(ctx, ep, endpoint, payload)
 	if err != nil {
@@ -731,6 +772,28 @@ func sanitizeRewrittenQuery(orig, raw string) string {
 	return rq
 }
 
+func resolveOpenAIEndpoint(baseURL string) string {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(endpoint, "/chat/completions") {
+		return endpoint
+	}
+	if strings.HasSuffix(endpoint, "/v1") || strings.HasSuffix(endpoint, "/openai") {
+		return endpoint + "/chat/completions"
+	}
+	return endpoint + "/v1/chat/completions"
+}
+
+func applyDecisionAuthHeader(req *http.Request, ep decisionEndpoint) {
+	if ep.apiKey == "" {
+		return
+	}
+	if ep.protocol == "gemini" && isGoogleAIStudioURL(ep.baseURL) {
+		req.Header.Set("x-goog-api-key", ep.apiKey)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+ep.apiKey)
+}
+
 func (d *DecisionRouter) postJSON(ctx context.Context, ep decisionEndpoint, endpoint string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -742,9 +805,7 @@ func (d *DecisionRouter) postJSON(ctx context.Context, ep decisionEndpoint, endp
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if ep.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+ep.apiKey)
-	}
+	applyDecisionAuthHeader(req, ep)
 
 	resp, err := ep.client.Do(req)
 	if err != nil {

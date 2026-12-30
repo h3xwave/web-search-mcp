@@ -53,10 +53,10 @@ type RoutingConfig struct {
 // /v1/systemone or OpenAI-compatible /v1/chat/completions) that classifies queries
 // across healthy search providers and silently falls back to local rules on timeout/error.
 type DecisionRouterFallbackConfig struct {
-	Protocol string        `yaml:"protocol"` // openai (default) | systemone
-	BaseURL  string        `yaml:"base_url"` // e.g. https://api.siliconflow.com/v1 or http://127.0.0.1:3425/v1
-	APIKey   string        `yaml:"api_key"`  // optional Bearer token (never logged/exported)
-	Model    string        `yaml:"model"`    // e.g. Qwen/Qwen2.5-7B-Instruct
+	Protocol string        `yaml:"protocol"` // openai (default) | systemone | gemini
+	BaseURL  string        `yaml:"base_url"` // e.g. http://127.0.0.1:3000, https://generativelanguage.googleapis.com, or https://api.siliconflow.com/v1
+	APIKey   string        `yaml:"api_key"`  // optional API key / Bearer token (never logged/exported)
+	Model    string        `yaml:"model"`    // e.g. gemini-decision-1 or Qwen/Qwen2.5-7B-Instruct
 	Timeout  time.Duration `yaml:"timeout"`  // defaults to primary decision_router.timeout
 }
 
@@ -67,10 +67,10 @@ func (f DecisionRouterFallbackConfig) Configured() bool {
 
 type DecisionRouterConfig struct {
 	Enabled                 bool                         `yaml:"enabled"`
-	Protocol                string                       `yaml:"protocol"`                  // systemone (default) | openai
-	BaseURL                 string                       `yaml:"base_url"`                  // e.g. http://127.0.0.1:3000
-	APIKey                  string                       `yaml:"api_key"`                   // optional Bearer token (never logged/exported)
-	Model                   string                       `yaml:"model"`                     // e.g. drex-latest
+	Protocol                string                       `yaml:"protocol"`                  // systemone (default) | gemini | openai
+	BaseURL                 string                       `yaml:"base_url"`                  // e.g. http://127.0.0.1:3000 or https://generativelanguage.googleapis.com
+	APIKey                  string                       `yaml:"api_key"`                   // optional API key / Bearer token (never logged/exported)
+	Model                   string                       `yaml:"model"`                     // e.g. drex-latest or gemini-decision-1
 	Timeout                 time.Duration                `yaml:"timeout"`                   // hard ceiling before silent fallback to rules
 	CacheTTL                time.Duration                `yaml:"cache_ttl"`                 // decision cache TTL (0 disables decision cache)
 	MinConfidence           float64                      `yaml:"min_confidence"`            // minimum confidence to override rule ranking (0..1)
@@ -494,10 +494,7 @@ func normalize(cfg *Config, configDir string) {
 	cfg.Routing.FetchOrder = normalizeProviderList(cfg.Routing.FetchOrder)
 
 	dr := &cfg.Routing.DecisionRouter
-	dr.Protocol = strings.ToLower(strings.TrimSpace(dr.Protocol))
-	if dr.Protocol == "" || dr.Protocol == "typesafe" {
-		dr.Protocol = "systemone"
-	}
+	dr.Protocol = normalizeDecisionProtocol(dr.Protocol, "systemone")
 	dr.BaseURL = strings.TrimRight(strings.TrimSpace(dr.BaseURL), "/")
 	dr.APIKey = strings.TrimSpace(dr.APIKey)
 	dr.Model = strings.TrimSpace(dr.Model)
@@ -520,12 +517,7 @@ func normalize(cfg *Config, configDir string) {
 		dr.PrimaryCooldown = 5 * time.Minute
 	}
 	fb := &dr.Fallback
-	fb.Protocol = strings.ToLower(strings.TrimSpace(fb.Protocol))
-	if fb.Protocol == "" {
-		fb.Protocol = "openai"
-	} else if fb.Protocol == "typesafe" {
-		fb.Protocol = "systemone"
-	}
+	fb.Protocol = normalizeDecisionProtocol(fb.Protocol, "openai")
 	fb.BaseURL = strings.TrimRight(strings.TrimSpace(fb.BaseURL), "/")
 	fb.APIKey = strings.TrimSpace(fb.APIKey)
 	fb.Model = strings.TrimSpace(fb.Model)
@@ -654,9 +646,9 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid routing.search_strategy %q (want single, hedged, fused, or auto)", c.Routing.SearchStrategy))
 	}
 	switch c.Routing.DecisionRouter.Protocol {
-	case "systemone", "openai":
+	case "systemone", "gemini", "openai":
 	default:
-		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone or openai)", c.Routing.DecisionRouter.Protocol))
+		errs = append(errs, fmt.Errorf("invalid routing.decision_router.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Protocol))
 	}
 	if c.Routing.DecisionRouter.Enabled {
 		if c.Routing.DecisionRouter.BaseURL == "" {
@@ -667,9 +659,9 @@ func (c *Config) Validate() error {
 		}
 		if c.Routing.DecisionRouter.Fallback.Configured() {
 			switch c.Routing.DecisionRouter.Fallback.Protocol {
-			case "systemone", "openai":
+			case "systemone", "gemini", "openai":
 			default:
-				errs = append(errs, fmt.Errorf("invalid routing.decision_router.fallback.protocol %q (want systemone or openai)", c.Routing.DecisionRouter.Fallback.Protocol))
+				errs = append(errs, fmt.Errorf("invalid routing.decision_router.fallback.protocol %q (want systemone, gemini, or openai)", c.Routing.DecisionRouter.Fallback.Protocol))
 			}
 			if c.Routing.DecisionRouter.Fallback.BaseURL == "" {
 				errs = append(errs, errors.New("routing.decision_router.fallback.base_url is required when decision_router.fallback is configured"))
@@ -774,6 +766,19 @@ func parseBoolEnv(v string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func normalizeDecisionProtocol(raw, defaultProto string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return defaultProto
+	case "typesafe":
+		return "systemone"
+	case "gemini_decisions", "gemini-decisions":
+		return "gemini"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
 	}
 }
 
