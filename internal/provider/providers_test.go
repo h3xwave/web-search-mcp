@@ -462,3 +462,15 @@ func TestLocalFetcherRejectsOversizedBodyAndRedactsURL(t *testing.T) {
 		t.Fatalf("oversized response error leaked URL query: %v", err)
 	}
 }
+
+
+func TestLocalFetcherMalformedURLErrorRedactsURL(t *testing.T) {
+	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, http.DefaultClient)
+	_, err := lf.Fetch(context.Background(), FetchRequest{URL: "://bad-host?token=secret-value"})
+	if err == nil {
+		t.Fatal("expected malformed URL error")
+	}
+	if strings.Contains(err.Error(), "secret-value") || strings.Contains(err.Error(), "?token=") {
+		t.Fatalf("malformed URL error leaked URL query: %v", err)
+	}
+}
