@@ -463,7 +463,6 @@ func TestLocalFetcherRejectsOversizedBodyAndRedactsURL(t *testing.T) {
 	}
 }
 
-
 func TestLocalFetcherMalformedURLErrorRedactsURL(t *testing.T) {
 	lf := NewLocalFetcherWithClient(config.FetchConfig{AllowPrivateURLs: true}, http.DefaultClient)
 	_, err := lf.Fetch(context.Background(), FetchRequest{URL: "://bad-host?token=secret-value"})
