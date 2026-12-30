@@ -1,0 +1,26 @@
+name: temporary gofmt firecrawl
+on:
+  push:
+    branches: [feat/firecrawl-provider]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/firecrawl-provider
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: format provider changes
+        run: |
+          gofmt -w internal/config/config.go internal/provider/firecrawl.go internal/provider/firecrawl_test.go
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firecrawl-gofmt
+          path: |
+            internal/config/config.go
+            internal/provider/firecrawl.go
+            internal/provider/firecrawl_test.go
