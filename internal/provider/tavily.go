@@ -449,7 +449,7 @@ func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 
 	raw, err := ReadBodyLimited(resp.Body, 8<<20)
 	if err != nil {
-		if strings.Contains(err.Error(), "exceeded") {
+		if errors.Is(err, ErrResponseTooLarge) {
 			return nil, NewResponseError("tavily", err.Error(), err)
 		}
 		return nil, NewTransportError("tavily", err)

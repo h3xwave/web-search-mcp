@@ -382,7 +382,7 @@ func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payloa
 
 	raw, err := ReadBodyLimited(resp.Body, 8<<20)
 	if err != nil {
-		if strings.Contains(err.Error(), "exceeded") {
+		if errors.Is(err, ErrResponseTooLarge) {
 			return nil, NewResponseError("keenable", err.Error(), err)
 		}
 		return nil, NewTransportError("keenable", err)

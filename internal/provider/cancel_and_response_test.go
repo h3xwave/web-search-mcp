@@ -3,9 +3,9 @@ package provider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,11 +146,16 @@ func TestCorruptHTTP200AndBodyLimitDoNotCoolDownKeys(t *testing.T) {
 		t.Fatalf("tavily corrupt HTTP 200 must not cool down keys: healthy=%d total=%d", healthy, total)
 	}
 
-	// ReadBodyLimited detects overflow beyond maxBytes instead of silently truncating.
+	// ReadBodyLimited detects overflow beyond maxBytes via ErrResponseTooLarge instead of silently truncating.
 	if got, err := ReadBodyLimited(bytes.NewReader([]byte("12345")), 5); err != nil || string(got) != "12345" {
 		t.Fatalf("expected exact-limit read to succeed, got %q err=%v", got, err)
 	}
-	if _, err := ReadBodyLimited(bytes.NewReader([]byte("123456")), 5); err == nil || !strings.Contains(err.Error(), "exceeded") {
-		t.Fatalf("expected overflow error, got %v", err)
+	if _, err := ReadBodyLimited(bytes.NewReader([]byte("123456")), 5); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+	// NewResponseError does not rotate/cool down keys, yet still counts as a provider fault for router stats.
+	respErr := NewResponseError("keenable", "corrupt body", nil)
+	if respErr.IsRetryable() || !IsProviderFault(respErr) {
+		t.Fatalf("NewResponseError policy mismatch: retryable=%v fault=%v", respErr.IsRetryable(), IsProviderFault(respErr))
 	}
 }

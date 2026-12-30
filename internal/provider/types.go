@@ -308,6 +308,9 @@ func NewRequestError(provider, message string, causes ...error) *APIError {
 	return NewAPIErrorWithPolicy(provider, ErrorScopeRequest, false, 0, 0, message, cause)
 }
 
+// ErrResponseTooLarge is returned by ReadBodyLimited when an upstream body exceeds maxBytes.
+var ErrResponseTooLarge = errors.New("response body exceeded maximum size")
+
 // NewResponseError marks a corrupt or oversized HTTP 200 upstream response as
 // non-retryable across keys so broken payloads do not cool down healthy API keys.
 func NewResponseError(provider, message string, cause error) *APIError {
@@ -325,7 +328,7 @@ func ReadBodyLimited(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("response body exceeded %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", ErrResponseTooLarge, maxBytes)
 	}
 	return raw, nil
 }
@@ -453,6 +456,9 @@ func IsProviderFault(err error) bool {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
+		if apiErr.EffectiveScope() == ErrorScopeProvider {
+			return true
+		}
 		return apiErr.IsRetryable()
 	}
 	return true

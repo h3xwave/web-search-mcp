@@ -142,7 +142,12 @@ func TestStatusRedactsProxyAndDecisionURLCredentials(t *testing.T) {
 		Model:    "drex-latest",
 	}
 
-	r := NewWithProviders(cfg, nil, nil)
+	provWithCreds := provider.NewExa(config.ExaConfig{
+		Enabled: true,
+		APIKeys: []string{"exa-secret"},
+		BaseURL: "https://exauser:exapass@api.exa.ai?api_key=query-secret",
+	}, nil, time.Minute)
+	r := NewWithProviders(cfg, []provider.Searcher{provWithCreds}, nil)
 	st := r.Status()
 	if strings.Contains(st.ProxyMode, "alice") || strings.Contains(st.ProxyMode, "topsecret") {
 		t.Fatalf("proxy_mode leaked credentials: %q", st.ProxyMode)
@@ -155,5 +160,8 @@ func TestStatusRedactsProxyAndDecisionURLCredentials(t *testing.T) {
 	}
 	if st.DecisionRouter.BaseURL != "https://router.example.com/v1/systemone" {
 		t.Fatalf("unexpected redacted decision base_url: %q", st.DecisionRouter.BaseURL)
+	}
+	if len(st.Providers) != 1 || st.Providers[0].BaseURL != "https://api.exa.ai" {
+		t.Fatalf("provider base_url not redacted: %+v", st.Providers)
 	}
 }

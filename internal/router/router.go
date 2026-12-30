@@ -189,7 +189,7 @@ func (r *Router) RefreshQuotas(ctx context.Context) map[string]string {
 			defer wg.Done()
 			if err := s.SyncQuota(ctx); err != nil {
 				mu.Lock()
-				errs[name] = err.Error()
+				errs[name] = provider.RedactAttemptError(err)
 				mu.Unlock()
 			}
 		}(p.Name(), syncer)
@@ -283,7 +283,14 @@ func (r *Router) Status() StatusReport {
 	list := make([]provider.ProviderStatus, 0, len(provs))
 	var searchNames, fetchNames []string
 	for _, p := range provs {
-		list = append(list, p.Status())
+		st := p.Status()
+		st.BaseURL = netutil.RedactURL(st.BaseURL)
+		for i := range st.Keys {
+			if st.Keys[i].LastError != "" {
+				st.Keys[i].LastError = provider.RedactAttemptError(errors.New(st.Keys[i].LastError))
+			}
+		}
+		list = append(list, st)
 		if _, ok := r.registry.Searcher(p.Name()); ok {
 			searchNames = append(searchNames, p.Name())
 		}
