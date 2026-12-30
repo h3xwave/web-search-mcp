@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"strconv"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -169,7 +170,7 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "zhihu_global", "exa", "you", "duck"},
+			SearchOrder:        []string{"keenable", "tavily", "firecrawl", "searxng", "zhihu_global", "exa", "you", "duck"},
 			FetchOrder:         []string{"keenable", "tavily", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
@@ -267,6 +268,24 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnvOverrides(cfg *Config) {
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_BASE_URL")); v != "" {
+		cfg.Providers.SearXNG.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_CATEGORIES")); v != "" {
+		cfg.Providers.SearXNG.Categories = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_ENGINES")); v != "" {
+		cfg.Providers.SearXNG.Engines = SplitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_LANGUAGE")); v != "" {
+		cfg.Providers.SearXNG.Language = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SEARXNG_SAFESEARCH")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Providers.SearXNG.SafeSearch = n
+		}
+	}
+
 	if v := firstEnv("KEENABLE_API_KEYS", "KEENABLE_API_KEY"); v != "" {
 		cfg.Providers.Keenable.APIKeys = SplitKeys(v)
 	}
