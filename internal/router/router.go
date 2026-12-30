@@ -835,7 +835,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 				if emptyResp == nil {
 					emptyResp = res.resp
 				}
-				if started < 2 && ctx.Err() == nil {
+				if started < 2 && len(chain) > 1 && ctx.Err() == nil {
 					if !timer.Stop() {
 						select {
 						case <-timer.C:
@@ -862,7 +862,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 			})
 			failures = append(failures, fmt.Sprintf("%s: %s", res.name, errMsg))
 
-			if started < 2 && ctx.Err() == nil {
+			if started < 2 && len(chain) > 1 && ctx.Err() == nil {
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -873,7 +873,7 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 				started = 2
 			}
 		case <-timer.C:
-			if started < 2 && ctx.Err() == nil {
+			if started < 2 && len(chain) > 1 && ctx.Err() == nil {
 				launch(1, chain[1])
 				started = 2
 			}
