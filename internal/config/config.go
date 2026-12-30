@@ -82,6 +82,7 @@ type ProvidersConfig struct {
 	Exa                  ExaConfig      `yaml:"exa"`
 	You                  YouConfig      `yaml:"you"`
 	Duck                 DuckConfig     `yaml:"duck"`
+	Jina                 JinaConfig     `yaml:"jina"`
 }
 
 type KeenableConfig struct {
@@ -152,6 +153,13 @@ type DuckConfig struct {
 	UserAgent  string `yaml:"user_agent"`
 }
 
+type JinaConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	APIKey          string `yaml:"api_key"`
+	SearchBaseURL   string `yaml:"search_base_url"`
+	ReaderBaseURL   string `yaml:"reader_base_url"`
+}
+
 const defaultDuckUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"
 
 // Default returns a Config populated with safe, production-ready defaults.
@@ -169,8 +177,8 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "zhihu_global", "exa", "you", "duck"},
-			FetchOrder:         []string{"keenable", "tavily", "local"},
+			SearchOrder:        []string{"keenable", "tavily", "zhihu_global", "jina", "exa", "you", "duck"},
+			FetchOrder:         []string{"keenable", "tavily", "jina", "local"},
 			Policy:             "adaptive",
 			SearchStrategy:     "single",
 			AdaptiveHedge:      true,
@@ -340,6 +348,15 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("DUCK_USER_AGENT")); v != "" {
 		cfg.Providers.Duck.UserAgent = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_API_KEY")); v != "" {
+		cfg.Providers.Jina.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_SEARCH_BASE_URL")); v != "" {
+		cfg.Providers.Jina.SearchBaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("JINA_READER_BASE_URL")); v != "" {
+		cfg.Providers.Jina.ReaderBaseURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("KEENABLE_ALLOW_PUBLIC")); v != "" {
 		cfg.Providers.Keenable.AllowPublic = parseBoolEnv(v)
@@ -576,6 +593,15 @@ func normalize(cfg *Config, configDir string) {
 	} else {
 		cfg.Providers.Duck.UserAgent = strings.TrimSpace(cfg.Providers.Duck.UserAgent)
 	}
+	cfg.Providers.Jina.APIKey = strings.TrimSpace(cfg.Providers.Jina.APIKey)
+	cfg.Providers.Jina.SearchBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.SearchBaseURL), "/")
+	if cfg.Providers.Jina.SearchBaseURL == "" {
+		cfg.Providers.Jina.SearchBaseURL = "https://s.jina.ai"
+	}
+	cfg.Providers.Jina.ReaderBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Jina.ReaderBaseURL), "/")
+	if cfg.Providers.Jina.ReaderBaseURL == "" {
+		cfg.Providers.Jina.ReaderBaseURL = "https://r.jina.ai"
+	}
 }
 
 // Validate verifies enum fields and basic invariants.
@@ -646,13 +672,13 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "zhihu_global", "zhihu", "exa", "you", "duck":
+		case "keenable", "tavily", "zhihu_global", "zhihu", "jina", "exa", "you", "duck":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, or zhihu)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, zhihu_global, zhihu, jina, exa, you, or duck)", p))
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
-		if p != "keenable" && p != "tavily" && p != "local" {
+		if p != "keenable" && p != "tavily" && p != "jina" && p != "local" {
 			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
 		}
 	}
