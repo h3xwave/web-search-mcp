@@ -1503,11 +1503,17 @@ func buildSearchCacheKey(req provider.SearchRequest, strategy string) string {
 }
 
 func buildFetchCacheKey(req provider.FetchRequest) string {
+	maxAge := "nil"
+	if req.MaxAgeHours != nil {
+		maxAge = strconv.FormatFloat(*req.MaxAgeHours, 'g', -1, 64)
+	}
 	return strings.Join([]string{
 		strings.ToLower(strings.TrimSpace(req.Provider)),
 		req.URL,
 		strings.TrimSpace(req.Prompt),
 		strings.ToLower(strings.TrimSpace(req.ExtractDepth)),
+		strconv.Itoa(req.MaxChars),
+		maxAge,
 	}, "\x00")
 }
 
