@@ -166,6 +166,15 @@ func CanonicalizeURL(raw string) string {
 	if len(path) > 1 {
 		path = strings.TrimRight(path, "/")
 	}
+	// Normalize GitHub repository URLs before RRF aggregation so /repo.git and
+	// /repo receive the same multi-source consensus score.
+	if host == "github.com" {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		if len(parts) == 2 && strings.HasSuffix(strings.ToLower(parts[1]), ".git") {
+			parts[1] = parts[1][:len(parts[1])-4]
+			path = "/" + strings.Join(parts, "/")
+		}
+	}
 
 	// Strip common tracking query params and sort remaining keys deterministically.
 	var qStr string
