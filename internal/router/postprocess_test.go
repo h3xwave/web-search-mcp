@@ -320,9 +320,7 @@ func TestLocaleFilterDoesNotDropTechnicalPathOrMixedChineseContent(t *testing.T)
 	}
 	got := filterForeignLocaleForChinese(results)
 	if len(got) != 1 || got[0].Title != "中文说明" {
-		_, loc1 := extractLocaleFromURL(results[0].URL)
-		_, loc2 := extractLocaleFromURL(results[1].URL)
-		t.Fatalf("Chinese content behind foreign locale was filtered incorrectly: got=%+v loc1=%q c1=%v foreign1=%v loc2=%q c2=%v foreign2=%v", got, loc1, isLikelyChineseContent(results[0].Title+" "+results[0].Snippet), isForeignNonChineseNonEnglishLocale(loc1), loc2, isLikelyChineseContent(results[1].Title+" "+results[1].Snippet), isForeignNonChineseNonEnglishLocale(loc2))
+		t.Fatalf("Chinese content behind foreign locale was filtered incorrectly: %+v", got)
 	}
 }
 
