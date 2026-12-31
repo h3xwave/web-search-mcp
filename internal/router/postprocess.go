@@ -361,7 +361,7 @@ func detectQueryLocale(text string) string {
 }
 
 func hasJapaneseOnlyHint(text string) bool {
-	for _, hint := range []string{"東京", "大阪", "京都", "駅", "予報", "日本語"} {
+	for _, hint := range []string{"東京", "大阪", "京都", "駅", "予報", "日本語", "日本政府", "日本の政治", "経済成長率", "最新発表"} {
 		if strings.Contains(text, hint) {
 			return true
 		}
@@ -512,7 +512,13 @@ func isLikelyForeignScript(text string) bool {
 	if hasChineseContext(text) {
 		return false
 	}
-	if han > 0 && han >= kana && !hasJapaneseOnlyHint(text) {
+	if cyrillic >= 4 && cyrillic >= han && !hasChineseContext(text) {
+		return true
+	}
+	if kana >= 2 && hangul == 0 && hasJapaneseParticle(text) && !hasChineseContext(text) {
+		return true
+	}
+	if han > 0 && kana > 0 && hangul == 0 && cyrillic == 0 && han >= kana*2 && !hasJapaneseOnlyHint(text) && !hasJapaneseParticle(text) {
 		return false
 	}
 	// Hiragana/Katakana or Hangul are stronger signals than a few Han
