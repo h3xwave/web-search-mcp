@@ -103,7 +103,7 @@ func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *tes
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{
 					"message": map[string]any{
-						"content": `{"provider":"zhihu_global","confidence":0.88,"strategy":"single"}`,
+						"content": `{"provider":"zhihu_global","confidence":0.88,"strategy":"fused","rewritten_query":"MUTATED TECH QUERY","time_range":"day","fresh":true}`,
 					},
 				}},
 			})
@@ -165,6 +165,12 @@ func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *tes
 	}
 	if rTech.Provider != "keenable" {
 		t.Fatalf("expected keenable protected on macOS code_docs query, got %q (trace=%+v)", rTech.Provider, rTech.Trace)
+	}
+	if rTech.Query != "平板安装 macOS 怎么装 体验" {
+		t.Fatalf("tech guard applied decision rewrite unexpectedly: query=%q", rTech.Query)
+	}
+	if rTech.Trace == nil || rTech.Trace.Strategy == "fused" {
+		t.Fatalf("tech guard applied decision strategy unexpectedly: trace=%+v", rTech.Trace)
 	}
 	if rTech.Trace == nil || rTech.Trace.Decision == nil || rTech.Trace.Decision.Fallback != "tech_guard" {
 		t.Fatalf("expected tech_guard decision trace when provider selection is protected, got %+v", rTech.Trace)
