@@ -538,7 +538,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
 				} else if decTrace != nil {
 					decTrace.Fallback = "tech_guard"
-					r.decisionRouter.MarkDecisionDiscarded(decTrace.UsedFallbackModel)
+					r.decisionRouter.MarkDecisionDiscarded(decTrace.UsedFallbackModel && !decTrace.Cached)
 				}
 				if protectTechChain {
 					// A Chinese-general model selection is intentionally ignored for an explicit
