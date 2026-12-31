@@ -18,7 +18,27 @@ const (
 var (
 	dupProtoRe    = regexp.MustCompile(`(?i)https?://(https?://)`)
 	sohuArticleRe = regexp.MustCompile(`^/a/\d+_(\d+)`)
-	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$`)
+	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*package router
+
+import (
+	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"github.com/h3xwave/web-search-mcp/internal/provider"
+	"github.com/h3xwave/web-search-mcp/internal/query"
+)
+
+const (
+	maxResultsPerAccount = 2
+	nearDupShingleThresh = 0.65
+)
+
+var (
+	dupProtoRe    = regexp.MustCompile(`(?i)https?://(https?://)`)
+	sohuArticleRe = regexp.MustCompile(`^/a/\d+_(\d+)`)
+	)
 )
 
 // postprocessSearchResponse cleans cross-source URLs/text, tags synthetic JD GEO guides,
@@ -174,12 +194,45 @@ func isKnownLocaleSegment(seg string) bool {
 	if !strings.Contains(seg, "-") && ambiguousBareLocale(lang) {
 		return false
 	}
+	if strings.Contains(seg, "-") {
+		parts := strings.Split(seg, "-")
+		for _, sub := range parts[1:] {
+			if len(sub) == 4 {
+				if !knownLocaleScript(sub) {
+					return false
+				}
+			} else if len(sub) == 2 {
+				if !knownLocaleRegion(sub) {
+					return false
+				}
+			}
+		}
+	}
 	return true
 }
 
 func knownLocaleLanguage(lang string) bool {
 	switch lang {
 	case "zh", "en", "pt", "es", "fr", "de", "ja", "ko", "ru", "it", "nl", "vi", "th", "ar", "tr", "pl", "id", "ms", "sv", "no", "da", "fi", "cs", "hu", "ro", "uk", "el", "he", "hi", "sr", "bg", "hr", "sk", "lt", "lv", "et", "is", "ga", "cy", "sq", "mk", "bs", "ka", "hy", "az", "kk", "uz", "fa", "ur", "bn", "ta", "te", "ml", "mr", "gu", "pa", "ne", "si", "km", "lo", "my", "am", "sw", "af", "eu", "ca", "gl", "fil":
+		return true
+	default:
+		return false
+	}
+}
+
+
+func knownLocaleScript(script string) bool {
+	switch script {
+	case "arab", "cyrl", "deva", "grek", "hebr", "hans", "hant", "latn", "thai":
+		return true
+	default:
+		return false
+	}
+}
+
+func knownLocaleRegion(region string) bool {
+	switch region {
+	case "ar", "at", "au", "be", "bg", "br", "ca", "ch", "cl", "cn", "co", "cz", "de", "dk", "eg", "es", "fi", "fr", "gb", "gr", "hk", "hu", "id", "il", "in", "it", "jp", "kr", "mx", "my", "nl", "no", "nz", "ph", "pl", "pt", "ro", "rs", "ru", "sa", "se", "sg", "sk", "th", "tr", "tw", "ua", "us", "vn", "za":
 		return true
 	default:
 		return false
@@ -240,8 +293,6 @@ func detectQueryLocale(text string) string {
 	}
 	switch {
 	case kana > 0:
-		return "ja"
-	case strings.ContainsAny(text, japaneseShinjitaiChars):
 		return "ja"
 	case hangul > 0:
 		return "ko"
@@ -353,7 +404,7 @@ func filterForeignLocaleForChinese(results []provider.SearchResult) []provider.S
 	kept := make([]provider.SearchResult, 0, len(results))
 	for _, res := range results {
 		_, loc := extractLocaleFromURL(res.URL)
-		if isForeignNonChineseNonEnglishLocale(loc) {
+		if isForeignNonChineseNonEnglishLocale(loc) && countHan(res.Title+" "+res.Snippet) < 4 {
 			continue
 		}
 		if loc == "" && isLikelyForeignScript(res.Title+" "+res.Snippet) {
@@ -397,10 +448,27 @@ func isLikelyForeignScript(text string) bool {
 			diacritic++
 		}
 	}
-	if strings.ContainsAny(text, japaneseShinjitaiChars) {
+	if kana >= 4 && (han == 0 || kana*3 >= han) {
 		return true
 	}
-	return kana >= 2 || hangul >= 2 || cyrillic >= 4 || (han == 0 && diacritic >= 4)
+	if hangul >= 4 && (han == 0 || hangul*3 >= han) {
+		return true
+	}
+	if cyrillic >= 4 && han == 0 {
+		return true
+	}
+	return han == 0 && diacritic >= 4
+}
+
+
+func countHan(text string) int {
+	count := 0
+	for _, r := range text {
+		if unicode.Is(unicode.Han, r) {
+			count++
+		}
+	}
+	return count
 }
 
 func extractAccountKey(res provider.SearchResult) string {
