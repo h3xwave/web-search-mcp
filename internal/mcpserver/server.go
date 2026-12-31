@@ -678,7 +678,13 @@ func formatSearchResponseWithBudget(resp *provider.SearchResponse, explain bool,
 			b.Write(rawTrace)
 		}
 	}
-	return strings.TrimRight(b.String(), "\n")
+	out := strings.TrimRight(b.String(), "\n")
+	if maxTotalChars > 0 && utf8.RuneCountInString(out) > maxTotalChars {
+		// The budget is a contract for the complete text response, including
+		// truncation notices and optional routing diagnostics appended above.
+		return truncateRunesEllipsis(out, maxTotalChars)
+	}
+	return out
 }
 
 func formatSearchResultHeader(rank int, r provider.SearchResult) string {
@@ -688,7 +694,7 @@ func formatSearchResultHeader(rank int, r provider.SearchResult) string {
 		title = r.URL
 	}
 	if r.URL != "" {
-		fmt.Fprintf(&b, "%d. %s — %s", rank, title, r.URL)
+		fmt.Fprintf(&b, "%d. %s — %s", rank, title, sanitizeUntrustedHeaderField(r.URL))
 	} else {
 		fmt.Fprintf(&b, "%d. %s", rank, title)
 	}
@@ -883,7 +889,7 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int, 
 			if item.Err != nil {
 				errMsg = item.Err.Error()
 			}
-			fmt.Fprintf(&b, "### [%d/%d] %s (FAILED)\nError: %s", i+1, len(items), item.URL, errMsg)
+			fmt.Fprintf(&b, "### [%d/%d] %s (FAILED)\nError: %s", i+1, len(items), sanitizeUntrustedHeaderField(item.URL), errMsg)
 			if explain {
 				appendRoutingTrace(&b, item.Trace)
 			}
@@ -897,7 +903,7 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int, 
 		if limit > total {
 			limit = total
 		}
-		fmt.Fprintf(&b, "### [%d/%d] %s\n", i+1, len(items), resp.URL)
+		fmt.Fprintf(&b, "### [%d/%d] %s\n", i+1, len(items), sanitizeUntrustedHeaderField(resp.URL))
 		if resp.Title != "" {
 			fmt.Fprintf(&b, "Title: %s\n", sanitizeUntrustedHeaderField(resp.Title))
 		}
