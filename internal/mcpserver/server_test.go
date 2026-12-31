@@ -126,7 +126,7 @@ func TestInMemoryMCPToolsEndToEnd(t *testing.T) {
 	// 4. web_read BM25 focus.
 	rRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "web_read",
-		Arguments: map[string]any{"url": "https://example.com/zh", "focus": "数据库回放 WAL", "max_chars": 120},
+		Arguments: map[string]any{"url": "https://example.com/zh", "focus": "数据库回放 WAL", "max_chars": 400},
 	})
 	if err != nil || rRes.IsError {
 		t.Fatalf("web_read failed: err=%v", err)

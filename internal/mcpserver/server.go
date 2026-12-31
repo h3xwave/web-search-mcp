@@ -334,7 +334,7 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if maxChars <= 0 {
 		maxChars = s.cfg.Fetch.DefaultMaxChars
 	}
-	if maxChars > s.cfg.Fetch.MaxCharsLimit {
+	if s.cfg.Fetch.MaxCharsLimit > 0 && maxChars > s.cfg.Fetch.MaxCharsLimit {
 		maxChars = s.cfg.Fetch.MaxCharsLimit
 	}
 	offset := in.Offset
@@ -403,6 +403,13 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	}
 
 	doc := reader.Parse(resp.Content)
+	maxChars := in.MaxChars
+	if maxChars <= 0 {
+		maxChars = 6000
+	}
+	if maxChars > s.cfg.Fetch.MaxCharsLimit {
+		maxChars = s.cfg.Fetch.MaxCharsLimit
+	}
 
 	if secID := strings.TrimSpace(in.Section); secID != "" {
 		sec, _, err := doc.GetSection(secID, strings.TrimSpace(in.ContentID))
@@ -413,18 +420,20 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		writePageHeader(&b, resp)
 		fmt.Fprintf(&b, "Content-ID: %s | Section: %s (%s, %d chars)\n\n", doc.ContentID, sec.ID, sanitizeUntrustedHeaderField(sec.Heading), sec.Chars)
 		b.WriteString(fenceUntrustedPageContent(sec.Text))
-		return textResult(b.String()), nil, nil
+		if sec.Chars > maxChars {
+			fmt.Fprintf(&b, "\n\n[Tip: section truncated at %d characters; call web_read with a larger max_chars or section=%q again]", maxChars, sec.ID)
+		}
+		return textResult(truncateWebReadOutput(b.String(), maxChars)), nil, nil
 	}
 
-	maxChars := in.MaxChars
-	if maxChars <= 0 {
-		maxChars = 6000
+	selectionBudget := maxChars
+	if maxChars > 0 {
+		selectionBudget = maxChars - maxChars/4
+		if selectionBudget < 1 {
+			selectionBudget = maxChars
+		}
 	}
-	if maxChars > s.cfg.Fetch.MaxCharsLimit {
-		maxChars = s.cfg.Fetch.MaxCharsLimit
-	}
-
-	res := doc.SelectByFocus(in.Focus, maxChars)
+	res := doc.SelectByFocus(in.Focus, selectionBudget)
 	var b strings.Builder
 	writePageHeader(&b, resp)
 	fmt.Fprintf(&b, "Content-ID: %s | Total: %d chars | Sections: %d\n\n", res.ContentID, res.TotalChars, len(res.Outline))
@@ -439,7 +448,11 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		}
 		line := fmt.Sprintf("- `%s` %s (%d chars)\n", sec.ID, sec.Heading, sec.Chars)
 		lineChars := len([]rune(line))
-		if outlineChars+lineChars > maxWebReadOutlineChars {
+		outlineBudget := maxWebReadOutlineChars
+		if maxChars > 0 && maxChars/4 < outlineBudget {
+			outlineBudget = maxChars / 4
+		}
+		if outlineChars+lineChars > outlineBudget {
 			break
 		}
 		body.WriteString(line)
@@ -460,7 +473,45 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	if !res.ReturnedAll {
 		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", sanitizeUntrustedHeaderField(in.URL), resp.Provider, res.ContentID)
 	}
-	return textResult(b.String()), nil, nil
+	return textResult(truncateWebReadOutput(b.String(), maxChars)), nil, nil
+}
+
+func truncateWebReadOutput(text string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= maxChars {
+		return text
+	}
+	start := strings.Index(text, untrustedPageStart)
+	end := strings.LastIndex(text, untrustedPageEnd)
+	if start >= 0 && end > start {
+		prefixEnd := start + len(untrustedPageStart)
+		suffixStart := end
+		prefix := text[:prefixEnd]
+		suffix := text[suffixStart:]
+		fixed := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffix)
+		available := maxChars - fixed
+		if available <= 0 {
+			minimalFence := untrustedPageStart + "\n" + untrustedPageEnd
+			if utf8.RuneCountInString(minimalFence) <= maxChars {
+				return minimalFence
+			}
+			notice := []rune("web_read max_chars is too small to include the safety fence")
+			if len(notice) > maxChars {
+				notice = notice[:maxChars]
+			}
+			return string(notice)
+		}
+		body := text[prefixEnd:suffixStart]
+		bodyRunes := []rune(body)
+		if len(bodyRunes) > available {
+			body = string(bodyRunes[:available])
+		}
+		return prefix + body + suffix
+	}
+	return string(runes[:maxChars])
 }
 
 func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolRequest, in providersStatusInput) (*mcp.CallToolResult, any, error) {
