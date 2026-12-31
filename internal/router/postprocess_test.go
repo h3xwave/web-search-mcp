@@ -332,6 +332,9 @@ func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
 	if isLikelyForeignScript("中文文章提到ポケモン和설화수") {
 		t.Fatal("incidental kana/hangul must not classify a Chinese page as foreign")
 	}
+	if isLikelyForeignScript("商品 価格 ポケモン") {
+		t.Fatal("Han-dominant mixed content must not classify as foreign")
+	}
 }
 
 func TestLocaleHeuristicsRejectAmbiguousPathsAndScripts(t *testing.T) {

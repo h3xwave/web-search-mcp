@@ -512,6 +512,9 @@ func isLikelyForeignScript(text string) bool {
 	if hasChineseContext(text) {
 		return false
 	}
+	if han > 0 && han >= kana && !hasJapaneseOnlyHint(text) {
+		return false
+	}
 	// Hiragana/Katakana or Hangul are stronger signals than a few Han
 	// characters shared by Japanese/Korean pages. Require a meaningful
 	// script signal, not a single brand-name glyph.
