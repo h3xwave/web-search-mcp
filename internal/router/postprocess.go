@@ -250,6 +250,7 @@ func ambiguousBareLocale(lang string) bool {
 	}
 }
 
+const japaneseShinjitaiChars = "気図対実発変売読駅円広県検権焼鉄薬歳様総続経験顔黒竜戦"
 
 // latinLocaleStopWords is a lightweight language guess for Latin-script queries.
 // It is only used to pick a locale variant during deduplication, never to drop
