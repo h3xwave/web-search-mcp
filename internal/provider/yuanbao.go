@@ -261,7 +261,10 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			if isYuanbaoRequestMessage(msg) {
 				return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+msg)
 			}
-			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, true, http.StatusServiceUnavailable, retryAfter, "Yuanbao response: "+msg, nil)
+			// An unrecognised human-readable message has no stable retry semantics.
+			// Do not cool the current API key or rotate to another key based only on
+			// an opaque Msg; keep the response as a non-retryable provider error.
+			return nil, NewResponseError(yuanbaoProviderName, "Yuanbao response: "+msg, nil)
 		}
 		if len(pages) == 0 {
 			pages = parsed.Response.Pages
