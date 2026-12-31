@@ -418,17 +418,11 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 }
 
 func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolRequest, in providersStatusInput) (*mcp.CallToolResult, any, error) {
-	var syncErrs map[string]string
-	if in.RefreshQuota {
-		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		syncErrs = s.router.RefreshQuotas(syncCtx)
-		cancel()
-	}
-	status := s.router.Status()
-	if len(syncErrs) > 0 {
-		status.SyncErrors = syncErrs
-	}
-	if target := strings.TrimSpace(in.Provider); target != "" {
+	// Validate a provider filter before refreshing quotas. A typo must not trigger
+	// up to 15 seconds of upstream calls or mutate persisted quota state.
+	target := strings.TrimSpace(in.Provider)
+	if target != "" {
+		status := s.router.Status()
 		found := false
 		for _, p := range status.Providers {
 			if strings.EqualFold(p.Name, target) {
@@ -439,6 +433,16 @@ func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolReque
 		if !found {
 			return errorResult(fmt.Sprintf("unknown provider %q", in.Provider)), nil, nil
 		}
+	}
+	var syncErrs map[string]string
+	if in.RefreshQuota {
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		syncErrs = s.router.RefreshQuotas(syncCtx)
+		cancel()
+	}
+	status := s.router.Status()
+	if len(syncErrs) > 0 {
+		status.SyncErrors = syncErrs
 	}
 	status = compactStatusReport(status, in.Provider, in.Verbose)
 	raw, err := json.MarshalIndent(status, "", "  ")
