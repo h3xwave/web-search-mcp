@@ -49,10 +49,11 @@ type QuotaInfo struct {
 
 // Candidate represents an API key selected to attempt a request.
 type Candidate struct {
-	Index    int
-	Key      string
-	Masked   string
-	HalfOpen bool // true when this caller holds the exclusive half-open recovery probe lease
+	Index      int
+	Key        string
+	Masked     string
+	HalfOpen   bool // true when this caller holds the exclusive half-open recovery probe lease
+	ProbeToken uint64
 }
 
 // KeyStatus is a strictly redacted health & quota snapshot for observability.
@@ -105,6 +106,7 @@ type slot struct {
 	consecutiveFailures int
 	probeInFlight       bool
 	probeExpiresAt      time.Time
+	probeGeneration     uint64
 	emaLatencyMs        float64
 	successes           int64
 	failures            int64
@@ -135,6 +137,7 @@ type Pool struct {
 	slots        []slot
 	cursor       int
 	pickSeq      uint64
+	probeSeq     uint64
 	now          func() time.Time
 	onChange     func()
 }
@@ -467,15 +470,20 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 	out := make([]Candidate, len(available))
 	for i, av := range available {
 		s := &p.slots[av.idx]
+		var probeToken uint64
 		if av.halfOpen {
 			s.probeInFlight = true
 			s.probeExpiresAt = now.Add(probeLeaseTTL)
+			p.probeSeq++
+			s.probeGeneration = p.probeSeq
+			probeToken = s.probeGeneration
 		}
 		out[i] = Candidate{
-			Index:    av.idx,
-			Key:      s.key,
-			Masked:   s.masked,
-			HalfOpen: av.halfOpen,
+			Index:      av.idx,
+			Key:        s.key,
+			Masked:     s.masked,
+			HalfOpen:   av.halfOpen,
+			ProbeToken: probeToken,
 		}
 	}
 	return out, nil
@@ -494,26 +502,44 @@ func (p *Pool) ReleaseUnused(candidates []Candidate, fromIdx int) {
 		if !c.HalfOpen || c.Index < 0 || c.Index >= len(p.slots) {
 			continue
 		}
-		p.slots[c.Index].probeInFlight = false
-		p.slots[c.Index].probeExpiresAt = time.Time{}
+		p.releaseProbeLocked(&p.slots[c.Index], c.ProbeToken)
 	}
+}
+
+func (p *Pool) probeLeaseMatchesLocked(s *slot, token uint64) bool {
+	return token == 0 || !s.probeInFlight || s.probeGeneration == token
+}
+
+func (p *Pool) releaseProbeLocked(s *slot, token uint64) {
+	if !p.probeLeaseMatchesLocked(s, token) {
+		return
+	}
+	s.probeInFlight = false
+	s.probeExpiresAt = time.Time{}
 }
 
 // ReleaseProbe releases only the half-open probe lease. It deliberately does not
 // touch monthly in-flight accounting because the caller may not own a reservation.
 func (p *Pool) ReleaseProbe(index int) {
+	p.ReleaseProbeWithToken(index, 0)
+}
+
+func (p *Pool) ReleaseProbeWithToken(index int, token uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if index < 0 || index >= len(p.slots) {
 		return
 	}
-	p.slots[index].probeInFlight = false
-	p.slots[index].probeExpiresAt = time.Time{}
+	p.releaseProbeLocked(&p.slots[index], token)
 }
 
 // CancelAttempt releases a half-open lease when a call fails due to caller cancellation
 // (not an upstream key problem).
 func (p *Pool) CancelAttempt(index int) {
+	p.CancelAttemptWithToken(index, 0)
+}
+
+func (p *Pool) CancelAttemptWithToken(index int, token uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if index < 0 || index >= len(p.slots) {
@@ -522,8 +548,7 @@ func (p *Pool) CancelAttempt(index int) {
 	if p.slots[index].monthInFlight > 0 {
 		p.slots[index].monthInFlight--
 	}
-	p.slots[index].probeInFlight = false
-	p.slots[index].probeExpiresAt = time.Time{}
+	p.releaseProbeLocked(&p.slots[index], token)
 }
 
 // ReserveAttempt atomically reserves one local monthly-limit slot before an
@@ -546,6 +571,10 @@ func (p *Pool) ReserveAttempt(index int) bool {
 // RecordSuccess marks a key healthy, resets its failure streak, updates EMA latency,
 // and advances local usage tracking.
 func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
+	p.RecordSuccessWithToken(index, 0, elapsed)
+}
+
+func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Duration) {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.slots) {
 		p.mu.Unlock()
@@ -553,6 +582,14 @@ func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
 	}
 	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
+	if !p.probeLeaseMatchesLocked(s, token) {
+		if s.monthInFlight > 0 {
+			s.monthInFlight--
+		}
+		p.mu.Unlock()
+		p.notifyChange()
+		return
+	}
 	if s.monthInFlight > 0 {
 		s.monthInFlight--
 	}
@@ -560,8 +597,7 @@ func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
 	s.localCallsMonth++
 	s.consecutiveFailures = 0
 	s.coolingUntil = time.Time{}
-	s.probeInFlight = false
-	s.probeExpiresAt = time.Time{}
+	p.releaseProbeLocked(s, token)
 	s.lastError = ""
 	if s.quotaKnown {
 		s.quotaUsed++
@@ -585,6 +621,10 @@ func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
 // exponential-backoff cooldown with deterministic jitter for retryable key/upstream errors.
 // Returns true if another key should be tried.
 func (p *Pool) RecordFailure(index int, statusCode int, retryAfter time.Duration, reason string) bool {
+	return p.RecordFailureWithToken(index, 0, statusCode, retryAfter, reason)
+}
+
+func (p *Pool) RecordFailureWithToken(index int, token uint64, statusCode int, retryAfter time.Duration, reason string) bool {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.slots) {
 		p.mu.Unlock()
@@ -592,12 +632,21 @@ func (p *Pool) RecordFailure(index int, statusCode int, retryAfter time.Duration
 	}
 
 	s := &p.slots[index]
+	if !p.probeLeaseMatchesLocked(s, token) {
+		if s.monthInFlight > 0 {
+			s.monthInFlight--
+		}
+		s.failures++
+		p.mu.Unlock()
+		p.notifyChange()
+		_, retryable := BaseCooldownForStatus(statusCode, retryAfter)
+		return retryable
+	}
 	if s.monthInFlight > 0 {
 		s.monthInFlight--
 	}
 	s.failures++
-	s.probeInFlight = false
-	s.probeExpiresAt = time.Time{}
+	p.releaseProbeLocked(s, token)
 	s.lastError = sanitizeErr(reason, s.key)
 
 	base, retryable := BaseCooldownForStatus(statusCode, retryAfter)
@@ -769,7 +818,7 @@ func (p *Pool) ImportState(saved map[string]state.KeySnapshot) {
 			s.localCallsMonth = snap.LocalCallsMonth
 			s.monthKey = snap.MonthKey
 		}
-		s.lastError = snap.LastError
+		s.lastError = sanitizeErr(snap.LastError, s.key)
 		s.quotaUsed = snap.QuotaUsed
 		s.quotaLimit = snap.QuotaLimit
 		s.quotaKnown = snap.QuotaKnown

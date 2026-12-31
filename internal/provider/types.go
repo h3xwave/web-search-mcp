@@ -374,7 +374,7 @@ func runKeyedPool[T any](
 			// caller's half-open probe lease; never decrement the other request's
 			// monthInFlight counter.
 			if cand.HalfOpen {
-				pool.ReleaseProbe(cand.Index)
+				pool.ReleaseProbeWithToken(cand.Index, cand.ProbeToken)
 			}
 			continue
 		}
@@ -384,34 +384,34 @@ func runKeyedPool[T any](
 		func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					pool.CancelAttempt(cand.Index)
+					pool.CancelAttemptWithToken(cand.Index, cand.ProbeToken)
 					panic(recovered)
 				}
 			}()
 			resp, elapsed, err = fn(cand)
 		}()
 		if err == nil {
-			pool.RecordSuccess(cand.Index, elapsed)
+			pool.RecordSuccessWithToken(cand.Index, cand.ProbeToken, elapsed)
 			return resp, nil
 		}
 		if ctx.Err() != nil {
-			pool.CancelAttempt(cand.Index)
+			pool.CancelAttemptWithToken(cand.Index, cand.ProbeToken)
 			return zero, ctx.Err()
 		}
 		lastErr = err
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			if !apiErr.IsRetryable() {
-				pool.CancelAttempt(cand.Index)
+				pool.CancelAttemptWithToken(cand.Index, cand.ProbeToken)
 				return zero, err
 			}
-			retryable := pool.RecordFailure(cand.Index, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
+			retryable := pool.RecordFailureWithToken(cand.Index, cand.ProbeToken, apiErr.StatusCode, apiErr.RetryAfter, apiErr.Message)
 			if !retryable {
 				return zero, err
 			}
 			continue
 		}
-		pool.RecordFailure(cand.Index, 0, 0, err.Error())
+		pool.RecordFailureWithToken(cand.Index, cand.ProbeToken, 0, 0, err.Error())
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all API keys reached their monthly limit")
