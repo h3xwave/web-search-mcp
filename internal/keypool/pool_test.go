@@ -306,6 +306,23 @@ func TestHalfOpenLeaseGenerationRejectsStaleRelease(t *testing.T) {
 	}
 }
 
+func TestHalfOpenLateCompletionAfterReleaseCountsUsageWithoutResettingLease(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "temporary")
+	now = now.Add(time.Minute)
+	probe, err := p.PickOrder()
+	if err != nil || len(probe) != 1 {
+		t.Fatalf("expected probe, got %+v err=%v", probe, err)
+	}
+	p.ReleaseProbeWithToken(probe[0].Index, probe[0].ProbeToken)
+	p.RecordSuccessWithToken(probe[0].Index, probe[0].ProbeToken, time.Millisecond)
+	status := p.Snapshot()[0]
+	if status.Successes != 1 || status.LocalCallsMonth != 1 {
+		t.Fatalf("late success was not counted: %+v", status)
+	}
+}
+
 func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
 	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
 	p := NewWithClock("test", []string{"key-a", "key-b"}, StrategyRoundRobin, func() time.Time { return now })

@@ -507,11 +507,14 @@ func (p *Pool) ReleaseUnused(candidates []Candidate, fromIdx int) {
 }
 
 func (p *Pool) probeLeaseMatchesLocked(s *slot, token uint64) bool {
-	return token == 0 || !s.probeInFlight || s.probeGeneration == token
+	return token != 0 && s.probeInFlight && s.probeGeneration == token
 }
 
 func (p *Pool) releaseProbeLocked(s *slot, token uint64) {
-	if !p.probeLeaseMatchesLocked(s, token) {
+	if token == 0 {
+		return
+	}
+	if token != 0 && !p.probeLeaseMatchesLocked(s, token) {
 		return
 	}
 	s.probeInFlight = false
@@ -521,7 +524,13 @@ func (p *Pool) releaseProbeLocked(s *slot, token uint64) {
 // ReleaseProbe releases only the half-open probe lease. It deliberately does not
 // touch monthly in-flight accounting because the caller may not own a reservation.
 func (p *Pool) ReleaseProbe(index int) {
-	p.ReleaseProbeWithToken(index, 0)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.slots) {
+		return
+	}
+	p.slots[index].probeInFlight = false
+	p.slots[index].probeExpiresAt = time.Time{}
 }
 
 func (p *Pool) ReleaseProbeWithToken(index int, token uint64) {
@@ -536,7 +545,16 @@ func (p *Pool) ReleaseProbeWithToken(index int, token uint64) {
 // CancelAttempt releases a half-open lease when a call fails due to caller cancellation
 // (not an upstream key problem).
 func (p *Pool) CancelAttempt(index int) {
-	p.CancelAttemptWithToken(index, 0)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.slots) {
+		return
+	}
+	if p.slots[index].monthInFlight > 0 {
+		p.slots[index].monthInFlight--
+	}
+	p.slots[index].probeInFlight = false
+	p.slots[index].probeExpiresAt = time.Time{}
 }
 
 func (p *Pool) CancelAttemptWithToken(index int, token uint64) {
@@ -582,9 +600,15 @@ func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Dura
 	}
 	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
-	if !p.probeLeaseMatchesLocked(s, token) {
+	staleProbe := token != 0 && !p.probeLeaseMatchesLocked(s, token)
+	if staleProbe {
 		if s.monthInFlight > 0 {
 			s.monthInFlight--
+		}
+		s.successes++
+		s.localCallsMonth++
+		if s.quotaKnown {
+			s.quotaUsed++
 		}
 		p.mu.Unlock()
 		p.notifyChange()
@@ -632,7 +656,7 @@ func (p *Pool) RecordFailureWithToken(index int, token uint64, statusCode int, r
 	}
 
 	s := &p.slots[index]
-	if !p.probeLeaseMatchesLocked(s, token) {
+	if token != 0 && !p.probeLeaseMatchesLocked(s, token) {
 		if s.monthInFlight > 0 {
 			s.monthInFlight--
 		}
