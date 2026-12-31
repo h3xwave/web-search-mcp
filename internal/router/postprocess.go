@@ -18,27 +18,7 @@ const (
 var (
 	dupProtoRe    = regexp.MustCompile(`(?i)https?://(https?://)`)
 	sohuArticleRe = regexp.MustCompile(`^/a/\d+_(\d+)`)
-	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*package router
-
-import (
-	"net/url"
-	"regexp"
-	"strings"
-	"unicode"
-
-	"github.com/h3xwave/web-search-mcp/internal/provider"
-	"github.com/h3xwave/web-search-mcp/internal/query"
-)
-
-const (
-	maxResultsPerAccount = 2
-	nearDupShingleThresh = 0.65
-)
-
-var (
-	dupProtoRe    = regexp.MustCompile(`(?i)https?://(https?://)`)
-	sohuArticleRe = regexp.MustCompile(`^/a/\d+_(\d+)`)
-	)
+	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*$`)
 )
 
 // postprocessSearchResponse cleans cross-source URLs/text, tags synthetic JD GEO guides,
