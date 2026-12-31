@@ -107,21 +107,37 @@ func TestFormatSearchResponseEnforcesTotalCharBudget(t *testing.T) {
 	}
 
 	out := formatSearchResponseWithBudget(resp, true, 900)
-	if !strings.Contains(out, "[Output truncated:") || !strings.Contains(out, "more result(s) omitted") {
-		t.Fatalf("expected budget truncation notice:\n%s", out)
+	if runes := utf8.RuneCountInString(out); runes > 900 {
+		t.Fatalf("complete search response exceeded 900-rune budget: got %d", runes)
 	}
-	if !strings.Contains(out, "Routing-Trace:") {
-		t.Fatalf("expected Routing-Trace to survive budget truncation:\n%s", out)
-	}
-	bodyBeforeTrace := strings.Split(out, "\n\nRouting-Trace:")[0]
-	bodyBeforeNotice := strings.Split(bodyBeforeTrace, "\n[Output truncated:")[0]
-	if runes := utf8.RuneCountInString(bodyBeforeNotice); runes > 900 {
-		t.Fatalf("truncated result body exceeded 900 runes: got %d\n%s", runes, bodyBeforeNotice)
+	// A larger budget retains the optional diagnostics when there is room.
+	withTrace := formatSearchResponseWithBudget(resp, true, 4096)
+	if !strings.Contains(withTrace, "Routing-Trace:") {
+		t.Fatalf("expected Routing-Trace with a sufficiently large budget:\n%s", withTrace)
 	}
 
 	// Budget 0 disables total cap.
 	unlimited := formatSearchResponseWithBudget(resp, false, 0)
 	if strings.Contains(unlimited, "[Output truncated:") || !strings.Contains(unlimited, "10. Result Title") {
 		t.Fatalf("budget=0 should render all 10 results:\n%s", unlimited)
+	}
+}
+
+func TestFormatFetchResponseSanitizesExternalURL(t *testing.T) {
+	resp := &provider.FetchResponse{
+		Provider: "specialist",
+		URL:      "https://example.com/page\\r\\nInjected: true\\x00",
+		Content:  "body",
+	}
+	out := formatFetchResponse(resp, 0, 100, false)
+	if strings.ContainsAny(out, "\\r\\n") {
+		// Newlines belonging to the normal output are expected; inspect the URL header itself.
+		first := strings.SplitN(out, "\\n", 2)[0]
+		if strings.ContainsAny(first, "\\r") || strings.Contains(first, "\\nInjected:") || strings.Contains(first, "\\x00") {
+			t.Fatalf("external URL escaped trusted header: %q", first)
+		}
+	}
+	if !strings.Contains(out, "URL: https://example.com/page Injected: true") {
+		t.Fatalf("expected sanitized URL header, got:\\n%s", out)
 	}
 }
