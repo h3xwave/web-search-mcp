@@ -17,6 +17,7 @@ import (
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/keypool"
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
 )
 
@@ -341,7 +342,17 @@ func (s *SpecialistFetcher) doGET(ctx context.Context, endpoint string, headers 
 		return nil, NewAPIErrorWithPolicy(specialistProviderName, ErrorScopeTarget, false, 0, 0, RedactAttemptError(err), err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, NewAPIErrorWithPolicy(specialistProviderName, ErrorScopeTarget, false, resp.StatusCode, 0, fmt.Sprintf("specialist API HTTP %d for %s", resp.StatusCode, netutil.RedactURL(endpoint)), nil)
+		// HTTP 429 and 5xx indicate a specialist upstream/provider failure and
+		// must participate in retry, failure statistics, and circuit cooldowns.
+		// Target-level 4xx (for example a missing GitHub issue) remain non-retryable
+		// so a bad URL does not poison the specialist provider.
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		scope := ErrorScopeTarget
+		if retryable {
+			scope = ErrorScopeProvider
+		}
+		retryAfter := keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return nil, NewAPIErrorWithPolicy(specialistProviderName, scope, retryable, resp.StatusCode, retryAfter, fmt.Sprintf("specialist API HTTP %d for %s", resp.StatusCode, netutil.RedactURL(endpoint)), nil)
 	}
 	return raw, nil
 }
