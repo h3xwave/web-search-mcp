@@ -209,9 +209,21 @@ func TestStreamableHTTPAndBearerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp200.Body.Close()
 	if resp200.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid Bearer token, got %d", resp200.StatusCode)
+	}
+	_ = resp200.Body.Close()
+	reqLower, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(reqBody))
+	reqLower.Header.Set("Content-Type", "application/json")
+	reqLower.Header.Set("Accept", "application/json, text/event-stream")
+	reqLower.Header.Set("Authorization", "bearer super-secret-token")
+	respLower, err := http.DefaultClient.Do(reqLower)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respLower.Body.Close()
+	if respLower.StatusCode != http.StatusOK {
+		t.Fatalf("expected case-insensitive Bearer scheme, got %d", respLower.StatusCode)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -142,6 +143,86 @@ func sanitizeUntrustedHeaderField(text string) string {
 	return strings.TrimSpace(s)
 }
 
+func validateWebSearchInput(in webSearchInput, cfg *config.Config) error {
+	if in.Count < 0 || in.Count > 20 {
+		return fmt.Errorf("count must be 0 (default) or between 1 and 20")
+	}
+	if in.RecencyDays < 0 {
+		return fmt.Errorf("recency_days must be non-negative")
+	}
+	if !oneOf(in.Strategy, "single", "hedged", "fused", "auto") || !oneOf(in.TimeRange, "day", "week", "month", "year", "d", "w", "m", "y") || !oneOf(in.SearchDepth, "auto", "basic", "fast", "ultra-fast", "advanced") || !oneOf(in.Mode, "pro", "realtime") || !oneOf(in.SearchContextSize, "low", "medium", "high") {
+		return fmt.Errorf("invalid web_search enum value")
+	}
+	if cfg == nil {
+		return fmt.Errorf("server configuration is unavailable")
+	}
+	return nil
+}
+
+func validateImageSearchInput(in imageSearchInput) error {
+	if in.Count < 0 || in.Count > 20 {
+		return fmt.Errorf("count must be 0 (default) or between 1 and 20")
+	}
+	if !oneOf(in.SafeSearch, "off", "moderate", "strict") {
+		return fmt.Errorf("safe_search must be off, moderate, or strict")
+	}
+	return nil
+}
+
+func validateWebFetchInput(in webFetchInput, cfg *config.Config) error {
+	if in.MaxChars < 0 || (cfg != nil && cfg.Fetch.MaxCharsLimit > 0 && in.MaxChars > cfg.Fetch.MaxCharsLimit) {
+		return fmt.Errorf("max_chars must be between 1 and the configured limit when provided")
+	}
+	if in.Offset < 0 {
+		return fmt.Errorf("offset must be non-negative")
+	}
+	if !oneOf(in.ExtractDepth, "basic", "advanced") {
+		return fmt.Errorf("extract_depth must be basic or advanced")
+	}
+	if !validMaxAge(in.MaxAgeHours) {
+		return fmt.Errorf("max_age_hours must be -1 or between 0 and 720")
+	}
+	return nil
+}
+
+func validateWebReadInput(in webReadInput, cfg *config.Config) error {
+	if strings.TrimSpace(in.URL) == "" {
+		return fmt.Errorf("url is required")
+	}
+	if in.MaxChars < 0 || (cfg != nil && cfg.Fetch.MaxCharsLimit > 0 && in.MaxChars > cfg.Fetch.MaxCharsLimit) {
+		return fmt.Errorf("max_chars must be between 1 and the configured limit when provided")
+	}
+	if !validMaxAge(in.MaxAgeHours) {
+		return fmt.Errorf("max_age_hours must be -1 or between 0 and 720")
+	}
+	if utf8.RuneCountInString(in.Focus) > 2000 {
+		return fmt.Errorf("focus exceeds the 2000-character limit")
+	}
+	return nil
+}
+
+func validMaxAge(value *float64) bool {
+	if value == nil {
+		return true
+	}
+	if math.IsNaN(*value) || math.IsInf(*value, 0) {
+		return false
+	}
+	return *value == -1 || (*value >= 0 && *value <= 720)
+}
+
+func oneOf(value string, allowed ...string) bool {
+	if strings.TrimSpace(value) == "" {
+		return true
+	}
+	for _, candidate := range allowed {
+		if strings.EqualFold(strings.TrimSpace(value), candidate) {
+			return true
+		}
+	}
+	return false
+}
+
 // New creates a configured MCP server with all search/fetch/read tools registered.
 func New(cfg *config.Config, r *router.Router) *Server {
 	s := &Server{
@@ -248,8 +329,15 @@ func (s *Server) withBearerAuth(next http.Handler) http.Handler {
 	}
 	expectedBytes := []byte("Bearer " + expected)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := []byte(r.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare(got, expectedBytes) != 1 {
+		auth := r.Header.Get("Authorization")
+		space := strings.IndexByte(auth, ' ')
+		validScheme := space > 0 && strings.EqualFold(auth[:space], "Bearer") && strings.IndexByte(auth[space+1:], ' ') < 0 && auth[space+1:] != ""
+		token := ""
+		if validScheme {
+			token = auth[space+1:]
+		}
+		got := []byte("Bearer " + token)
+		if !validScheme || subtle.ConstantTimeCompare(got, expectedBytes) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="web-search-mcp"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -259,6 +347,9 @@ func (s *Server) withBearerAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in webSearchInput) (*mcp.CallToolResult, any, error) {
+	if err := validateWebSearchInput(in, s.cfg); err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
@@ -287,6 +378,9 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, in imageSearchInput) (*mcp.CallToolResult, any, error) {
+	if err := validateImageSearchInput(in); err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
@@ -315,6 +409,9 @@ func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, 
 }
 
 func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFetchInput) (*mcp.CallToolResult, any, error) {
+	if err := validateWebFetchInput(in, s.cfg); err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()
@@ -387,6 +484,9 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 }
 
 func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in webReadInput) (*mcp.CallToolResult, any, error) {
+	if err := validateWebReadInput(in, s.cfg); err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
 	ctx, id := requestID(ctx)
 	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.Server.RequestTimeout)
 	defer cancel()

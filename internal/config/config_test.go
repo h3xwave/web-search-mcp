@@ -599,3 +599,13 @@ func TestSpecialistBudgetAndGrokConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("SearchMaxTotalChars env override = %d, want 16000", cfgEnv.Routing.SearchMaxTotalChars)
 	}
 }
+
+func TestServerPathCannotShadowHealthEndpoint(t *testing.T) {
+	for _, path := range []string{"", "healthz", "/healthz"} {
+		cfg := Default()
+		cfg.Server.Path = path
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "server.path") {
+			t.Errorf("path %q should be rejected, got %v", path, err)
+		}
+	}
+}
