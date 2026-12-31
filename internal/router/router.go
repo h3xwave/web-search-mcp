@@ -779,6 +779,9 @@ func (r *Router) searchSequential(ctx context.Context, req provider.SearchReques
 }
 
 func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, chain []provider.Searcher, trace *provider.RoutingTrace) (*provider.SearchResponse, error) {
+	if len(chain) <= 1 {
+		return r.searchSequential(ctx, req, chain, trace)
+	}
 	type outcome struct {
 		idx     int
 		name    string
