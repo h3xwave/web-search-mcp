@@ -260,3 +260,32 @@ func TestJinaFetchRejectsHTTP200TargetErrorWarningWithoutCoolingKeys(t *testing.
 		t.Fatalf("target warning must not cool Jina keys: healthy=%d total=%d", healthy, total)
 	}
 }
+
+
+func TestSpecialistGETRateLimitIsProviderRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("rate limited"))
+	}))
+	defer srv.Close()
+
+	spec := NewSpecialistFetcherWithBases(config.Default().Fetch, srv.Client(), SpecialistBases{GitHub: srv.URL})
+	_, err := spec.doGET(context.Background(), srv.URL+"/limited", nil)
+	if err == nil {
+		t.Fatal("expected specialist 429 error")
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected APIError, got %T: %v", err, err)
+	}
+	if apiErr.EffectiveScope() != ErrorScopeProvider || !apiErr.IsRetryable() {
+		t.Fatalf("429 must be a retryable provider fault, got %#v", apiErr)
+	}
+	if apiErr.StatusCode != http.StatusTooManyRequests || apiErr.RetryAfter <= 0 {
+		t.Fatalf("429 policy lost status/retry-after: %#v", apiErr)
+	}
+	if !IsProviderFault(err) {
+		t.Fatalf("429 must count as provider fault: %v", err)
+	}
+}
