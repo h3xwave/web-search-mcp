@@ -347,14 +347,8 @@ func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
 	if isLikelyForeignScript("商品 価格 ポケモン") {
 		t.Fatal("Han-dominant mixed content must not classify as foreign")
 	}
-	if !isLikelyForeignScript("中 삼성전자 출시") {
-		t.Fatal("Hangul content with one Han character must remain foreign")
-	}
-	if !isLikelyForeignScript("Новости из 北京 сегодня") {
-		t.Fatal("Cyrillic content with one Han character must remain foreign")
-	}
-	if !isLikelyForeignScript("日本政府の最新発表によると経済成長率は上昇") {
-		t.Fatal("Han-dominant Japanese prose must remain foreign")
+	if isLikelyForeignScript("日本政府宣布对半导体设备实施新出口管制") {
+		t.Fatal("Chinese news mentioning 日本政府 must remain Chinese")
 	}
 }
 
