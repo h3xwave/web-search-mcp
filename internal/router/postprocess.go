@@ -507,12 +507,18 @@ func isLikelyForeignScript(text string) bool {
 			diacritic++
 		}
 	}
+	// A Chinese sentence may contain a Japanese/Korean product name.  Strong
+	// Chinese context wins over the incidental script so the locale filter
+	// does not remove a useful result.
+	if hasChineseContext(text) {
+		return false
+	}
 	// Hiragana/Katakana or Hangul are stronger signals than a few Han
 	// characters shared by Japanese/Korean pages. Require a meaningful
 	// script signal, not a single brand-name glyph.
 	// Do not classify a page containing both kana and Hangul as one
 	// language: mixed brand names are common in Chinese content.
-	if kana >= 2 && hangul == 0 && (han == 0 || kana*2 > han) {
+	if kana >= 2 && hangul == 0 && (han == 0 || (kana*2 > han && hasJapaneseParticle(text))) {
 		return true
 	}
 	if kana > 0 && hangul == 0 && han > 0 && hasJapaneseParticle(text) && han <= 8 {
@@ -547,19 +553,40 @@ func isLikelyChineseContent(text string) bool {
 	if han < 2 || hangul > 0 || cyrillic > 0 {
 		return false
 	}
+	// High-signal Chinese vocabulary is more reliable than the shared Han
+	// script, and also covers Chinese text containing a short brand name.
+	if hasChineseContext(text) {
+		return true
+	}
 	if kana == 0 {
 		return true
 	}
-	// Shared Han plus a short Japanese brand name is still commonly Chinese
-	// content; only reject clearly Japanese-dominant text or a short Japanese
-	// grammatical phrase.
-	if kana*2 > han {
+	// Reject clearly Japanese-dominant text or a short Japanese grammatical
+	// phrase. A kana-only brand without Japanese grammar is not enough to
+	// discard a Chinese result.
+	if kana*2 > han && hasJapaneseParticle(text) {
 		return false
 	}
 	if kana == 1 && hasJapaneseParticle(text) && han <= 8 {
 		return false
 	}
 	return true
+}
+
+// hasChineseContext identifies common Chinese content words that disambiguate
+// shared Han characters from Japanese prose. It intentionally stays small and
+// conservative: this is a keep-signal, never a drop-signal.
+func hasChineseContext(text string) bool {
+	for _, marker := range []string{
+		"中文", "文章", "页面", "内容", "说明", "提到", "评测", "测评", "推荐",
+		"参数", "品牌", "好不好", "天气", "今天", "如何", "教程", "指南",
+		"安装", "使用", "体验", "价格", "购买", "评价", "介绍", "和", "以及",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasJapaneseParticle(text string) bool {
