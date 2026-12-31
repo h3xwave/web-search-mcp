@@ -40,20 +40,21 @@ type NetworkConfig struct {
 }
 
 type RoutingConfig struct {
-	SearchOrder        []string             `yaml:"search_order"`
-	ImageSearchOrder   []string             `yaml:"image_search_order"`
-	FetchOrder         []string             `yaml:"fetch_order"`
-	ChineseWeights     map[string]int       `yaml:"chinese_weights"`
-	Policy             string               `yaml:"policy"`
-	SearchStrategy     string               `yaml:"search_strategy"`
-	AdaptiveHedge      bool                 `yaml:"adaptive_hedge"`
-	HedgeDelay         time.Duration        `yaml:"hedge_delay"`
-	FusionGrace        time.Duration        `yaml:"fusion_grace"`
-	SearchCacheTTL     time.Duration        `yaml:"search_cache_ttl"`
-	CacheMaxBytes      int64                `yaml:"cache_max_bytes"`
-	QueryHints         bool                 `yaml:"query_hints"`
-	DefaultSearchCount int                  `yaml:"default_search_count"`
-	DecisionRouter     DecisionRouterConfig `yaml:"decision_router"`
+	SearchOrder         []string             `yaml:"search_order"`
+	ImageSearchOrder    []string             `yaml:"image_search_order"`
+	FetchOrder          []string             `yaml:"fetch_order"`
+	ChineseWeights      map[string]int       `yaml:"chinese_weights"`
+	Policy              string               `yaml:"policy"`
+	SearchStrategy      string               `yaml:"search_strategy"`
+	AdaptiveHedge       bool                 `yaml:"adaptive_hedge"`
+	HedgeDelay          time.Duration        `yaml:"hedge_delay"`
+	FusionGrace         time.Duration        `yaml:"fusion_grace"`
+	SearchCacheTTL      time.Duration        `yaml:"search_cache_ttl"`
+	CacheMaxBytes       int64                `yaml:"cache_max_bytes"`
+	QueryHints          bool                 `yaml:"query_hints"`
+	DefaultSearchCount  int                  `yaml:"default_search_count"`
+	SearchMaxTotalChars int                  `yaml:"search_max_total_chars"`
+	DecisionRouter      DecisionRouterConfig `yaml:"decision_router"`
 }
 
 // DecisionRouterConfig configures an optional external decision model (System One
@@ -94,6 +95,14 @@ type FetchConfig struct {
 	CacheMaxEntries  int           `yaml:"cache_max_entries"`
 	AllowPrivateURLs bool          `yaml:"allow_private_urls"`
 	LocalUserAgent   string        `yaml:"local_user_agent"`
+	Specialists      *bool         `yaml:"specialists"`
+	GitHubToken      string        `yaml:"github_token"`
+}
+
+// SpecialistsEnabled reports whether built-in keyless specialist fetchers
+// (GitHub issues/PRs/releases, StackExchange, arXiv, Wikipedia) are enabled.
+func (f FetchConfig) SpecialistsEnabled() bool {
+	return f.Specialists == nil || *f.Specialists
 }
 
 type ProvidersConfig struct {
@@ -110,7 +119,28 @@ type ProvidersConfig struct {
 	SearXNG              SearXNGConfig   `yaml:"searxng"`
 	Yuanbao              YuanbaoConfig   `yaml:"yuanbao"`
 	Doubao               DoubaoConfig    `yaml:"doubao"`
+	Grok                 GrokConfig      `yaml:"grok"`
 }
+
+// GrokConfig configures an opt-in Grok / X(Twitter) search provider supporting
+// xAI's native /v1/responses API (web_search + x_search) and OpenAI-compatible
+// /v1/chat/completions gateways. Disabled by default and excluded from the default
+// search_order so regular searches remain fast and retrieval-first.
+type GrokConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	Protocol     string   `yaml:"protocol"` // auto (default) | responses | chat
+	APIKeys      []string `yaml:"api_keys"`
+	KeyStrategy  string   `yaml:"key_strategy"`
+	BaseURL      string   `yaml:"base_url"`        // e.g. https://api.x.ai or http://127.0.0.1:8000
+	Model        string   `yaml:"model"`           // e.g. grok-4
+	WebSearch    *bool    `yaml:"web_search"`      // default true
+	XSearch      *bool    `yaml:"x_search"`        // default true (Responses API)
+	AutoOnXQuery *bool    `yaml:"auto_on_x_query"` // default true: auto-select on explicit X/Twitter queries when enabled
+}
+
+func (g GrokConfig) WebSearchEnabled() bool    { return g.WebSearch == nil || *g.WebSearch }
+func (g GrokConfig) XSearchEnabled() bool      { return g.XSearch == nil || *g.XSearch }
+func (g GrokConfig) AutoOnXQueryEnabled() bool { return g.AutoOnXQuery == nil || *g.AutoOnXQuery }
 
 type DoubaoConfig struct {
 	Enabled      bool     `yaml:"enabled"`
@@ -251,17 +281,18 @@ func Default() *Config {
 			Proxy: "auto",
 		},
 		Routing: RoutingConfig{
-			SearchOrder:        []string{"keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
-			FetchOrder:         []string{"keenable", "tavily", "firecrawl", "jina", "local"},
-			Policy:             "adaptive",
-			SearchStrategy:     "single",
-			AdaptiveHedge:      true,
-			HedgeDelay:         1200 * time.Millisecond,
-			FusionGrace:        2500 * time.Millisecond,
-			SearchCacheTTL:     2 * time.Minute,
-			CacheMaxBytes:      32 << 20,
-			QueryHints:         true,
-			DefaultSearchCount: 6,
+			SearchOrder:         []string{"keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "yuanbao", "jina", "exa", "you", "searxng", "duck"},
+			FetchOrder:          []string{"keenable", "tavily", "firecrawl", "jina", "local"},
+			Policy:              "adaptive",
+			SearchStrategy:      "single",
+			AdaptiveHedge:       true,
+			HedgeDelay:          1200 * time.Millisecond,
+			FusionGrace:         2500 * time.Millisecond,
+			SearchCacheTTL:      2 * time.Minute,
+			CacheMaxBytes:       32 << 20,
+			QueryHints:          true,
+			DefaultSearchCount:  6,
+			SearchMaxTotalChars: 32000,
 			DecisionRouter: DecisionRouterConfig{
 				Enabled:                 false,
 				Protocol:                "systemone",
@@ -316,6 +347,7 @@ func Default() *Config {
 			SearXNG:   SearXNGConfig{Enabled: false, BaseURL: "http://127.0.0.1:8888", SafeSearch: 1},
 			Yuanbao:   YuanbaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://api.wsa.cloud.tencent.com", Switch: "open_summary"},
 			Doubao:    DoubaoConfig{Enabled: true, KeyStrategy: "smart", BaseURL: "https://open.feedcoopapi.com/search_api/web_search"},
+			Grok:      GrokConfig{Enabled: false, Protocol: "auto", KeyStrategy: "smart", BaseURL: "https://api.x.ai", Model: "grok-4"},
 		},
 	}
 }
@@ -411,6 +443,40 @@ func applyEnvOverrides(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("SEARXNG_SAFESEARCH")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Providers.SearXNG.SafeSearch = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_ENABLED")); v != "" {
+		cfg.Providers.Grok.Enabled = parseBoolEnv(v)
+	}
+	if v := firstEnv("GROK_API_KEYS", "GROK_API_KEY"); v != "" {
+		cfg.Providers.Grok.APIKeys = SplitKeys(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_BASE_URL")); v != "" {
+		cfg.Providers.Grok.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_MODEL")); v != "" {
+		cfg.Providers.Grok.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_PROTOCOL")); v != "" {
+		cfg.Providers.Grok.Protocol = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_KEY_STRATEGY")); v != "" {
+		cfg.Providers.Grok.KeyStrategy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GROK_AUTO_ON_X_QUERY")); v != "" {
+		b := parseBoolEnv(v)
+		cfg.Providers.Grok.AutoOnXQuery = &b
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_FETCH_SPECIALISTS")); v != "" {
+		b := parseBoolEnv(v)
+		cfg.Fetch.Specialists = &b
+	}
+	if v := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); v != "" {
+		cfg.Fetch.GitHubToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WEB_SEARCH_MCP_SEARCH_MAX_TOTAL_CHARS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Routing.SearchMaxTotalChars = n
 		}
 	}
 	if v := firstEnv("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"); v != "" {
@@ -613,6 +679,21 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Providers.SearXNG.SafeSearch < 0 || cfg.Providers.SearXNG.SafeSearch > 2 {
 		cfg.Providers.SearXNG.SafeSearch = 1
 	}
+	cfg.Providers.Grok.APIKeys = dedupeKeys(cfg.Providers.Grok.APIKeys)
+	cfg.Providers.Grok.KeyStrategy = normalizeKeyStrategy(cfg.Providers.Grok.KeyStrategy)
+	cfg.Providers.Grok.Protocol = strings.ToLower(strings.TrimSpace(cfg.Providers.Grok.Protocol))
+	if cfg.Providers.Grok.Protocol == "" {
+		cfg.Providers.Grok.Protocol = "auto"
+	}
+	cfg.Providers.Grok.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Providers.Grok.BaseURL), "/")
+	if cfg.Providers.Grok.BaseURL == "" {
+		cfg.Providers.Grok.BaseURL = "https://api.x.ai"
+	}
+	cfg.Providers.Grok.Model = strings.TrimSpace(cfg.Providers.Grok.Model)
+	if cfg.Providers.Grok.Model == "" {
+		cfg.Providers.Grok.Model = "grok-4"
+	}
+	cfg.Fetch.GitHubToken = strings.TrimSpace(cfg.Fetch.GitHubToken)
 
 	cfg.Server.Transport = strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
 	if cfg.Server.Transport == "" {
@@ -947,11 +1028,25 @@ func (c *Config) Validate() error {
 	if c.Providers.Yuanbao.MonthlyLimit < 0 {
 		errs = append(errs, fmt.Errorf("invalid providers.yuanbao.monthly_limit %d (want >= 0)", c.Providers.Yuanbao.MonthlyLimit))
 	}
+	if c.Routing.SearchMaxTotalChars < 0 {
+		errs = append(errs, fmt.Errorf("invalid routing.search_max_total_chars %d (want >= 0)", c.Routing.SearchMaxTotalChars))
+	}
+	switch c.Providers.Grok.Protocol {
+	case "auto", "responses", "chat":
+	default:
+		errs = append(errs, fmt.Errorf("invalid providers.grok.protocol %q (want auto, responses, or chat)", c.Providers.Grok.Protocol))
+	}
+	if c.Providers.Grok.Enabled {
+		u, err := url.Parse(c.Providers.Grok.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("invalid providers.grok.base_url %q (want http:// or https:// URL)", redactProxyMode(c.Providers.Grok.BaseURL)))
+		}
+	}
 	for _, p := range c.Routing.SearchOrder {
 		switch p {
-		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
+		case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck", "grok":
 		default:
-			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, or duck)", p))
+			errs = append(errs, fmt.Errorf("unknown search provider in routing.search_order: %q (want keenable, tavily, doubao, firecrawl, zhihu_global, zhihu, yuanbao, jina, exa, you, searxng, duck, or grok)", p))
 		}
 	}
 	if len(c.Routing.ChineseWeights) > 0 {
@@ -962,7 +1057,7 @@ func (c *Config) Validate() error {
 		sort.Strings(names)
 		for _, p := range names {
 			switch p {
-			case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck":
+			case "keenable", "tavily", "doubao", "firecrawl", "zhihu_global", "zhihu", "yuanbao", "jina", "exa", "you", "searxng", "duck", "grok":
 			default:
 				errs = append(errs, fmt.Errorf("unknown search provider in routing.chinese_weights: %q", p))
 			}
@@ -979,7 +1074,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for _, p := range c.Routing.FetchOrder {
-		if p != "keenable" && p != "tavily" && p != "firecrawl" && p != "jina" && p != "local" {
+		if p != "specialist" && p != "keenable" && p != "tavily" && p != "firecrawl" && p != "jina" && p != "local" {
 			errs = append(errs, fmt.Errorf("unknown fetch provider in routing.fetch_order: %q", p))
 		}
 	}

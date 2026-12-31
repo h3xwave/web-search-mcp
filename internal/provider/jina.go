@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +23,10 @@ const (
 	jinaMaxResponseBytes = 8 << 20
 )
 
-var jinaURLPattern = regexp.MustCompile("https?://[^\\s<>\"')]+")
+var (
+	jinaURLPattern         = regexp.MustCompile("https?://[^\\s<>\"')]+")
+	jinaTargetErrorPattern = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(\d{3})\b[^\r\n]*`)
+)
 
 // Jina implements Searcher, Fetcher, and PoolAware using Jina's Search and Reader APIs.
 type Jina struct {
@@ -111,6 +115,7 @@ type jinaReaderResponse struct {
 		Content string `json:"content"`
 		Title   string `json:"title"`
 		URL     string `json:"url"`
+		Warning string `json:"warning"`
 	} `json:"data"`
 }
 
@@ -246,6 +251,9 @@ func (j *Jina) doFetch(ctx context.Context, apiKey, keyHint string, body jinaRea
 		return nil, NewResponseError(jinaProviderName, "decode Jina Reader response: "+err.Error(), err)
 	}
 	content := parsed.Data.Content
+	if status, warnMsg, ok := detectJinaTargetError(parsed.Data.Warning, content); ok {
+		return nil, NewAPIErrorWithPolicy(jinaProviderName, ErrorScopeTarget, false, status, 0, warnMsg, nil)
+	}
 	if strings.TrimSpace(content) == "" {
 		return nil, NewAPIErrorWithPolicy(jinaProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Jina Reader returned empty content", nil)
 	}
@@ -265,6 +273,43 @@ func (j *Jina) doFetch(ctx context.Context, apiKey, keyHint string, body jinaRea
 		Content:  content,
 		Elapsed:  time.Since(start),
 	}, nil
+}
+
+// detectJinaTargetError identifies HTTP 200 responses where r.jina.ai reports
+// an upstream target HTTP error (401/403/404/410/429/451/5xx) in data.warning
+// or the leading lines of data.content.
+func detectJinaTargetError(warning, content string) (int, string, bool) {
+	candidates := make([]string, 0, 2)
+	if w := strings.TrimSpace(warning); w != "" {
+		candidates = append(candidates, w)
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed != "" {
+		if len(trimmed) > 600 {
+			trimmed = trimmed[:600]
+		}
+		candidates = append(candidates, trimmed)
+	}
+	for _, sample := range candidates {
+		m := jinaTargetErrorPattern.FindStringSubmatch(sample)
+		if len(m) < 2 {
+			continue
+		}
+		code, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		if code == http.StatusUnauthorized ||
+			code == http.StatusForbidden ||
+			code == http.StatusNotFound ||
+			code == http.StatusGone ||
+			code == http.StatusTooManyRequests ||
+			code == http.StatusUnavailableForLegalReasons ||
+			code >= 500 {
+			return code, strings.TrimSpace(m[0]), true
+		}
+	}
+	return 0, "", false
 }
 
 func (j *Jina) postJSON(ctx context.Context, endpoint, apiKey string, payload any, accept string) ([]byte, error) {

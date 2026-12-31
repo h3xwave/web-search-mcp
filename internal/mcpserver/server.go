@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -62,7 +64,7 @@ type Server struct {
 type webSearchInput struct {
 	Query             string   `json:"query" jsonschema:"What to search for on the web (supports bilingual site:/-site: and recency hints)"`
 	Count             int      `json:"count,omitempty" jsonschema:"Number of results to return (1-20, default from config)"`
-	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, doubao, firecrawl, zhihu (Zhihu site Q&A/articles only), zhihu_global (Chinese web-wide search via Zhihu index; includes external Chinese media/blogs/GitHub, not limited to zhihu.com), yuanbao, jina, exa, you, searxng, or duck"`
+	Provider          string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, doubao, firecrawl, zhihu (Zhihu site Q&A/articles only), zhihu_global (Chinese web-wide search via Zhihu index; includes external Chinese media/blogs/GitHub, not limited to zhihu.com), yuanbao, jina, exa, you, searxng, duck, or grok (optional on-demand Grok/X real-time search)"`
 	Strategy          string   `json:"strategy,omitempty" jsonschema:"Optional retrieval strategy override: single, hedged, fused (multi-provider RRF), or auto"`
 	AllowedDomains    []string `json:"allowed_domains,omitempty" jsonschema:"Only return results from these domains, e.g. [\"docs.python.org\"]"`
 	BlockedDomains    []string `json:"blocked_domains,omitempty" jsonschema:"Exclude results from these domains"`
@@ -90,7 +92,7 @@ type webFetchInput struct {
 	URLs         []string `json:"urls,omitempty" jsonschema:"Batch of public http or https URLs to fetch concurrently (max 5; provide url or urls; offset is only for single-URL mode)"`
 	MaxChars     int      `json:"max_chars,omitempty" jsonschema:"Maximum characters to return per call (default 15000, max 100000; in batch mode this is the total budget distributed across succeeded pages)"`
 	Offset       int      `json:"offset,omitempty" jsonschema:"Character offset to continue reading a previously truncated page (single-URL mode only)"`
-	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, jina, or local"`
+	Provider     string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, specialist (built-in keyless GitHub/StackExchange/arXiv/Wikipedia), keenable, tavily, firecrawl, jina, or local"`
 	Prompt       string   `json:"prompt,omitempty" jsonschema:"Optional extraction prompt (Keenable prompt extraction or Tavily focused chunk reranking)"`
 	ExtractDepth string   `json:"extract_depth,omitempty" jsonschema:"Optional Tavily extract depth: basic or advanced"`
 	MaxAgeHours  *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read; -1 index only; 0..720)"`
@@ -103,7 +105,7 @@ type webReadInput struct {
 	Section     string   `json:"section,omitempty" jsonschema:"Specific section ID from an earlier outline (e.g. s2) to read in full"`
 	ContentID   string   `json:"content_id,omitempty" jsonschema:"8-char content_id returned by an earlier outline call to detect live page changes"`
 	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Character budget for returned passages (default 6000)"`
-	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, keenable, tavily, firecrawl, jina, or local"`
+	Provider    string   `json:"provider,omitempty" jsonschema:"Optional provider override: auto, specialist, keenable, tavily, firecrawl, jina, or local"`
 	MaxAgeHours *float64 `json:"max_age_hours,omitempty" jsonschema:"Optional Keenable cache age in hours (0 forces live read)"`
 }
 
@@ -114,9 +116,26 @@ type providersStatusInput struct {
 }
 
 const (
-	maxWebReadOutlineSections = 200
-	maxWebReadOutlineChars    = 12000
+	maxWebReadOutlineSections  = 200
+	maxWebReadOutlineChars     = 12000
+	defaultSearchMaxTotalChars = 32000
+	untrustedPageStart         = "<<<UNTRUSTED_PAGE_CONTENT>>>"
+	untrustedPageEnd           = "<<<END_UNTRUSTED_PAGE_CONTENT>>>"
 )
+
+var untrustedFencePattern = regexp.MustCompile(`(?i)<<<\s*(?:END_)?UNTRUSTED_PAGE_CONTENT\s*>>>`)
+
+func fenceUntrustedPageContent(text string) string {
+	sanitized := untrustedFencePattern.ReplaceAllString(text, "[redacted-fence]")
+	return untrustedPageStart + "\n" + sanitized + "\n" + untrustedPageEnd
+}
+
+func sanitizeUntrustedHeaderField(text string) string {
+	s := untrustedFencePattern.ReplaceAllString(text, "[redacted-fence]")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
 
 // New creates a configured MCP server with all search/fetch/read tools registered.
 func New(cfg *config.Config, r *router.Router) *Server {
@@ -259,7 +278,7 @@ func (s *Server) handleWebSearch(ctx context.Context, _ *mcp.CallToolRequest, in
 		return errorResult(err.Error()), nil, nil
 	}
 
-	return textResult(formatSearchResponse(resp, in.Explain)), nil, nil
+	return textResult(formatSearchResponseWithBudget(resp, in.Explain, s.cfg.Routing.SearchMaxTotalChars)), nil, nil
 }
 
 func (s *Server) handleImageSearch(ctx context.Context, _ *mcp.CallToolRequest, in imageSearchInput) (*mcp.CallToolResult, any, error) {
@@ -387,8 +406,8 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		}
 		var b strings.Builder
 		writePageHeader(&b, resp)
-		fmt.Fprintf(&b, "Content-ID: %s | Section: %s (%s, %d chars)\n\n", doc.ContentID, sec.ID, sec.Heading, sec.Chars)
-		b.WriteString(sec.Text)
+		fmt.Fprintf(&b, "Content-ID: %s | Section: %s (%s, %d chars)\n\n", doc.ContentID, sec.ID, sanitizeUntrustedHeaderField(sec.Heading), sec.Chars)
+		b.WriteString(fenceUntrustedPageContent(sec.Text))
 		return textResult(b.String()), nil, nil
 	}
 
@@ -405,7 +424,8 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	writePageHeader(&b, resp)
 	fmt.Fprintf(&b, "Content-ID: %s | Total: %d chars | Sections: %d\n\n", res.ContentID, res.TotalChars, len(res.Outline))
 
-	b.WriteString("## Outline\n")
+	var body strings.Builder
+	body.WriteString("## Outline\n")
 	outlines := 0
 	outlineChars := 0
 	for _, sec := range res.Outline {
@@ -417,20 +437,21 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		if outlineChars+lineChars > maxWebReadOutlineChars {
 			break
 		}
-		b.WriteString(line)
+		body.WriteString(line)
 		outlines++
 		outlineChars += lineChars
 	}
 	if outlines < len(res.Outline) {
-		fmt.Fprintf(&b, "- ... (%d more sections omitted)\n", len(res.Outline)-outlines)
+		fmt.Fprintf(&body, "- ... (%d more sections omitted)\n", len(res.Outline)-outlines)
 	}
-	b.WriteString("\n## Selected Passages\n\n")
+	body.WriteString("\n## Selected Passages\n\n")
 	for i, sec := range res.Selected {
 		if i > 0 {
-			b.WriteString("\n\n---\n\n")
+			body.WriteString("\n\n---\n\n")
 		}
-		fmt.Fprintf(&b, "### [%s] %s\n\n%s", sec.ID, sec.Heading, sec.Text)
+		fmt.Fprintf(&body, "### [%s] %s\n\n%s", sec.ID, sec.Heading, sec.Text)
 	}
+	b.WriteString(fenceUntrustedPageContent(body.String()))
 	if !res.ReturnedAll {
 		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, resp.Provider, res.ContentID)
 	}
@@ -575,6 +596,10 @@ func filterStatsMap(in map[string]stats.Summary, target string, keepEmpty bool) 
 }
 
 func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
+	return formatSearchResponseWithBudget(resp, explain, defaultSearchMaxTotalChars)
+}
+
+func formatSearchResponseWithBudget(resp *provider.SearchResponse, explain bool, maxTotalChars int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Provider: %s", resp.Provider)
 	if resp.KeyHint != "" {
@@ -592,29 +617,57 @@ func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
 	if len(resp.Results) == 0 {
 		b.WriteString("No results found.")
 	} else {
+		usedRunes := utf8.RuneCountInString(b.String())
+		omitted := 0
 		for i, r := range resp.Results {
-			title := r.Title
-			if title == "" {
-				title = r.URL
-			}
-			fmt.Fprintf(&b, "%d. %s — %s", i+1, title, r.URL)
-			if r.PublishedAt != "" {
-				fmt.Fprintf(&b, " (%s)", r.PublishedAt)
-			}
-			if len(r.Sources) > 1 {
-				fmt.Fprintf(&b, " [%s]", strings.Join(r.Sources, "+"))
-			}
-			b.WriteByte('\n')
-			if r.Meta != "" {
-				fmt.Fprintf(&b, "[%s]\n", r.Meta)
-			}
+			headerBlock := formatSearchResultHeader(i+1, r)
+			fullBlock := headerBlock
 			if r.Snippet != "" {
-				b.WriteString(r.Snippet)
-				b.WriteByte('\n')
+				fullBlock += r.Snippet + "\n"
 			}
-			if i+1 < len(resp.Results) {
-				b.WriteByte('\n')
+			sep := ""
+			sepRunes := 0
+			if i > 0 {
+				sep = "\n"
+				sepRunes = 1
 			}
+			blockRunes := utf8.RuneCountInString(fullBlock)
+			if maxTotalChars > 0 && usedRunes+sepRunes+blockRunes > maxTotalChars {
+				remaining := maxTotalChars - usedRunes - sepRunes
+				headerRunes := utf8.RuneCountInString(headerBlock)
+				if i == 0 {
+					b.WriteString(headerBlock)
+					usedRunes += headerRunes
+					if r.Snippet != "" {
+						snipBudget := remaining - headerRunes - 1
+						if snipBudget > 16 {
+							trimmed := truncateRunesEllipsis(r.Snippet, snipBudget)
+							b.WriteString(trimmed)
+							b.WriteByte('\n')
+							usedRunes += utf8.RuneCountInString(trimmed) + 1
+						}
+					}
+					omitted = len(resp.Results) - 1
+					break
+				}
+				if r.Snippet != "" && remaining-headerRunes >= 80 {
+					trimmed := truncateRunesEllipsis(r.Snippet, remaining-headerRunes-1)
+					b.WriteString(sep)
+					b.WriteString(headerBlock)
+					b.WriteString(trimmed)
+					b.WriteByte('\n')
+					omitted = len(resp.Results) - (i + 1)
+					break
+				}
+				omitted = len(resp.Results) - i
+				break
+			}
+			b.WriteString(sep)
+			b.WriteString(fullBlock)
+			usedRunes += sepRunes + blockRunes
+		}
+		if omitted > 0 {
+			fmt.Fprintf(&b, "\n[Output truncated: %d more result(s) omitted to fit %d-char response budget; refine query or lower count/search_context_size]", omitted, maxTotalChars)
 		}
 	}
 
@@ -626,6 +679,53 @@ func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatSearchResultHeader(rank int, r provider.SearchResult) string {
+	var b strings.Builder
+	title := r.Title
+	if title == "" {
+		title = r.URL
+	}
+	if r.URL != "" {
+		fmt.Fprintf(&b, "%d. %s — %s", rank, title, r.URL)
+	} else {
+		fmt.Fprintf(&b, "%d. %s", rank, title)
+	}
+	if r.PublishedAt != "" {
+		fmt.Fprintf(&b, " (%s)", r.PublishedAt)
+	}
+	if len(r.Sources) > 1 {
+		fmt.Fprintf(&b, " [%s]", strings.Join(r.Sources, "+"))
+	}
+	b.WriteByte('\n')
+	if r.Meta != "" {
+		fmt.Fprintf(&b, "[%s]\n", r.Meta)
+	}
+	return b.String()
+}
+
+// truncateRunesEllipsis returns a string of at most maxRunes runes (including
+// the trailing ellipsis when truncated).
+func truncateRunesEllipsis(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	keep := maxRunes - 1
+	count := 0
+	for i := range text {
+		if count == keep {
+			return strings.TrimSpace(text[:i]) + "…"
+		}
+		count++
+	}
+	return text
 }
 
 func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int, explain bool) string {
@@ -648,7 +748,7 @@ func formatFetchResponse(resp *provider.FetchResponse, offset, maxChars int, exp
 	if end > total {
 		end = total
 	}
-	b.WriteString(string(runes[offset:end]))
+	b.WriteString(fenceUntrustedPageContent(string(runes[offset:end])))
 
 	if rem := total - end; rem > 0 {
 		fmt.Fprintf(&b, "\n\n[%d more characters: call web_fetch with offset=%d to read on]", rem, end)
@@ -799,18 +899,19 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int, 
 		}
 		fmt.Fprintf(&b, "### [%d/%d] %s\n", i+1, len(items), resp.URL)
 		if resp.Title != "" {
-			fmt.Fprintf(&b, "Title: %s\n", resp.Title)
+			fmt.Fprintf(&b, "Title: %s\n", sanitizeUntrustedHeaderField(resp.Title))
 		}
 		cacheNote := ""
 		if resp.Cached {
 			cacheNote = ", cached"
 		}
+		sourceLabel := formatFetchSourceLabel(resp)
 		if resp.KeyHint != "" {
-			fmt.Fprintf(&b, "Source: %s (%s%s, %dms) | Returned: %d/%d chars\n\n", resp.Provider, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds(), limit, total)
+			fmt.Fprintf(&b, "Source: %s (%s%s, %dms) | Returned: %d/%d chars\n\n", sourceLabel, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds(), limit, total)
 		} else {
-			fmt.Fprintf(&b, "Source: %s (%dms%s) | Returned: %d/%d chars\n\n", resp.Provider, resp.Elapsed.Milliseconds(), cacheNote, limit, total)
+			fmt.Fprintf(&b, "Source: %s (%dms%s) | Returned: %d/%d chars\n\n", sourceLabel, resp.Elapsed.Milliseconds(), cacheNote, limit, total)
 		}
-		b.WriteString(string(runeSlices[i][:limit]))
+		b.WriteString(fenceUntrustedPageContent(string(runeSlices[i][:limit])))
 		if rem := total - limit; rem > 0 {
 			fmt.Fprintf(&b, "\n\n[%d more characters cached: %s]", rem, batchContinuationHint(item, limit))
 		}
@@ -864,19 +965,27 @@ func formatBatchFetchErrors(items []provider.BatchFetchItem, explain bool) strin
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func formatFetchSourceLabel(resp *provider.FetchResponse) string {
+	if resp.SourceType != "" {
+		return fmt.Sprintf("%s [%s]", resp.Provider, resp.SourceType)
+	}
+	return resp.Provider
+}
+
 func writePageHeader(b *strings.Builder, resp *provider.FetchResponse) {
 	fmt.Fprintf(b, "URL: %s\n", resp.URL)
 	if resp.Title != "" {
-		fmt.Fprintf(b, "Title: %s\n", resp.Title)
+		fmt.Fprintf(b, "Title: %s\n", sanitizeUntrustedHeaderField(resp.Title))
 	}
 	cacheNote := ""
 	if resp.Cached {
 		cacheNote = ", cached"
 	}
+	sourceLabel := formatFetchSourceLabel(resp)
 	if resp.KeyHint != "" {
-		fmt.Fprintf(b, "Source: %s (%s%s, %dms)\n", resp.Provider, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds())
+		fmt.Fprintf(b, "Source: %s (%s%s, %dms)\n", sourceLabel, resp.KeyHint, cacheNote, resp.Elapsed.Milliseconds())
 	} else {
-		fmt.Fprintf(b, "Source: %s (%dms%s)\n", resp.Provider, resp.Elapsed.Milliseconds(), cacheNote)
+		fmt.Fprintf(b, "Source: %s (%dms%s)\n", sourceLabel, resp.Elapsed.Milliseconds(), cacheNote)
 	}
 }
 

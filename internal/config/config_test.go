@@ -539,3 +539,39 @@ func TestYuanbaoConfigValidation(t *testing.T) {
 		t.Fatalf("expected yuanbao.switch validation error, got %v", err)
 	}
 }
+
+func TestSpecialistBudgetAndGrokConfigDefaultsAndValidation(t *testing.T) {
+	cfg := Default()
+	if !cfg.Fetch.SpecialistsEnabled() {
+		t.Fatal("fetch.specialists should default to enabled")
+	}
+	if cfg.Routing.SearchMaxTotalChars != 32000 {
+		t.Fatalf("default search_max_total_chars = %d, want 32000", cfg.Routing.SearchMaxTotalChars)
+	}
+	if cfg.Providers.Grok.Enabled {
+		t.Fatal("providers.grok should default to disabled")
+	}
+	for _, p := range cfg.Routing.SearchOrder {
+		if p == "grok" {
+			t.Fatal("grok must not be in default routing.search_order")
+		}
+	}
+
+	cfgBadBudget := Default()
+	cfgBadBudget.Routing.SearchMaxTotalChars = -1
+	if err := cfgBadBudget.Validate(); err == nil || !strings.Contains(err.Error(), "search_max_total_chars") {
+		t.Fatalf("expected negative search_max_total_chars validation error, got %v", err)
+	}
+
+	cfgBadGrok := Default()
+	cfgBadGrok.Providers.Grok.Enabled = true
+	cfgBadGrok.Providers.Grok.Protocol = "unknown"
+	cfgBadGrok.Providers.Grok.BaseURL = "ftp://user:secret@bad.example"
+	err := cfgBadGrok.Validate()
+	if err == nil || !strings.Contains(err.Error(), "providers.grok.protocol") || !strings.Contains(err.Error(), "providers.grok.base_url") {
+		t.Fatalf("expected grok protocol and base_url validation errors, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("grok base_url validation error leaked credential: %v", err)
+	}
+}
