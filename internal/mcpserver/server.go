@@ -133,7 +133,7 @@ func fenceUntrustedPageContent(text string) string {
 func sanitizeUntrustedHeaderField(text string) string {
 	s := untrustedFencePattern.ReplaceAllString(text, "[redacted-fence]")
 	s = strings.Map(func(r rune) rune {
-		if r == '\\r' || r == '\\n' || r < 0x20 || r == 0x7f {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
 			return ' '
 		}
 		return r
