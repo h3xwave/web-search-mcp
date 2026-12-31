@@ -112,3 +112,24 @@ func TestHalfOpenStaleProbeAllStrategiesAndQuotaSyncDoesNotHeal(t *testing.T) {
 		})
 	}
 }
+
+
+func TestSmartKeepsHealthyKeyAheadOfMultipleStaleHalfOpenProbes(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	p := NewWithOptions("exa", []string{"e0", "e1", "healthy"}, StrategySmart, time.Hour, clock)
+	p.RecordFailure(0, 503, 0, "timeout")
+	p.RecordFailure(1, 503, 0, "timeout")
+	p.RecordSuccess(2, 50*time.Millisecond)
+
+	// Both failed keys are stale half-open probes, but only one is promoted.
+	now = now.Add(35 * time.Minute)
+	cands, err := p.PickOrder()
+	if err != nil || len(cands) != 3 {
+		t.Fatalf("PickOrder() = %+v, err=%v", cands, err)
+	}
+	if cands[1].Index != 2 {
+		t.Fatalf("healthy key must precede the non-promoted stale probe, got %+v", cands)
+	}
+	p.ReleaseUnused(cands, 0)
+}
