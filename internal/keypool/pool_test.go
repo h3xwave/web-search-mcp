@@ -323,6 +323,27 @@ func TestHalfOpenLateCompletionAfterReleaseCountsUsageWithoutResettingLease(t *t
 	}
 }
 
+func TestTokenScopedNormalCompletionDoesNotClearActiveProbe(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "temporary")
+	now = now.Add(time.Minute)
+	probe, err := p.PickOrder()
+	if err != nil || len(probe) != 1 || !probe[0].HalfOpen {
+		t.Fatalf("expected probe, got %+v err=%v", probe, err)
+	}
+	// A normal request that started before the probe must not mutate the probe state.
+	p.RecordSuccessWithToken(probe[0].Index, 0, time.Millisecond)
+	if _, err := p.PickOrder(); err == nil {
+		t.Fatal("normal token-scoped completion cleared active probe")
+	}
+	// The legacy API explicitly owns the probe and remains allowed to complete it.
+	p.RecordSuccess(probe[0].Index, time.Millisecond)
+	if got := p.Snapshot()[0].State; got != "healthy" {
+		t.Fatalf("legacy probe completion did not recover key: %s", got)
+	}
+}
+
 func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
 	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
 	p := NewWithClock("test", []string{"key-a", "key-b"}, StrategyRoundRobin, func() time.Time { return now })

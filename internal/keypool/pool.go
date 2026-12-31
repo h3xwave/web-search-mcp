@@ -589,10 +589,14 @@ func (p *Pool) ReserveAttempt(index int) bool {
 // RecordSuccess marks a key healthy, resets its failure streak, updates EMA latency,
 // and advances local usage tracking.
 func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
-	p.RecordSuccessWithToken(index, 0, elapsed)
+	p.recordSuccess(index, 0, false, elapsed)
 }
 
 func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Duration) {
+	p.recordSuccess(index, token, true, elapsed)
+}
+
+func (p *Pool) recordSuccess(index int, token uint64, tokenScoped bool, elapsed time.Duration) {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.slots) {
 		p.mu.Unlock()
@@ -600,7 +604,7 @@ func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Dura
 	}
 	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
-	staleProbe := token != 0 && !p.probeLeaseMatchesLocked(s, token)
+	staleProbe := tokenScoped && ((token == 0 && s.probeInFlight) || (token != 0 && !p.probeLeaseMatchesLocked(s, token)))
 	if staleProbe {
 		if s.monthInFlight > 0 {
 			s.monthInFlight--
@@ -621,7 +625,12 @@ func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Dura
 	s.localCallsMonth++
 	s.consecutiveFailures = 0
 	s.coolingUntil = time.Time{}
-	p.releaseProbeLocked(s, token)
+	if tokenScoped {
+		p.releaseProbeLocked(s, token)
+	} else {
+		s.probeInFlight = false
+		s.probeExpiresAt = time.Time{}
+	}
 	s.lastError = ""
 	if s.quotaKnown {
 		s.quotaUsed++
@@ -645,10 +654,14 @@ func (p *Pool) RecordSuccessWithToken(index int, token uint64, elapsed time.Dura
 // exponential-backoff cooldown with deterministic jitter for retryable key/upstream errors.
 // Returns true if another key should be tried.
 func (p *Pool) RecordFailure(index int, statusCode int, retryAfter time.Duration, reason string) bool {
-	return p.RecordFailureWithToken(index, 0, statusCode, retryAfter, reason)
+	return p.recordFailure(index, 0, false, statusCode, retryAfter, reason)
 }
 
 func (p *Pool) RecordFailureWithToken(index int, token uint64, statusCode int, retryAfter time.Duration, reason string) bool {
+	return p.recordFailure(index, token, true, statusCode, retryAfter, reason)
+}
+
+func (p *Pool) recordFailure(index int, token uint64, tokenScoped bool, statusCode int, retryAfter time.Duration, reason string) bool {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.slots) {
 		p.mu.Unlock()
@@ -656,7 +669,7 @@ func (p *Pool) RecordFailureWithToken(index int, token uint64, statusCode int, r
 	}
 
 	s := &p.slots[index]
-	if token != 0 && !p.probeLeaseMatchesLocked(s, token) {
+	if tokenScoped && ((token == 0 && s.probeInFlight) || (token != 0 && !p.probeLeaseMatchesLocked(s, token))) {
 		if s.monthInFlight > 0 {
 			s.monthInFlight--
 		}
@@ -670,7 +683,12 @@ func (p *Pool) RecordFailureWithToken(index int, token uint64, statusCode int, r
 		s.monthInFlight--
 	}
 	s.failures++
-	p.releaseProbeLocked(s, token)
+	if tokenScoped {
+		p.releaseProbeLocked(s, token)
+	} else {
+		s.probeInFlight = false
+		s.probeExpiresAt = time.Time{}
+	}
 	s.lastError = sanitizeErr(reason, s.key)
 
 	base, retryable := BaseCooldownForStatus(statusCode, retryAfter)
