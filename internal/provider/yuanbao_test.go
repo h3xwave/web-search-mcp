@@ -230,3 +230,28 @@ func TestYuanbaoBlockedQueryMsgAndErrorPolicies(t *testing.T) {
 		}
 	}
 }
+
+func TestYuanbaoUnknownMessageDoesNotRotateOrCoolKeys(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"session expired; please sign in"}}`))
+	}))
+	defer server.Close()
+
+	p := NewYuanbao(config.YuanbaoConfig{
+		Enabled:  true,
+		APIKeys:  []string{"y-one", "y-two"},
+		BaseURL: server.URL,
+	}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.IsRetryable() {
+		t.Fatalf("unknown message should be a non-retryable provider error, got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "session expired") {
+		t.Fatalf("unknown message was not preserved: %v", err)
+	}
+	if healthy, total, _ := p.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("unknown message cooled or rotated keys: healthy=%d total=%d status=%+v", healthy, total, p.Status().Keys)
+	}
+}
