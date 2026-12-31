@@ -38,11 +38,12 @@ type Hints struct {
 }
 
 var (
-	siteOpRe   = regexp.MustCompile(`(?i)(^|\s)(-?)site:([^\s"']+)`)
-	yearRe     = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
-	codeWordRe = regexp.MustCompile(`(?i)\b(cli|mcp|sdk|rfc|api|rom|root|ssh|git|npm|pip|brew|curl|yaml|json|grpc|http|sql)\b`)
-	osTermRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(windows|ipados|debian|arch|macos|ubuntu)(?:$|[^a-z0-9])`)
-	osActionRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(install|installing|setup|run|running|build|building|compile|compiling|deploy|deploying)(?:$|[^a-z0-9])`)
+	siteOpRe     = regexp.MustCompile(`(?i)(^|[\s(])(-?)site:([^\s"'，。；！？)]+)`)
+	emptyGroupRe = regexp.MustCompile(`\([ \t]*\)`)
+	yearRe       = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
+	codeWordRe   = regexp.MustCompile(`(?i)\b(cli|mcp|sdk|rfc|api|rom|root|ssh|git|npm|pip|brew|curl|yaml|json|grpc|http|sql)\b`)
+	osTermRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(windows|ipados|debian|arch|macos|ubuntu)(?:$|[^a-z0-9])`)
+	osActionRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(install|installing|setup|run|running|build|building|compile|compiling|deploy|deploying)(?:$|[^a-z0-9])`)
 )
 
 // ParseHints extracts explicit site:/-site: operators, bilingual (CN+EN) recency hints,
@@ -80,11 +81,13 @@ func ParseHints(raw string, now time.Time) Hints {
 		return sub[1]
 	})
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	cleaned = emptyGroupRe.ReplaceAllString(cleaned, "")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
 	if cleaned != "" {
 		h.CleanQuery = cleaned
-		h.AllowedDomains = dedupeStrings(allowed)
-		h.BlockedDomains = dedupeStrings(blocked)
 	}
+	h.AllowedDomains = dedupeStrings(allowed)
+	h.BlockedDomains = dedupeStrings(blocked)
 
 	lower := strings.ToLower(h.CleanQuery)
 	h.Language = detectLanguage(h.CleanQuery)
@@ -458,11 +461,16 @@ func jaccardSimilarity(a, b map[string]struct{}) float64 {
 
 func cleanHostToken(tok string) string {
 	t := strings.TrimSpace(tok)
-	t = strings.TrimRight(t, ".,;!?)]")
-	t = strings.TrimPrefix(t, "https://")
-	t = strings.TrimPrefix(t, "http://")
-	t = strings.TrimRight(t, "/")
-	return strings.ToLower(t)
+	t = strings.NewReplacer("，", ",", "。", ".", "；", ";", "！", "!", "？", "?").Replace(t)
+	t = strings.TrimRight(t, ".,;!?)]}\"'")
+	if !strings.Contains(t, "://") {
+		t = "https://" + t
+	}
+	u, err := url.Parse(t)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 }
 
 func isTrackingParam(k string) bool {

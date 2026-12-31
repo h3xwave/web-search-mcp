@@ -9,12 +9,14 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	readability "codeberg.org/readeck/go-readability/v2"
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"golang.org/x/net/html/charset"
+	"golang.org/x/text/encoding"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/keypool"
@@ -32,8 +34,10 @@ type LocalFetcher struct {
 }
 
 var (
-	_ Fetcher          = (*LocalFetcher)(nil)
-	_ FallbackProvider = (*LocalFetcher)(nil)
+	_             Fetcher          = (*LocalFetcher)(nil)
+	_             FallbackProvider = (*LocalFetcher)(nil)
+	htmlMetaRe                     = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	htmlCharsetRe                  = regexp.MustCompile(`(?i)charset[ \t]*=[ \t]*[\"']?[ \t]*([a-zA-Z0-9._-]+)`)
 )
 
 // NewLocalFetcher builds a local fallback fetcher.
@@ -156,16 +160,27 @@ func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
 		return body, nil
 	}
 	if !declaredCharset {
-		_, _, certain := charset.DetermineEncoding(body, contentType)
-		if !certain {
+		if isHTML && !hasHTMLCharsetDeclaration(body) && !hasUTF8OrUTF16BOM(body) {
 			return body, nil
 		}
+		if isHTML {
+			if label := htmlCharsetLabel(body); label != "" {
+				if strings.EqualFold(label, "utf-8") || strings.EqualFold(label, "utf8") {
+					return body, nil
+				}
+				if enc, _ := charset.Lookup(label); enc != nil {
+					return decodeWithEncoding(body, enc)
+				}
+			}
+		}
+		enc, name, certain := charset.DetermineEncoding(body, contentType)
+		if enc == nil || !certain || strings.EqualFold(name, "utf-8") {
+			return body, nil
+		}
+		return decodeWithEncoding(body, enc)
 	}
 	reader, err := charset.NewReader(bytes.NewReader(body), contentType)
 	if err != nil {
-		if !declaredCharset {
-			return body, nil
-		}
 		return nil, err
 	}
 	decoded, err := io.ReadAll(reader)
@@ -173,6 +188,28 @@ func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
 		return nil, err
 	}
 	return decoded, nil
+}
+
+func hasHTMLCharsetDeclaration(body []byte) bool {
+	return htmlCharsetLabel(body) != ""
+}
+
+func htmlCharsetLabel(body []byte) string {
+	probe := body
+	if len(probe) > 4096 {
+		probe = probe[:4096]
+	}
+	for _, tag := range htmlMetaRe.FindAll(probe, -1) {
+		match := htmlCharsetRe.FindSubmatch(tag)
+		if len(match) == 2 {
+			return strings.TrimSpace(string(match[1]))
+		}
+	}
+	return ""
+}
+
+func decodeWithEncoding(body []byte, enc encoding.Encoding) ([]byte, error) {
+	return io.ReadAll(enc.NewDecoder().Reader(bytes.NewReader(body)))
 }
 
 func hasUTF8OrUTF16BOM(body []byte) bool {

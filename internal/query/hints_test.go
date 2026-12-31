@@ -70,6 +70,21 @@ func TestOSTermIntentMatchingIsBoundedAndContextual(t *testing.T) {
 	}
 }
 
+func TestParseHintsNormalizesSiteHosts(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{{"site:https://example.com:8443/path query", "example.com"}, {"site:example.com，query", "example.com"}, {"(site:example.com)", "example.com"}, {"site:example.com", "example.com"}} {
+		h := ParseHints(tc.raw, time.Time{})
+		if len(h.AllowedDomains) != 1 || h.AllowedDomains[0] != tc.want {
+			t.Errorf("ParseHints(%q) domains=%v, want %q", tc.raw, h.AllowedDomains, tc.want)
+		}
+	}
+	if h := ParseHints("(site:example.com)", time.Time{}); h.CleanQuery == "()" {
+		t.Fatalf("parenthesized pure site query left empty group: %+v", h)
+	}
+	if h := ParseHints("site:example.com", time.Time{}); h.CleanQuery == "" {
+		t.Fatal("pure site query must not be reduced to an empty downstream query")
+	}
+}
+
 func TestCanonicalizeURLAndFuseRRF(t *testing.T) {
 	u1 := CanonicalizeURL("http://www.Example.com/docs/mcp/?utm_source=x&b=2&a=1#section1")
 	u2 := CanonicalizeURL("https://example.com/docs/mcp?a=1&b=2&fbclid=abc")

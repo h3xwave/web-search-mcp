@@ -216,6 +216,18 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 		case "/utf8-long":
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte(strings.Repeat("a", 1500) + "中文"))
+		case "/gbk-meta":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte{0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e, 0x3c, 0x6d, 0x65, 0x74, 0x61, 0x20, 0x63, 0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x67, 0x62, 0x6b, 0x3e, 0x3c, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e, 0x3c, 0x70, 0x3e, 0xc4, 0xe3, 0xba, 0xc3, 0x3c, 0x2f, 0x70, 0x3e, 0x3c, 0x2f, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e, 0x3c, 0x2f, 0x68, 0x74, 0x6d, 0x6c, 0x3e})
+		case "/gbk-meta-tab-late":
+			w.Header().Set("Content-Type", "text/html")
+			prefix := append([]byte(strings.Repeat(" ", 1200)), []byte("<meta charset\t=\tgbk><article><p>")...)
+			prefix = append(prefix, []byte{0xc4, 0xe3, 0xba, 0xc3}...)
+			prefix = append(prefix, []byte("</p></article>")...)
+			_, _ = w.Write(prefix)
+		case "/utf8-html-late":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(strings.Repeat(" ", 1200) + "<script>charset=gbk</script><article><p>中文页面</p></article>"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -246,6 +258,21 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	}
 	if !strings.HasSuffix(utf8Resp.Content, "中文") {
 		t.Fatalf("undeclared UTF-8 content was recoded: %q", utf8Resp.Content[len(utf8Resp.Content)-16:])
+	}
+	gbkResp, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/gbk-meta"})
+	if err != nil {
+		t.Fatalf("local GBK meta fetch failed: %v", err)
+	}
+	if !strings.Contains(gbkResp.Content, "你好") {
+		t.Fatalf("meta charset GBK was not decoded: %q", gbkResp.Content)
+	}
+	lateResp, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/gbk-meta-tab-late"})
+	if err != nil || !strings.Contains(lateResp.Content, "你好") {
+		t.Fatalf("late/tab meta charset GBK was not decoded: err=%v content=%q", err, lateResp.Content)
+	}
+	utf8HTML, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/utf8-html-late"})
+	if err != nil || !strings.Contains(utf8HTML.Content, "中文页面") {
+		t.Fatalf("late undeclared UTF-8 HTML was recoded: err=%v content=%q", err, utf8HTML.Content)
 	}
 }
 
@@ -283,16 +310,16 @@ func TestAPIErrorStatusMatrixAndRetryAfter(t *testing.T) {
 		{name: "bad_request", status: http.StatusBadRequest, retryable: false, scope: ErrorScopeRequest},
 		{name: "not_found", status: http.StatusNotFound, retryable: false, scope: ErrorScopeTarget},
 		{name: "gone", status: http.StatusGone, retryable: false, scope: ErrorScopeTarget},
-		{name: "method_not_allowed", status: http.StatusMethodNotAllowed, retryable: true, scope: ErrorScopeProvider},
+		{name: "method_not_allowed", status: http.StatusMethodNotAllowed, retryable: false, scope: ErrorScopeRequest},
 		{name: "request_timeout", status: http.StatusRequestTimeout, retryable: true, scope: ErrorScopeProvider},
-		{name: "conflict", status: http.StatusConflict, retryable: true, scope: ErrorScopeProvider},
+		{name: "conflict", status: http.StatusConflict, retryable: false, scope: ErrorScopeRequest},
 		{name: "precondition_failed", status: http.StatusPreconditionFailed, retryable: true, scope: ErrorScopeProvider},
-		{name: "payload_too_large", status: http.StatusRequestEntityTooLarge, retryable: true, scope: ErrorScopeProvider},
+		{name: "payload_too_large", status: http.StatusRequestEntityTooLarge, retryable: false, scope: ErrorScopeRequest},
 		{name: "range_not_satisfiable", status: http.StatusRequestedRangeNotSatisfiable, retryable: true, scope: ErrorScopeProvider},
-		{name: "too_early", status: http.StatusTooEarly, retryable: true, scope: ErrorScopeProvider},
+		{name: "too_early", status: http.StatusTooEarly, retryable: false, scope: ErrorScopeRequest},
 		{name: "upgrade_required", status: http.StatusUpgradeRequired, retryable: true, scope: ErrorScopeProvider},
-		{name: "precondition_required", status: http.StatusPreconditionRequired, retryable: true, scope: ErrorScopeProvider},
-		{name: "header_too_large", status: http.StatusRequestHeaderFieldsTooLarge, retryable: true, scope: ErrorScopeProvider},
+		{name: "precondition_required", status: http.StatusPreconditionRequired, retryable: false, scope: ErrorScopeRequest},
+		{name: "header_too_large", status: http.StatusRequestHeaderFieldsTooLarge, retryable: false, scope: ErrorScopeRequest},
 		{name: "unsupported_media", status: http.StatusUnsupportedMediaType, retryable: false, scope: ErrorScopeRequest},
 		{name: "unprocessable", status: http.StatusUnprocessableEntity, retryable: false, scope: ErrorScopeRequest},
 		{name: "rate_limited", status: http.StatusTooManyRequests, retryable: true, scope: ErrorScopeProvider},

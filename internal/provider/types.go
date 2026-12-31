@@ -432,6 +432,10 @@ func (e *APIError) EffectiveScope() ErrorScope {
 		return ErrorScopeTarget
 	case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return ErrorScopeRequest
+	case http.StatusMethodNotAllowed, http.StatusConflict, http.StatusRequestEntityTooLarge,
+		http.StatusRequestURITooLong, http.StatusTooEarly, http.StatusPreconditionRequired,
+		http.StatusRequestHeaderFieldsTooLarge:
+		return ErrorScopeRequest
 	default:
 		return ErrorScopeProvider
 	}
@@ -441,6 +445,9 @@ func (e *APIError) EffectiveScope() ErrorScope {
 func (e *APIError) isRetryableByStatus() bool {
 	switch e.StatusCode {
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone,
+		http.StatusMethodNotAllowed, http.StatusConflict, http.StatusRequestEntityTooLarge,
+		http.StatusRequestURITooLong, http.StatusRequestHeaderFieldsTooLarge,
+		http.StatusPreconditionRequired, http.StatusTooEarly,
 		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return false
 	default:
