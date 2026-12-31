@@ -333,7 +333,6 @@ func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
 	}
 }
 
-
 func TestLocaleHeuristicsRejectAmbiguousPathsAndScripts(t *testing.T) {
 	for _, seg := range []string{"my", "ml", "hr", "is", "ca", "es", "fi", "fil"} {
 		if isKnownLocaleSegment(seg) {
