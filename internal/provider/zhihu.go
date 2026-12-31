@@ -415,7 +415,6 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 		"戳图加购",
 		"领券下单",
 		"团购价",
-		"立刻下单，给她一个惊喜",
 	} {
 		if strings.Contains(combined, cue) {
 			return true
