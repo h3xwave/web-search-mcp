@@ -149,7 +149,6 @@ func TestGrokChatSearchDomainFiltersAndSummaryFallback(t *testing.T) {
 	}
 }
 
-
 func TestGrokBlockedDomainsDisableSummaryFallback(t *testing.T) {
 	g := NewGrok(config.GrokConfig{
 		Enabled:  true,
