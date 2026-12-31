@@ -342,8 +342,8 @@ func TestRecordFailureRedactsURLQuery(t *testing.T) {
 		"GET example.com/a?x=1 failed",
 	} {
 		got := sanitizeErr(raw, "")
-		if strings.Contains(got, "?x=1") {
-			t.Fatalf("URL query was not redacted from %q: %q", raw, got)
+		if strings.Contains(got, "?x=1") || strings.Contains(got, "private") {
+			t.Fatalf("URL query suffix was not redacted from %q: %q", raw, got)
 		}
 	}
 }
