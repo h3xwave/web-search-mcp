@@ -237,8 +237,8 @@ func TestDetectQueryLocale(t *testing.T) {
 	cases := map[string]string{
 		"how to install git":       "en",
 		"comment installer python": "fr",
-		"東京 天気":                    "ja",
-		"東京 の天気":                   "ja",
+		"東京 天気":                    "zh",
+		"東京 の天気":                   "zh",
 		"北京今天天气预报":                 "zh",
 		"如何安装 macOS 教程":            "mixed",
 	}
@@ -299,5 +299,30 @@ func TestLocaleFilterCoversMixedQueriesButNotJapanese(t *testing.T) {
 	postprocessSearchResponse(jp, query.Hints{Language: "zh"}, "東京 天気")
 	if len(jp.Results) != 2 {
 		t.Fatalf("Japanese query should not have /ja/ page filtered: %+v", jp.Results)
+	}
+}
+
+func TestLocaleFilterDoesNotDropTechnicalPathOrMixedChineseContent(t *testing.T) {
+	for _, path := range []string{"/no-code/guide", "/hi-fi/guide", "/it-news/today", "/eu-ai-act/overview", "/my-blog/post", "/ml-ops/guide"} {
+		if got := isKnownLocaleSegment(strings.Split(strings.Trim(path, "/"), "/")[0]); got {
+			t.Fatalf("technical path segment %q was classified as locale", path)
+		}
+	}
+	results := []provider.SearchResult{
+		{Title: "中文说明", URL: "https://example.com/ja/article", Snippet: "中文页面包含日本品牌名和駅字引用"},
+		{Title: "日本語", URL: "https://example.com/ja/only", Snippet: "日本語のページ"},
+	}
+	got := filterForeignLocaleForChinese(results)
+	if len(got) != 1 || got[0].Title != "中文说明" {
+		t.Fatalf("Chinese content behind foreign locale was filtered incorrectly: %+v", got)
+	}
+}
+
+func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
+	if isLikelyForeignScript("中文文章包含駅和黒糖品牌名") {
+		t.Fatal("a few Japanese-looking Han characters must not classify a Chinese page as foreign")
+	}
+	if isLikelyForeignScript("中文文章提到ポケモン和설화수") {
+		t.Fatal("incidental kana/hangul must not classify a Chinese page as foreign")
 	}
 }
