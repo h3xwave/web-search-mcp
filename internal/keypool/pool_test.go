@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/h3xwave/web-search-mcp/internal/state"
 )
 
 func TestSmartStrategyPrefersHigherRemainingQuotaAndSkipsExhausted(t *testing.T) {
@@ -283,6 +285,65 @@ func TestHalfOpenLeaseReleaseAndCancel(t *testing.T) {
 	}
 }
 
+func TestHalfOpenLeaseGenerationRejectsStaleRelease(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := now
+	p := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return clock })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "temporary")
+	clock = clock.Add(time.Minute)
+	first, err := p.PickOrder()
+	if err != nil || len(first) != 1 || first[0].ProbeToken == 0 {
+		t.Fatalf("expected first half-open token, got %+v err=%v", first, err)
+	}
+	clock = clock.Add(probeLeaseTTL + time.Second)
+	second, err := p.PickOrder()
+	if err != nil || len(second) != 1 || second[0].ProbeToken == first[0].ProbeToken {
+		t.Fatalf("expected a fresh half-open token, got %+v err=%v", second, err)
+	}
+	p.ReleaseProbeWithToken(second[0].Index, first[0].ProbeToken)
+	if _, err := p.PickOrder(); err == nil {
+		t.Fatal("stale release must not clear the current half-open lease")
+	}
+}
+
+func TestHalfOpenLateCompletionAfterReleaseCountsUsageWithoutResettingLease(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "temporary")
+	now = now.Add(time.Minute)
+	probe, err := p.PickOrder()
+	if err != nil || len(probe) != 1 {
+		t.Fatalf("expected probe, got %+v err=%v", probe, err)
+	}
+	p.ReleaseProbeWithToken(probe[0].Index, probe[0].ProbeToken)
+	p.RecordSuccessWithToken(probe[0].Index, probe[0].ProbeToken, time.Millisecond)
+	status := p.Snapshot()[0]
+	if status.Successes != 1 || status.LocalCallsMonth != 1 {
+		t.Fatalf("late success was not counted: %+v", status)
+	}
+}
+
+func TestTokenScopedNormalCompletionDoesNotClearActiveProbe(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "temporary")
+	now = now.Add(time.Minute)
+	probe, err := p.PickOrder()
+	if err != nil || len(probe) != 1 || !probe[0].HalfOpen {
+		t.Fatalf("expected probe, got %+v err=%v", probe, err)
+	}
+	// A normal request that started before the probe must not mutate the probe state.
+	p.RecordSuccessWithToken(probe[0].Index, 0, time.Millisecond)
+	if _, err := p.PickOrder(); err == nil {
+		t.Fatal("normal token-scoped completion cleared active probe")
+	}
+	// The legacy API explicitly owns the probe and remains allowed to complete it.
+	p.RecordSuccess(probe[0].Index, time.Millisecond)
+	if got := p.Snapshot()[0].State; got != "healthy" {
+		t.Fatalf("legacy probe completion did not recover key: %s", got)
+	}
+}
+
 func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
 	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
 	p := NewWithClock("test", []string{"key-a", "key-b"}, StrategyRoundRobin, func() time.Time { return now })
@@ -345,6 +406,19 @@ func TestRecordFailureRedactsURLQuery(t *testing.T) {
 		if strings.Contains(got, "?x=1") || strings.Contains(got, "private") {
 			t.Fatalf("URL query suffix was not redacted from %q: %q", raw, got)
 		}
+	}
+}
+
+func TestImportStateRedactsPersistedLastError(t *testing.T) {
+	p := New("test", []string{"secret-key"}, StrategyOrdered)
+	p.ImportState(map[string]state.KeySnapshot{
+		HashKey("test", "secret-key"): {
+			LastError: "GET https://example.com/article?token=secret-key&query=private#frag failed",
+		},
+	})
+	got := p.Snapshot()[0].LastError
+	if strings.Contains(got, "secret-key") || strings.Contains(got, "token=") || strings.Contains(got, "query=") || strings.Contains(got, "#frag") {
+		t.Fatalf("persisted LastError was not fully redacted: %q", got)
 	}
 }
 
