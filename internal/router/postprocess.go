@@ -42,7 +42,7 @@ func postprocessSearchResponse(resp *provider.SearchResponse, hints query.Hints,
 	// reliable enough to discard foreign-locale pages. Require a stronger
 	// Chinese signal before applying the destructive locale filter; mixed
 	// queries already provide an explicit Chinese/Latin signal.
-	if queryLocale == "mixed" || (queryLocale == "zh" && countHan(queryText) >= 5) {
+	if shouldFilterForeignLocale(queryText, queryLocale) {
 		resp.Results = filterForeignLocaleForChinese(resp.Results)
 	}
 	resp.Results = capPerAccountAndFoldNearDuplicates(resp.Results)
@@ -175,7 +175,7 @@ func isKnownLocaleSegment(seg string) bool {
 	if !knownLocaleLanguage(lang) {
 		return false
 	}
-	if !strings.Contains(seg, "-") && ambiguousBareLocale(lang) {
+	if !strings.Contains(seg, "-") && !explicitRootLocale(lang) {
 		return false
 	}
 	if strings.Contains(seg, "-") {
@@ -193,16 +193,33 @@ func isKnownLocaleSegment(seg string) bool {
 					return false
 				}
 			} else if len(sub) == 3 {
-				// Only the registered UN M.49 region used by common web locale
-				// paths is accepted. Arbitrary numeric path segments (e.g. /it-101/)
-				// must not become locale variants.
-				if sub != "419" {
+				// Accept registered UN M.49 regions (for example 419 and 001),
+				// but reject arbitrary numeric path segments such as /it-101/.
+				if !knownLocaleNumericRegion(sub) {
 					return false
 				}
 			}
 		}
 	}
 	return true
+}
+
+func explicitRootLocale(lang string) bool {
+	switch lang {
+	case "zh", "en", "pt", "fr", "de", "ja", "ko", "ru":
+		return true
+	default:
+		return false
+	}
+}
+
+func knownLocaleNumericRegion(region string) bool {
+	switch region {
+	case "001", "002", "009", "011", "013", "014", "015", "017", "018", "019", "021", "029", "030", "034", "035", "039", "053", "054", "057", "061", "142", "143", "145", "150", "151", "154", "155", "419":
+		return true
+	default:
+		return false
+	}
 }
 
 func knownLocaleLanguage(lang string) bool {
@@ -284,11 +301,28 @@ func detectQueryLocale(text string) string {
 			latin++
 		}
 	}
-	switch {
-	case kana > 0 && (kana >= 2 || (han > 0 && hasJapaneseParticle(text))):
+	// Japanese-only place/grammar hints outrank shared Han characters, including
+	// mixed Japanese+Latin queries such as "東京 weather".
+	if han > 0 && hasJapaneseOnlyHint(text) {
 		return "ja"
+	}
+	switch {
+	case kana > 0:
+		if han == 0 || (hasJapaneseParticle(text) && han <= 6) || (kana*2 > han && han <= 5) {
+			return "ja"
+		}
+		if latin > 0 {
+			return "mixed"
+		}
+		return "zh"
 	case hangul > 0:
-		return "ko"
+		if han == 0 || (hangul*2 > han && han <= 5) {
+			return "ko"
+		}
+		if latin > 0 {
+			return "mixed"
+		}
+		return "zh"
 	case cyrillic > 0:
 		return "ru"
 	case han > 0 && latin > 0:
@@ -317,6 +351,37 @@ func detectQueryLocale(text string) string {
 		}
 	}
 	return bestLang
+}
+
+func hasJapaneseOnlyHint(text string) bool {
+	for _, hint := range []string{"東京", "大阪", "京都", "駅", "予報", "日本語"} {
+		if strings.Contains(text, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldFilterForeignLocale(text, locale string) bool {
+	switch locale {
+	case "mixed":
+		return true
+	case "zh":
+		// Once the query is confidently Chinese, filter foreign locale pages even
+		// when it is short. Japanese-only hints are classified as ja above.
+		return !hasJapaneseOnlyHint(text) && !containsKanaOrHangul(text)
+	default:
+		return false
+	}
+}
+
+func containsKanaOrHangul(text string) bool {
+	for _, r := range text {
+		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func localePreferenceScore(locale, queryLang string) int {
@@ -447,10 +512,10 @@ func isLikelyForeignScript(text string) bool {
 	// script signal, not a single brand-name glyph.
 	// Do not classify a page containing both kana and Hangul as one
 	// language: mixed brand names are common in Chinese content.
-	if kana >= 2 && hangul == 0 && (han == 0 || kana*2 >= han || hasJapaneseParticle(text)) {
+	if kana >= 2 && hangul == 0 && (han == 0 || kana*2 > han) {
 		return true
 	}
-	if kana > 0 && hangul == 0 && han > 0 && hasJapaneseParticle(text) {
+	if kana > 0 && hangul == 0 && han > 0 && hasJapaneseParticle(text) && han <= 8 {
 		return true
 	}
 	if hangul >= 2 && kana == 0 && (han == 0 || hangul*2 >= han) {
@@ -485,7 +550,16 @@ func isLikelyChineseContent(text string) bool {
 	if kana == 0 {
 		return true
 	}
-	return kana <= 1 && !hasJapaneseParticle(text)
+	// Shared Han plus a short Japanese brand name is still commonly Chinese
+	// content; only reject clearly Japanese-dominant text or a short Japanese
+	// grammatical phrase.
+	if kana*2 > han {
+		return false
+	}
+	if kana == 1 && hasJapaneseParticle(text) && han <= 8 {
+		return false
+	}
+	return true
 }
 
 func hasJapaneseParticle(text string) bool {
