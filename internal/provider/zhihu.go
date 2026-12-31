@@ -415,9 +415,6 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 		"戳图加购",
 		"领券下单",
 		"团购价",
-		"0.00001%",
-		"0.000001%",
-		"颗芯片",
 	} {
 		if strings.Contains(combined, cue) {
 			return true
@@ -427,6 +424,12 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 		return true
 	}
 	if strings.Contains(combined, "官旗") && containsAnyPromoSignal(combined, "折扣", "折起", "折后", "优惠", "领券", "券") {
+		return true
+	}
+	if strings.Contains(combined, "0.00001%") && containsAnyPromoSignal(combined, "提升", "除菌", "抑菌", "净化") {
+		return true
+	}
+	if strings.Contains(combined, "颗芯片") && containsAnyPromoSignal(combined, "产品", "电机", "性能", "宫菱") {
 		return true
 	}
 	return false

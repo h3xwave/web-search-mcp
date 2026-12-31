@@ -16,12 +16,22 @@ const (
 )
 
 var (
-	dupProtoRe     = regexp.MustCompile(`(?i)https?://(https?://)`)
-	escapedMarkRe  = regexp.MustCompile(`\\([~*_#])`)
-	markdownHeadRe = regexp.MustCompile(`(?m)^\s*#{1,6}\s*`)
-	listMarkerRe   = regexp.MustCompile(`(?m)^\s*l\s+`)
-	sohuArticleRe  = regexp.MustCompile(`^/a/\d+_(\d+)`)
-	localeSegRe    = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*$`)
+	dupProtoRe        = regexp.MustCompile(`(?i)https?://(https?://)`)
+	escapedTildeRe    = regexp.MustCompile(`\\(~)`)
+	originalHeadRe    = regexp.MustCompile(`(?m)^\s*#{1,6}\s*(?:原标题|原標題)\s*[:：]?\s*`)
+	listMarkerRe      = regexp.MustCompile(`(?m)^\s*l\s+([\p{Han}])`)
+	sohuArticleRe     = regexp.MustCompile(`^/a/\d+_(\d+)`)
+	localeSegRe       = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*$`)
+	dedupTextReplacer = strings.NewReplacer(
+		"體", "体", "頻", "频", "個", "个", "與", "与",
+		"醫", "医", "衛", "卫", "發", "发", "轉", "转", "臺", "台",
+		"灣", "湾", "網", "网", "頁", "页", "評", "评", "測", "测",
+		"說", "说", "題", "题", "標", "标", "種", "种", "這", "这",
+		"為", "为", "後", "后", "來", "来", "將", "将", "經", "经",
+		"過", "过", "實", "实", "驗", "验", "藥", "药", "師", "师",
+		"專", "专", "業", "业", "機", "机", "構", "构", "廣", "广",
+		"東", "东", "數", "数", "原標題", "原标题",
+	)
 )
 
 // postprocessSearchResponse cleans cross-source URLs/text, tags synthetic JD GEO guides,
@@ -77,9 +87,9 @@ func cleanResultSnippet(s string) string {
 		return s
 	}
 	s = dupProtoRe.ReplaceAllString(s, "$1")
-	s = escapedMarkRe.ReplaceAllString(s, "$1")
-	s = markdownHeadRe.ReplaceAllString(s, "")
-	s = listMarkerRe.ReplaceAllString(s, "- ")
+	s = escapedTildeRe.ReplaceAllString(s, "$1")
+	s = originalHeadRe.ReplaceAllString(s, "")
+	s = listMarkerRe.ReplaceAllString(s, "- $1")
 	lines := strings.Split(s, "\n")
 	kept := lines[:0]
 	for _, line := range lines {
@@ -106,7 +116,7 @@ func isBoilerplateFooterLine(line string) bool {
 	for _, marker := range []string{
 		"联系电话:", "联系电话：", "聯繫電話:", "聯繫電話：", "聯系電話:", "聯系電話：",
 		"联系邮箱:", "联系邮箱：", "聯繫郵箱:", "聯繫郵箱：", "聯系郵箱:", "聯系郵箱：",
-		"copyright", "互联网药品信息服务资格证书编号", "未经平台允许不得私自转载",
+		"copyright ©", "copyright (c)", "互联网药品信息服务资格证书编号", "未经平台允许",
 	} {
 		if strings.HasPrefix(line, marker) {
 			return true
@@ -155,7 +165,7 @@ func tagSourceTypeMeta(res *provider.SearchResult) {
 		label = "[平台类型：电商排行榜页（非独立测评，评论可能混排）]"
 	case host == "bohe.cn" || strings.HasSuffix(host, ".bohe.cn"):
 		label = "[平台类型：医疗问答（含处方药信息，需遵医嘱）]"
-	case strings.HasSuffix(host, ".gov.cn"):
+	case host == "gov.cn" || strings.HasSuffix(host, ".gov.cn"):
 		label = "[平台类型：政府/公共机构信息]"
 	}
 	if label != "" && !strings.Contains(res.Meta, label) {
@@ -170,7 +180,7 @@ func tagSourceTypeMeta(res *provider.SearchResult) {
 func filterObviousProductMismatches(results []provider.SearchResult, queryText string) []provider.SearchResult {
 	q := strings.ToLower(queryText)
 	wantLipCare := strings.Contains(q, "润唇膏") || strings.Contains(q, "润唇油") || strings.Contains(q, "唇膜")
-	if !wantLipCare {
+	if !wantLipCare || strings.Contains(q, "口红") || strings.Contains(q, "彩妆") {
 		return results
 	}
 	out := make([]provider.SearchResult, 0, len(results))
@@ -749,21 +759,22 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 	accountCount := make(map[string]int, len(results))
 	kept := make([]provider.SearchResult, 0, len(results))
 	keptShingles := make([]map[string]struct{}, 0, len(results))
-	seenTitles := make(map[string]struct{}, len(results))
-	seenPrefixes := make(map[string]struct{}, len(results))
+	seenTitles := make(map[string]string, len(results))
+	seenPrefixes := make(map[string]string, len(results))
 
 	for _, res := range results {
 		acct := extractAccountKey(res)
 		limit := maxResultsPerAccount
-		if strings.HasPrefix(acct, "author:") {
+		if strings.HasPrefix(acct, "author:") && isMedicalAuthorResult(res) {
 			limit = 1
 		}
 		if acct != "" && accountCount[acct] >= limit {
 			continue
 		}
 		titleKey := normalizeDedupText(res.Title)
+		host := resultHost(res)
 		if len([]rune(titleKey)) >= 8 {
-			if _, exists := seenTitles[titleKey]; exists {
+			if previousHost, exists := seenTitles[titleKey]; exists && previousHost != "" && host != "" && previousHost != host {
 				continue
 			}
 		}
@@ -772,7 +783,7 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 			prefixKey = string([]rune(prefixKey)[:100])
 		}
 		if len([]rune(prefixKey)) >= 40 {
-			if _, exists := seenPrefixes[prefixKey]; exists {
+			if previousHost, exists := seenPrefixes[prefixKey]; exists && previousHost != "" && host != "" && previousHost != host {
 				continue
 			}
 		}
@@ -793,10 +804,10 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 			accountCount[acct]++
 		}
 		if len([]rune(titleKey)) >= 8 {
-			seenTitles[titleKey] = struct{}{}
+			seenTitles[titleKey] = host
 		}
 		if len([]rune(prefixKey)) >= 40 {
-			seenPrefixes[prefixKey] = struct{}{}
+			seenPrefixes[prefixKey] = host
 		}
 		kept = append(kept, res)
 		keptShingles = append(keptShingles, sh)
@@ -809,17 +820,7 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 
 func normalizeDedupText(text string) string {
 	text = strings.ToLower(text)
-	text = strings.NewReplacer(
-		"繁", "繁", "體", "体", "頻", "频", "個", "个", "與", "与",
-		"醫", "医", "衛", "卫", "發", "发", "轉", "转", "臺", "台",
-		"灣", "湾", "網", "网", "頁", "页", "評", "评", "測", "测",
-		"說", "说", "題", "题", "標", "标", "題", "题", "種", "种",
-		"這", "这", "為", "为", "頻", "频", "後", "后", "來", "来",
-		"將", "将", "經", "经", "過", "过", "實", "实", "驗", "验",
-		"藥", "药", "師", "师", "專", "专", "業", "业", "機", "机",
-		"構", "构", "廣", "广", "東", "东", "個", "个", "數", "数",
-		"原標題", "原标题",
-	).Replace(text)
+	text = dedupTextReplacer.Replace(text)
 	var b strings.Builder
 	for _, r := range text {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Han, r) {
@@ -827,6 +828,20 @@ func normalizeDedupText(text string) string {
 		}
 	}
 	return b.String()
+}
+
+func resultHost(res provider.SearchResult) string {
+	u, err := url.Parse(strings.TrimSpace(res.URL))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+}
+
+func isMedicalAuthorResult(res provider.SearchResult) bool {
+	host := resultHost(res)
+	return host == "bohe.cn" || strings.HasSuffix(host, ".bohe.cn") ||
+		strings.Contains(res.Meta, "医生") || strings.Contains(res.Meta, "医院")
 }
 
 func snippetShingles(s string) map[string]struct{} {

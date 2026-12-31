@@ -132,6 +132,22 @@ func TestPostprocessCollapsesTraditionalMirrorAndDoctorReposts(t *testing.T) {
 	}
 }
 
+func TestPostprocessCleaningDoesNotRewriteCodeOrMixedProducts(t *testing.T) {
+	code := "l := 1\n#include <stdio.h>\n\\*literal*"
+	if got := cleanResultSnippet(code); got != code {
+		t.Fatalf("code-like snippet was rewritten: %q", got)
+	}
+	results := []provider.SearchResult{
+		{Title: "同一问题回答甲", URL: "https://www.zhihu.com/question/1/answer/1", Meta: "作者：张三 · 知乎回答", Snippet: "独立内容甲"},
+		{Title: "同一问题回答乙", URL: "https://www.zhihu.com/question/1/answer/2", Meta: "作者：张三 · 知乎回答", Snippet: "独立内容乙"},
+	}
+	resp := &provider.SearchResponse{Results: results}
+	postprocessSearchResponse(resp, query.Hints{Language: "zh"}, "润唇膏 口红 对比")
+	if len(resp.Results) != 2 {
+		t.Fatalf("mixed product query should not drop valid results: %+v", resp.Results)
+	}
+}
+
 func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *testing.T) {
 	decSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
