@@ -538,7 +538,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
 				} else if decTrace != nil {
 					decTrace.Fallback = "tech_guard"
-					r.decisionRouter.MarkProviderSelectionDiscarded()
+					r.decisionRouter.MarkDecisionDiscarded(decTrace.UsedFallbackModel)
 				}
 				if protectTechChain {
 					// A Chinese-general model selection is intentionally ignored for an explicit
@@ -573,6 +573,10 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					// keep the chain and request that were valid before the decision.
 					filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
 					if len(filtered) == 0 {
+						// The decision was generated and counted, but none of its
+						// mutations are applicable to the remaining providers.
+						// Restore the full pre-decision state and keep telemetry honest.
+						r.decisionRouter.MarkDecisionDiscarded(decTrace != nil && decTrace.UsedFallbackModel)
 						chain = preDecisionChain
 						effectiveReq = preDecisionReq
 						effectiveStrategy = preDecisionStrategy
