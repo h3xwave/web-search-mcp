@@ -216,6 +216,9 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 		case "/utf8-long":
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte(strings.Repeat("a", 1500) + "中文"))
+		case "/gbk-meta":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte{0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e, 0x3c, 0x6d, 0x65, 0x74, 0x61, 0x20, 0x63, 0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x67, 0x62, 0x6b, 0x3e, 0x3c, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e, 0x3c, 0x70, 0x3e, 0xc4, 0xe3, 0xba, 0xc3, 0x3c, 0x2f, 0x70, 0x3e, 0x3c, 0x2f, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e, 0x3c, 0x2f, 0x68, 0x74, 0x6d, 0x6c, 0x3e})
 		default:
 			http.NotFound(w, r)
 		}
@@ -246,6 +249,13 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	}
 	if !strings.HasSuffix(utf8Resp.Content, "中文") {
 		t.Fatalf("undeclared UTF-8 content was recoded: %q", utf8Resp.Content[len(utf8Resp.Content)-16:])
+	}
+	gbkResp, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/gbk-meta"})
+	if err != nil {
+		t.Fatalf("local GBK meta fetch failed: %v", err)
+	}
+	if !strings.Contains(gbkResp.Content, "你好") {
+		t.Fatalf("meta charset GBK was not decoded: %q", gbkResp.Content)
 	}
 }
 

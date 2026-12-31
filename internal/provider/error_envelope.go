@@ -4,43 +4,79 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
-func providerResponseBodyLooksLikeError(raw []byte) bool {
+type responseEnvelopePolicy struct {
+	Message   string
+	Scope     ErrorScope
+	Retryable bool
+	Status    int
+}
+
+func classifyProviderResponseError(raw []byte) (responseEnvelopePolicy, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
+		return responseEnvelopePolicy{}, false
 	}
 	var envelope map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &envelope) != nil {
-		return false
+		return responseEnvelopePolicy{}, false
 	}
+	message := strings.TrimSpace(normalizedJSONValue(envelope["message"]))
+	code := strings.ToLower(strings.TrimSpace(normalizedJSONValue(envelope["code"])))
+	status := strings.ToLower(strings.TrimSpace(normalizedJSONValue(envelope["status"])))
+	meaningful := false
 	for _, key := range []string{"error", "errors", "detail"} {
-		value, ok := envelope[key]
-		if ok && meaningfulErrorValue(value) {
-			return true
+		if value, ok := envelope[key]; ok && meaningfulErrorValue(value) {
+			meaningful = true
+			if message == "" {
+				message = normalizedJSONValue(value)
+			}
+			break
 		}
 	}
-	code := normalizedJSONValue(envelope["code"])
-	message := strings.TrimSpace(normalizedJSONValue(envelope["message"]))
-	var status string
-	if value, ok := envelope["status"]; ok {
-		_ = json.Unmarshal(value, &status)
+	if status == "error" || status == "failed" || status == "failure" {
+		meaningful = true
 	}
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "error", "failed", "failure":
-		return true
+	if !meaningful && !isNonSuccessEnvelopeCode(code) {
+		return responseEnvelopePolicy{}, false
 	}
-	if code == "" || message == "" {
+	policy := responseEnvelopePolicy{Message: message, Scope: ErrorScopeRequest, Status: http.StatusBadRequest}
+	switch code {
+	case "401", "unauthorized":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusUnauthorized
+	case "402":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusPaymentRequired
+	case "403", "forbidden":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusForbidden
+	case "408":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusRequestTimeout
+	case "429", "rate_limit", "ratelimit":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusTooManyRequests
+	}
+	if policy.Message == "" {
+		policy.Message = "upstream returned an error response"
+	}
+	return policy, true
+}
+
+func isNonSuccessEnvelopeCode(code string) bool {
+	if code == "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "0", "200", "ok", "success":
+	switch code {
+	case "0", "200", "ok", "success", "00000":
 		return false
 	default:
 		return true
 	}
+}
+
+func providerResponseBodyLooksLikeError(raw []byte) bool {
+	_, ok := classifyProviderResponseError(raw)
+	return ok
 }
 
 func meaningfulErrorValue(raw json.RawMessage) bool {

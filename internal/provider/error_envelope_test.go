@@ -23,3 +23,14 @@ func TestProviderResponseBodyLooksLikeError(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyProviderResponseErrorScopesRequestFailures(t *testing.T) {
+	policy, ok := classifyProviderResponseError([]byte(`{"error":"bad query"}`))
+	if !ok || policy.Scope != ErrorScopeRequest || policy.Retryable || policy.Status != 400 {
+		t.Fatalf("unexpected request policy: %+v ok=%v", policy, ok)
+	}
+	policy, ok = classifyProviderResponseError([]byte(`{"code":429,"message":"rate limited"}`))
+	if !ok || policy.Scope != ErrorScopeProvider || !policy.Retryable || policy.Status != 429 {
+		t.Fatalf("unexpected rate-limit policy: %+v ok=%v", policy, ok)
+	}
+}
