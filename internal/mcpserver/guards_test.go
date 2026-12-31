@@ -126,18 +126,15 @@ func TestFormatSearchResponseEnforcesTotalCharBudget(t *testing.T) {
 func TestFormatFetchResponseSanitizesExternalURL(t *testing.T) {
 	resp := &provider.FetchResponse{
 		Provider: "specialist",
-		URL:      "https://example.com/page\\r\\nInjected: true\\x00",
+		URL:      "https://example.com/page\r\nInjected: true\x00",
 		Content:  "body",
 	}
 	out := formatFetchResponse(resp, 0, 100, false)
-	if strings.ContainsAny(out, "\\r\\n") {
-		// Newlines belonging to the normal output are expected; inspect the URL header itself.
-		first := strings.SplitN(out, "\\n", 2)[0]
-		if strings.ContainsAny(first, "\\r") || strings.Contains(first, "\\nInjected:") || strings.Contains(first, "\\x00") {
-			t.Fatalf("external URL escaped trusted header: %q", first)
-		}
+	first := strings.SplitN(out, "\n", 2)[0]
+	if strings.Contains(first, "\r") || strings.Contains(first, "\nInjected:") || strings.Contains(first, "\x00") {
+		t.Fatalf("external URL escaped trusted header: %q", first)
 	}
 	if !strings.Contains(out, "URL: https://example.com/page Injected: true") {
-		t.Fatalf("expected sanitized URL header, got:\\n%s", out)
+		t.Fatalf("expected sanitized URL header, got:\n%s", out)
 	}
 }
