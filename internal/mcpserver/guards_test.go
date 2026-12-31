@@ -99,6 +99,21 @@ func TestFetchAndReadFenceUntrustedContentAndNeutralizeBreakout(t *testing.T) {
 	}
 }
 
+func TestTruncateWebReadOutputPreservesFenceWithinBudget(t *testing.T) {
+	text := "Content-ID: abc\n" + fenceUntrustedPageContent(strings.Repeat("正文内容", 100)) + "\n\n[Tip: continue]"
+	out := truncateWebReadOutput(text, 120)
+	if utf8.RuneCountInString(out) > 120 {
+		t.Fatalf("output exceeded budget: %d", utf8.RuneCountInString(out))
+	}
+	if strings.Count(out, untrustedPageStart) != 1 || strings.Count(out, untrustedPageEnd) != 1 {
+		t.Fatalf("fence was not preserved: %q", out)
+	}
+	small := truncateWebReadOutput(text, 20)
+	if utf8.RuneCountInString(small) > 20 {
+		t.Fatalf("small output exceeded budget: %d", utf8.RuneCountInString(small))
+	}
+}
+
 func TestFormatSearchResponseEnforcesTotalCharBudget(t *testing.T) {
 	results := make([]provider.SearchResult, 0, 10)
 	for i := 0; i < 10; i++ {

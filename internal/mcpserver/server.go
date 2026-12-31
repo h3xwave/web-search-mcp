@@ -334,7 +334,7 @@ func (s *Server) handleWebFetch(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if maxChars <= 0 {
 		maxChars = s.cfg.Fetch.DefaultMaxChars
 	}
-	if maxChars > s.cfg.Fetch.MaxCharsLimit {
+	if s.cfg.Fetch.MaxCharsLimit > 0 && maxChars > s.cfg.Fetch.MaxCharsLimit {
 		maxChars = s.cfg.Fetch.MaxCharsLimit
 	}
 	offset := in.Offset
@@ -420,10 +420,20 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		writePageHeader(&b, resp)
 		fmt.Fprintf(&b, "Content-ID: %s | Section: %s (%s, %d chars)\n\n", doc.ContentID, sec.ID, sanitizeUntrustedHeaderField(sec.Heading), sec.Chars)
 		b.WriteString(fenceUntrustedPageContent(sec.Text))
+		if sec.Chars > maxChars {
+			fmt.Fprintf(&b, "\n\n[Tip: section truncated at %d characters; call web_read with a larger max_chars or section=%q again]", maxChars, sec.ID)
+		}
 		return textResult(truncateWebReadOutput(b.String(), maxChars)), nil, nil
 	}
 
-	res := doc.SelectByFocus(in.Focus, maxChars)
+	selectionBudget := maxChars
+	if maxChars > 0 {
+		selectionBudget = maxChars - maxChars/4
+		if selectionBudget < 1 {
+			selectionBudget = maxChars
+		}
+	}
+	res := doc.SelectByFocus(in.Focus, selectionBudget)
 	var b strings.Builder
 	writePageHeader(&b, resp)
 	fmt.Fprintf(&b, "Content-ID: %s | Total: %d chars | Sections: %d\n\n", res.ContentID, res.TotalChars, len(res.Outline))
@@ -438,7 +448,11 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		}
 		line := fmt.Sprintf("- `%s` %s (%d chars)\n", sec.ID, sec.Heading, sec.Chars)
 		lineChars := len([]rune(line))
-		if outlineChars+lineChars > maxWebReadOutlineChars {
+		outlineBudget := maxWebReadOutlineChars
+		if maxChars > 0 && maxChars/4 < outlineBudget {
+			outlineBudget = maxChars / 4
+		}
+		if outlineChars+lineChars > outlineBudget {
 			break
 		}
 		body.WriteString(line)
@@ -477,16 +491,25 @@ func truncateWebReadOutput(text string, maxChars int) string {
 		suffixStart := end
 		prefix := text[:prefixEnd]
 		suffix := text[suffixStart:]
-		available := maxChars - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix) - 2
+		fixed := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffix)
+		available := maxChars - fixed
 		if available <= 0 {
-			return prefix + "\n" + suffix
+			minimalFence := untrustedPageStart + "\n" + untrustedPageEnd
+			if utf8.RuneCountInString(minimalFence) <= maxChars {
+				return minimalFence
+			}
+			notice := []rune("web_read max_chars is too small to include the safety fence")
+			if len(notice) > maxChars {
+				notice = notice[:maxChars]
+			}
+			return string(notice)
 		}
 		body := text[prefixEnd:suffixStart]
 		bodyRunes := []rune(body)
 		if len(bodyRunes) > available {
 			body = string(bodyRunes[:available])
 		}
-		return prefix + "\n" + body + "\n" + suffix
+		return prefix + body + suffix
 	}
 	return string(runes[:maxChars])
 }

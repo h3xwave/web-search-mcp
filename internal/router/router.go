@@ -1108,6 +1108,10 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	if _, _, err := netutil.ValidateTargetURL(ctx, req.URL, r.cfg.Fetch.AllowPrivateURLs, false); err != nil {
 		return nil, err
 	}
+	presentationMax := req.MaxChars
+	if presentationMax > 0 && r.cfg.Fetch.MaxCharsLimit > 0 && presentationMax > r.cfg.Fetch.MaxCharsLimit {
+		presentationMax = r.cfg.Fetch.MaxCharsLimit
+	}
 	req.MaxChars = r.cfg.Fetch.MaxCharsLimit
 
 	bypassCache := req.MaxAgeHours != nil && *req.MaxAgeHours <= 0
@@ -1120,6 +1124,7 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 			if cached.Trace != nil {
 				cached.Trace.Cached = true
 			}
+			applyFetchPresentationLimit(&cached, presentationMax)
 			return &cached, nil
 		}
 	}
@@ -1200,6 +1205,7 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 				if !bypassCache {
 					r.putCachedFetch(cacheKey, cloneFetchResponse(*resp))
 				}
+				applyFetchPresentationLimit(resp, presentationMax)
 				return resp, nil
 			}
 			if workCtx.Err() == nil && provider.IsProviderFault(err) {
@@ -1242,6 +1248,16 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 		}
 	}
 	return &out, nil
+}
+
+func applyFetchPresentationLimit(resp *provider.FetchResponse, maxChars int) {
+	if resp == nil || maxChars <= 0 {
+		return
+	}
+	runes := []rune(resp.Content)
+	if len(runes) > maxChars {
+		resp.Content = string(runes[:maxChars])
+	}
 }
 
 func (r *Router) fetchBatchInternal(ctx context.Context, reqs []provider.FetchRequest) ([]provider.BatchFetchItem, error) {
