@@ -64,3 +64,71 @@ func TestMonthlyLimitExhaustsAndResetsOnBeijingCalendarMonth(t *testing.T) {
 		t.Fatalf("PickOrder() after rollover = %+v, err=%v", cands, err)
 	}
 }
+
+func TestHalfOpenStaleProbeAllStrategiesAndQuotaSyncDoesNotHeal(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// Live quota sync must not clear search failure/backoff state: the quota endpoint
+	// is not a search liveness probe.
+	p1 := NewWithOptions("keenable", []string{"k0", "k1"}, StrategySmart, time.Hour, clock)
+	p1.RecordFailure(0, 503, 0, "transient timeout")
+	if snap := p1.Snapshot(); snap[0].State != "cooling" {
+		t.Fatalf("expected cooling, got %+v", snap[0])
+	}
+	now = now.Add(5 * time.Minute) // cooldown expired -> half_open
+	if snap := p1.Snapshot(); snap[0].State != "half_open" {
+		t.Fatalf("expected half_open after cooldown, got %+v", snap[0])
+	}
+	p1.UpdateQuota(0, QuotaInfo{BalanceUSD: 399.5, BalanceKnown: true, SyncedAt: now})
+	if snap := p1.Snapshot(); snap[0].State != "half_open" || snap[0].ConsecutiveFailures == 0 {
+		t.Fatalf("quota sync must not clear search failure state, got %+v", snap[0])
+	}
+
+	for _, strategy := range []string{StrategySmart, StrategyOrdered, StrategyRoundRobin, StrategyLeastUsed} {
+		t.Run(strategy, func(t *testing.T) {
+			now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+			p := NewWithOptions("exa", []string{"e0", "e1"}, strategy, time.Hour, clock)
+			p.RecordSuccess(1, 500*time.Millisecond)
+			p.RecordFailure(0, 503, 0, "timeout")
+			// Immediately after cooldown (5m): e0 is still a recent half-open probe and ranks behind healthy e1.
+			now = now.Add(5 * time.Minute)
+			candsRecent, err := p.PickOrder()
+			if err != nil || len(candsRecent) != 2 || candsRecent[0].Index != 1 {
+				t.Fatalf("recently half_open key should stay behind healthy key, got %+v err=%v", candsRecent, err)
+			}
+			p.ReleaseUnused(candsRecent, 0)
+			// After 35m past cooldown expiry, e0 is stale and must get a probe turn in every strategy.
+			now = now.Add(35 * time.Minute)
+			for i := 0; i < 60; i++ {
+				p.RecordSuccess(1, 1500*time.Millisecond)
+			}
+			candsStale, err := p.PickOrder()
+			if err != nil || len(candsStale) != 2 || candsStale[0].Index != 0 {
+				t.Fatalf("stale half_open key should get a probe turn without starving, got %+v err=%v", candsStale, err)
+			}
+			p.ReleaseUnused(candsStale, 0)
+		})
+	}
+}
+
+func TestSmartKeepsHealthyKeyAheadOfMultipleStaleHalfOpenProbes(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	p := NewWithOptions("exa", []string{"e0", "e1", "healthy"}, StrategySmart, time.Hour, clock)
+	p.RecordFailure(0, 503, 0, "timeout")
+	p.RecordFailure(1, 503, 0, "timeout")
+	p.RecordSuccess(2, 50*time.Millisecond)
+
+	// Both failed keys are stale half-open probes, but only one is promoted.
+	now = now.Add(35 * time.Minute)
+	cands, err := p.PickOrder()
+	if err != nil || len(cands) != 3 {
+		t.Fatalf("PickOrder() = %+v, err=%v", cands, err)
+	}
+	if cands[1].Index != 2 {
+		t.Fatalf("healthy key must precede the non-promoted stale probe, got %+v", cands)
+	}
+	p.ReleaseUnused(cands, 0)
+}

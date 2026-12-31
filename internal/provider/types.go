@@ -146,17 +146,19 @@ type BatchFetchItem struct {
 
 // ProviderStatus reports runtime status for a single provider (strictly redacted).
 type ProviderStatus struct {
-	Name        string              `json:"name"`
-	Enabled     bool                `json:"enabled"`
-	Configured  bool                `json:"configured"`
-	Supports    []string            `json:"supports"`
-	BaseURL     string              `json:"base_url,omitempty"`
-	KeyStrategy string              `json:"key_strategy,omitempty"`
-	AllowPublic bool                `json:"allow_public,omitempty"`
-	HealthyKeys int                 `json:"healthy_keys,omitempty"`
-	TotalKeys   int                 `json:"total_keys,omitempty"`
-	QuotaRatio  float64             `json:"quota_headroom_ratio,omitempty"`
-	Keys        []keypool.KeyStatus `json:"keys,omitempty"`
+	Name                 string              `json:"name"`
+	Enabled              bool                `json:"enabled"`
+	Configured           bool                `json:"configured"`
+	Supports             []string            `json:"supports"`
+	BaseURL              string              `json:"base_url,omitempty"`
+	KeyStrategy          string              `json:"key_strategy,omitempty"`
+	AllowPublic          bool                `json:"allow_public,omitempty"`
+	HealthyKeys          int                 `json:"healthy_keys,omitempty"`
+	TotalKeys            int                 `json:"total_keys,omitempty"`
+	OmittedHealthyKeys   int                 `json:"omitted_healthy_keys,omitempty"`
+	OmittedUnhealthyKeys int                 `json:"omitted_unhealthy_keys,omitempty"`
+	QuotaRatio           float64             `json:"quota_headroom_ratio,omitempty"`
+	Keys                 []keypool.KeyStatus `json:"keys,omitempty"`
 }
 
 // Provider is the common interface implemented by search/fetch backends.
@@ -355,12 +357,32 @@ func runKeyedPool[T any](
 	}
 
 	var lastErr error
-	attempted := 0
-	defer func() { pool.ReleaseUnused(candidates, attempted) }()
+	processed := 0
+	defer func() { pool.ReleaseUnused(candidates, processed) }()
 
 	for _, cand := range candidates {
-		attempted++
-		resp, elapsed, err := fn(cand)
+		processed++
+		if !pool.ReserveAttempt(cand.Index) {
+			// Another request owns this candidate's reservation. Release only this
+			// caller's half-open probe lease; never decrement the other request's
+			// monthInFlight counter.
+			if cand.HalfOpen {
+				pool.ReleaseProbe(cand.Index)
+			}
+			continue
+		}
+		var resp T
+		var elapsed time.Duration
+		var err error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					pool.CancelAttempt(cand.Index)
+					panic(recovered)
+				}
+			}()
+			resp, elapsed, err = fn(cand)
+		}()
 		if err == nil {
 			pool.RecordSuccess(cand.Index, elapsed)
 			return resp, nil
@@ -383,6 +405,9 @@ func runKeyedPool[T any](
 			continue
 		}
 		pool.RecordFailure(cand.Index, 0, 0, err.Error())
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all API keys reached their monthly limit")
 	}
 	return zero, lastErr
 }

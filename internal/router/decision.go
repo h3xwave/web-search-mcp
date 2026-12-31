@@ -264,6 +264,34 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	return st
 }
 
+// MarkDecisionDiscarded adjusts decision application counters when a decision
+// result was produced but the router ultimately restored the pre-decision request.
+func (d *DecisionRouter) MarkDecisionDiscarded(usedFallbackModel bool) {
+	if d == nil {
+		return
+	}
+	for {
+		cur := d.applied.Load()
+		if cur <= 0 || d.applied.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
+	if usedFallbackModel {
+		for {
+			cur := d.fallbackModelApplied.Load()
+			if cur <= 0 || d.fallbackModelApplied.CompareAndSwap(cur, cur-1) {
+				break
+			}
+		}
+	}
+}
+
+// MarkProviderSelectionDiscarded is kept for callers that only discard the
+// provider choice; new rollback paths should use MarkDecisionDiscarded.
+func (d *DecisionRouter) MarkProviderSelectionDiscarded() {
+	d.MarkDecisionDiscarded(false)
+}
+
 func (d *DecisionRouter) isPrimaryCoolingDown(now time.Time) bool {
 	d.primaryMu.Lock()
 	defer d.primaryMu.Unlock()
@@ -505,13 +533,14 @@ func (d *DecisionRouter) validateDecision(res *DecisionResult, sortedCands []str
 	if res == nil || !containsString(sortedCands, res.Provider) {
 		return nil, "invalid_provider"
 	}
-	if res.HasConfidence {
-		if !isValidUnitFloat(res.Confidence) {
-			return nil, "invalid_confidence"
-		}
-		if res.Confidence < d.cfg.MinConfidence {
-			return res, "low_confidence"
-		}
+	if !res.HasConfidence {
+		return nil, "missing_confidence"
+	}
+	if !isValidUnitFloat(res.Confidence) {
+		return nil, "invalid_confidence"
+	}
+	if res.Confidence < d.cfg.MinConfidence {
+		return res, "low_confidence"
 	}
 	return res, ""
 }

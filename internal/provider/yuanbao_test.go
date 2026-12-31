@@ -43,10 +43,52 @@ func TestYuanbaoSearchContract(t *testing.T) {
 	}
 }
 
+func TestYuanbaoMessageClassification(t *testing.T) {
+	for _, message := range []string{"未找到结果", "no results", "暂无结果"} {
+		if !isYuanbaoNoResultsMessage(message) {
+			t.Errorf("message %q should be treated as an empty result", message)
+		}
+	}
+	for _, message := range []string{"无权访问", "参数错误", "sensitive query"} {
+		if !isYuanbaoRequestMessage(message) {
+			t.Errorf("message %q should be treated as a request error", message)
+		}
+	}
+}
+
 func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
 	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
 	if _, err := p.Search(context.Background(), SearchRequest{}); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestYuanbaoSearchNormalizesHalfwidthPunctuation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Response": map[string]any{"Pages": []any{
+			map[string]any{
+				"title":   "润色\uff64修护",
+				"url":     "https://example.com/a",
+				"passage": "干唇\uff64敏感肌适用\uff61",
+				"date":    "2026-12-30",
+			},
+		}}})
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	resp, err := p.Search(context.Background(), SearchRequest{Query: "润唇膏", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("results = %+v", resp.Results)
+	}
+	got := resp.Results[0]
+	if got.Title != "润色、修护" || got.Snippet != "干唇、敏感肌适用。" {
+		t.Fatalf("halfwidth punctuation not normalized: title=%q snippet=%q", got.Title, got.Snippet)
+	}
+	if got.URL != "https://example.com/a" || got.PublishedAt != "2026-12-30" {
+		t.Fatalf("non-text fields changed: url=%q date=%q", got.URL, got.PublishedAt)
 	}
 }
 
@@ -186,5 +228,30 @@ func TestYuanbaoBlockedQueryMsgAndErrorPolicies(t *testing.T) {
 		if retryable != tc.wantRetry || status != tc.wantStatus {
 			t.Errorf("code=%q got (retry=%v, status=%d) want (retry=%v, status=%d)", tc.code, retryable, status, tc.wantRetry, tc.wantStatus)
 		}
+	}
+}
+
+func TestYuanbaoUnknownMessageDoesNotRotateOrCoolKeys(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"session expired; please sign in"}}`))
+	}))
+	defer server.Close()
+
+	p := NewYuanbao(config.YuanbaoConfig{
+		Enabled: true,
+		APIKeys: []string{"y-one", "y-two"},
+		BaseURL: server.URL,
+	}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.IsRetryable() {
+		t.Fatalf("unknown message should be a non-retryable provider error, got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "session expired") {
+		t.Fatalf("unknown message was not preserved: %v", err)
+	}
+	if healthy, total, _ := p.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("unknown message cooled or rotated keys: healthy=%d total=%d status=%+v", healthy, total, p.Status().Keys)
 	}
 }

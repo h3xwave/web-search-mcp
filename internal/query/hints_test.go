@@ -48,6 +48,28 @@ func TestParseHintsBilingual(t *testing.T) {
 	}
 }
 
+func TestOSTermIntentMatchingIsBoundedAndContextual(t *testing.T) {
+	now := time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC)
+	cases := []struct {
+		query string
+		want  Intent
+	}{
+		{"Windows Search 使用教程", IntentGeneral},
+		{"Windows March 教程", IntentGeneral},
+		{"deep research 教程", IntentGeneral},
+		{"macOS 使用技巧 推荐", IntentGeneral},
+		{"Ubuntu 最新版本 发布", IntentFreshNews},
+		{"macOS architecture 安装 教程", IntentCodeDocs},
+		{"windows 11 install guide", IntentCodeDocs},
+		{"debian install tutorial", IntentCodeDocs},
+	}
+	for _, tc := range cases {
+		if got := ParseHints(tc.query, now).Intent; got != tc.want {
+			t.Errorf("ParseHints(%q).Intent = %s, want %s", tc.query, got, tc.want)
+		}
+	}
+}
+
 func TestCanonicalizeURLAndFuseRRF(t *testing.T) {
 	u1 := CanonicalizeURL("http://www.Example.com/docs/mcp/?utm_source=x&b=2&a=1#section1")
 	u2 := CanonicalizeURL("https://example.com/docs/mcp?a=1&b=2&fbclid=abc")

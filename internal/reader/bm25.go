@@ -496,6 +496,7 @@ func ExtractSnippet(text, query string, maxRunes int) string {
 		chars int
 		score float64
 	}
+	coverageTerms := coverageQueryTerms(qTerms)
 	ranked := make([]scoredChunk, n)
 	bestScore := 0.0
 	for i := range chunks {
@@ -515,6 +516,17 @@ func ExtractSnippet(text, query string, maxRunes int) string {
 			num := freq * (bm25K1 + 1.0)
 			den := freq + bm25K1*(1.0-bm25B+bm25B*(effDL/avgDL))
 			score += idf * (num / den)
+		}
+		matchedTerms := 0
+		for _, qt := range coverageTerms {
+			if tf[qt] > 0 {
+				matchedTerms++
+			}
+		}
+		if score > 0 && len(coverageTerms) > 1 {
+			// Reward passages covering more distinct query terms over fluff repeating one generic word.
+			coverage := float64(matchedTerms) / float64(len(coverageTerms))
+			score *= 0.55 + 0.45*coverage
 		}
 		cLen := len([]rune(chunks[i]))
 		if cLen < 40 {
@@ -696,9 +708,29 @@ func splitSentences(s string, targetRunes int) []string {
 
 func isStopWord(w string) bool {
 	switch w {
-	case "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "not", "but", "can", "all", "your", "you", "into", "about", "how", "what", "when", "where", "why":
+	case "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "not", "but", "can", "all", "your", "you", "into", "about", "how", "what", "when", "where", "why", "to", "in", "is", "it", "of", "on", "at", "by", "or", "as", "if", "be", "do", "an", "we", "he", "she", "they", "their", "our", "its", "will", "would", "could", "should", "also", "than", "then", "there", "which", "who", "whom", "these", "those", "been", "being", "had", "her", "him", "his", "me", "my", "us", "so", "no", "up", "out", "over", "under":
 		return true
 	default:
 		return false
 	}
+}
+
+func coverageQueryTerms(terms []string) []string {
+	out := make([]string, 0, len(terms))
+	for _, term := range terms {
+		runes := []rune(term)
+		if len(runes) == 1 && isCJKQueryRune(runes[0]) {
+			continue
+		}
+		out = append(out, term)
+	}
+	if len(out) == 0 {
+		return terms
+	}
+	return out
+}
+
+func isCJKQueryRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
 }

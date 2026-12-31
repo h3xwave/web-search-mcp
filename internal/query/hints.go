@@ -41,6 +41,8 @@ var (
 	siteOpRe   = regexp.MustCompile(`(?i)(^|\s)(-?)site:([^\s"']+)`)
 	yearRe     = regexp.MustCompile(`\b(202[4-9]|203\d)\b`)
 	codeWordRe = regexp.MustCompile(`(?i)\b(cli|mcp|sdk|rfc|api|rom|root|ssh|git|npm|pip|brew|curl|yaml|json|grpc|http|sql)\b`)
+	osTermRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(windows|ipados|debian|arch|macos|ubuntu)(?:$|[^a-z0-9])`)
+	osActionRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(install|installing|setup|run|running|build|building|compile|compiling|deploy|deploying)(?:$|[^a-z0-9])`)
 )
 
 // ParseHints extracts explicit site:/-site: operators, bilingual (CN+EN) recency hints,
@@ -121,8 +123,9 @@ func ParseHints(raw string, now time.Time) Hints {
 	case containsAny(lower, "arxiv", "paper", "preprint", "doi", "benchmark", "论文", "综述", "学术") ||
 		hasDomainSuffix(h.AllowedDomains, "arxiv.org", "scholar.google.com", "semanticscholar.org", "ieee.org", "acm.org"):
 		h.Intent = IntentAcademic
-	case containsAny(lower, "github", "gitlab", "golang", "rust", "python", "typescript", "api reference", "kubectl", "kubernetes", "docker", "postgres", "sqlite", "linux", "openwrt", "bootloader", "magisk", "error", "exception", "文档", "源码", "报错", "接口", "开源", "刷机", "固件", "命令行", "插件", "脚本", "编译器") ||
+	case containsAny(lower, "github", "gitlab", "golang", "rust", "python", "typescript", "api reference", "kubectl", "kubernetes", "docker", "postgres", "sqlite", "linux", "hackintosh", "黑苹果", "openwrt", "bootloader", "magisk", "虚拟机", "qemu", "vmware", "homebrew", "error", "exception", "文档", "源码", "报错", "接口", "开源", "刷机", "固件", "命令行", "插件", "脚本", "编译器") ||
 		codeWordRe.MatchString(lower) ||
+		(osTermRe.MatchString(lower) && (containsAny(lower, "安装", "运行", "编译", "部署", "怎么装") || osActionRe.MatchString(lower))) ||
 		hasDomainSuffix(h.AllowedDomains, "github.com", "pkg.go.dev", "docs.rs", "docs.python.org", "developer.mozilla.org"):
 		h.Intent = IntentCodeDocs
 	case h.FreshHint || containsAny(lower, "news", "price", "stock", "weather", "新闻", "行情", "股价", "发布"):
@@ -162,6 +165,15 @@ func CanonicalizeURL(raw string) string {
 	}
 	if len(path) > 1 {
 		path = strings.TrimRight(path, "/")
+	}
+	// Normalize GitHub repository URLs before RRF aggregation so /repo.git and
+	// /repo receive the same multi-source consensus score.
+	if host == "github.com" {
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		if len(parts) == 2 && strings.HasSuffix(strings.ToLower(parts[1]), ".git") {
+			parts[1] = parts[1][:len(parts[1])-4]
+			path = "/" + strings.Join(parts, "/")
+		}
 	}
 
 	// Strip common tracking query params and sort remaining keys deterministically.
@@ -283,7 +295,10 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 		if len(merged[i].sources) != len(merged[j].sources) {
 			return len(merged[i].sources) > len(merged[j].sources)
 		}
-		return merged[i].bestRank < merged[j].bestRank
+		if merged[i].bestRank != merged[j].bestRank {
+			return merged[i].bestRank < merged[j].bestRank
+		}
+		return merged[i].canonical < merged[j].canonical
 	})
 
 	merged = collapseSimilarTitles(merged)

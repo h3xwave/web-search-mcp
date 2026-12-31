@@ -3,6 +3,7 @@ package keypool
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -282,6 +283,23 @@ func TestHalfOpenLeaseReleaseAndCancel(t *testing.T) {
 	}
 }
 
+func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a", "key-b"}, StrategyRoundRobin, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "first")
+	now = now.Add(time.Second)
+	p.RecordFailure(1, http.StatusInternalServerError, 0, "second")
+	now = now.Add(40 * time.Second)
+	candidates, err := p.PickOrder()
+	if err != nil || len(candidates) != 2 || !candidates[0].HalfOpen || !candidates[1].HalfOpen {
+		t.Fatalf("expected both half-open candidates with one promoted, got %+v err=%v", candidates, err)
+	}
+	if candidates[0].Index != 0 {
+		t.Fatalf("expected oldest half-open candidate index 0, got %+v", candidates[0])
+	}
+	p.ReleaseUnused(candidates, 0)
+}
+
 func TestQuotaExhaustedExpiresAfterTTL(t *testing.T) {
 	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
 	pool := NewWithClock("test", []string{"key-a", "key-b"}, StrategySmart, func() time.Time { return now })
@@ -306,4 +324,77 @@ func TestQuotaExhaustedExpiresAfterTTL(t *testing.T) {
 		t.Fatalf("expected 2 eligible keys after quota TTL expiry, got %+v err=%v", cands, err)
 	}
 	pool.ReleaseUnused(cands, 0)
+}
+
+func TestRecordFailureRedactsURLQuery(t *testing.T) {
+	p := NewWithClock("test", []string{"secret-key"}, StrategySmart, time.Now)
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "GET https://example.com/article?token=secret&query=private#section failed")
+	lastError := p.Snapshot()[0].LastError
+	if strings.Contains(lastError, "token=") || strings.Contains(lastError, "query=") || strings.Contains(lastError, "#section") {
+		t.Fatalf("failure URL was not redacted: %q", lastError)
+	}
+	if !strings.Contains(lastError, "https://example.com/article") {
+		t.Fatalf("redacted URL lost its path: %q", lastError)
+	}
+	for _, raw := range []string{
+		"GET https://example.com/a?x=1,next=private",
+		"GET https://example.com/a?x=1; next=private",
+		"GET example.com/a?x=1 failed",
+	} {
+		got := sanitizeErr(raw, "")
+		if strings.Contains(got, "?x=1") || strings.Contains(got, "private") {
+			t.Fatalf("URL query suffix was not redacted from %q: %q", raw, got)
+		}
+	}
+}
+
+func TestMonthlyLimitReservesInFlightAttempts(t *testing.T) {
+	p := NewWithClock("test", []string{"key"}, StrategySmart, time.Now)
+	p.ConfigureMonthlyLimit(1, time.UTC)
+	if !p.ReserveAttempt(0) {
+		t.Fatal("first attempt should reserve the monthly slot")
+	}
+	if remaining := *p.Snapshot()[0].MonthlyRemaining; remaining != 0 {
+		t.Fatalf("monthly remaining should include in-flight reservation, got %d", remaining)
+	}
+	if p.ReserveAttempt(0) {
+		t.Fatal("concurrent attempt must not over-reserve the monthly slot")
+	}
+	p.CancelAttempt(0)
+	if !p.ReserveAttempt(0) {
+		t.Fatal("canceled reservation should be reusable")
+	}
+	p.RecordSuccess(0, time.Millisecond)
+	if p.ReserveAttempt(0) {
+		t.Fatal("completed attempt should consume the monthly slot")
+	}
+}
+
+func TestReleaseProbeDoesNotCancelForeignMonthlyReservation(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	pool := NewWithClock("test", []string{"key-a"}, StrategyOrdered, func() time.Time { return now })
+	pool.ConfigureMonthlyLimit(1, time.UTC)
+	if retryable := pool.RecordFailure(0, http.StatusInternalServerError, 0, "temporary failure"); !retryable {
+		t.Fatal("500 failure must be retryable")
+	}
+	now = now.Add(40 * time.Second)
+	candidates, err := pool.PickOrder()
+	if err != nil || len(candidates) != 1 || !candidates[0].HalfOpen {
+		t.Fatalf("expected half-open candidate, got %+v err=%v", candidates, err)
+	}
+	// A separate request wins the reservation race after PickOrder.
+	if !pool.ReserveAttempt(0) {
+		t.Fatal("expected foreign request to reserve monthly slot")
+	}
+	pool.ReleaseProbe(candidates[0].Index)
+	if got := pool.Snapshot()[0]; got.MonthlyRemaining == nil || *got.MonthlyRemaining != 0 {
+		t.Fatalf("probe release changed foreign reservation: %+v", got)
+	}
+	if pool.ReserveAttempt(0) {
+		t.Fatal("foreign reservation must continue to block another attempt")
+	}
+	if next, err := pool.PickOrder(); err == nil || next != nil {
+		t.Fatalf("reserved key should remain unavailable, candidates=%+v err=%v", next, err)
+	}
+	pool.CancelAttempt(0)
 }

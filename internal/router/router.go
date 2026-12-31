@@ -323,9 +323,9 @@ type StatusReport struct {
 	CacheBudget      int64                     `json:"cache_budget_bytes"`
 	CoalescedHits    int64                     `json:"singleflight_coalesced_hits"`
 	DecisionRouter   *DecisionRouterStatus     `json:"decision_router,omitempty"`
-	SearchStats24h   map[string]stats.Summary  `json:"search_stats_24h"`
-	ImageStats24h    map[string]stats.Summary  `json:"image_stats_24h"`
-	FetchStats24h    map[string]stats.Summary  `json:"fetch_stats_24h"`
+	SearchStats24h   map[string]stats.Summary  `json:"search_stats_24h,omitempty"`
+	ImageStats24h    map[string]stats.Summary  `json:"image_stats_24h,omitempty"`
+	FetchStats24h    map[string]stats.Summary  `json:"fetch_stats_24h,omitempty"`
 	Providers        []provider.ProviderStatus `json:"providers"`
 	SyncErrors       map[string]string         `json:"quota_sync_errors,omitempty"`
 }
@@ -431,6 +431,8 @@ func (r *Router) FetchBatch(ctx context.Context, reqs []provider.FetchRequest) (
 
 func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	req.Strategy = strings.ToLower(strings.TrimSpace(req.Strategy))
 	req.ContextSize = strings.ToLower(strings.TrimSpace(req.ContextSize))
 	if req.ContextSize != "" && req.ContextSize != "low" && req.ContextSize != "medium" && req.ContextSize != "high" {
 		return nil, fmt.Errorf("invalid search_context_size %q (want low, medium, or high)", req.ContextSize)
@@ -528,40 +530,68 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			dec, tr := r.decisionRouter.Decide(workCtx, effectiveReq, hints, candNames)
 			decTrace = tr
 			if dec != nil {
-				chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
-				if dec.Fresh && !hints.FreshHint {
-					hints.FreshHint = true
-					if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
-						effectiveStrategy = "hedged"
-					}
+				protectTechChain := (effectiveHints.Intent == query.IntentCodeDocs ||
+					effectiveHints.Intent == query.IntentAcademic ||
+					prefersGlobalOverChinese(effectiveHints.AllowedDomains)) &&
+					!locksChineseDomains(effectiveHints.AllowedDomains) &&
+					isChineseGeneralProvider(dec.Provider) &&
+					r.chainHasHealthyGlobalTechProvider(chain)
+				if !protectTechChain {
+					chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
+				} else if decTrace != nil {
+					decTrace.Fallback = "tech_guard"
+					r.decisionRouter.MarkDecisionDiscarded(decTrace.UsedFallbackModel && !decTrace.Cached)
 				}
-				if dec.TimeRange != "" && effectiveReq.RecencyDays <= 0 && strings.TrimSpace(effectiveReq.TimeRange) == "" {
-					effectiveReq.TimeRange = dec.TimeRange
-					effectiveReq.RecencyDays = timeRangeToDays(dec.TimeRange)
-				}
-				if dec.Strategy == "fused" && r.cfg.Routing.DecisionRouter.AllowStrategy &&
-					(req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && len(chain) >= 2 {
-					effectiveStrategy = "fused"
-				}
-				if dec.RewrittenQuery != "" {
-					effectiveReq.Query = dec.RewrittenQuery
-				}
-				// Decision-model rewrites can introduce constraints that the initially
-				// compatible chain did not have (for example a long query for Doubao or
-				// a time range for Jina). Re-filter after mutation; if the decision leaves
-				// no compatible provider, ignore the incompatible rewrite/selection and
-				// keep the chain and request that were valid before the decision.
-				filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
-				if len(filtered) == 0 {
+				if protectTechChain {
+					// A Chinese-general model selection is intentionally ignored for an explicit
+					// technical/academic query. Do not keep any coupled decision fields: a rewrite,
+					// freshness hint, time range, or strategy would otherwise silently change the
+					// user's request while retaining the pre-guard provider chain.
 					chain = preDecisionChain
 					effectiveReq = preDecisionReq
 					effectiveStrategy = preDecisionStrategy
 				} else {
-					chain = filtered
-					// Let decision-model routing keep Zhihu site search on community queries
-					// unless zhihu itself is managed by chinese_weights.
-					if dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
-						keepDecisionPrimary = true
+					if dec.Fresh && !hints.FreshHint {
+						hints.FreshHint = true
+						if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
+							effectiveStrategy = "hedged"
+						}
+					}
+					if dec.TimeRange != "" && effectiveReq.RecencyDays <= 0 && strings.TrimSpace(effectiveReq.TimeRange) == "" {
+						effectiveReq.TimeRange = dec.TimeRange
+						effectiveReq.RecencyDays = timeRangeToDays(dec.TimeRange)
+					}
+					if dec.Strategy == "fused" && r.cfg.Routing.DecisionRouter.AllowStrategy &&
+						(req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && len(chain) >= 2 {
+						effectiveStrategy = "fused"
+					}
+					if dec.RewrittenQuery != "" {
+						effectiveReq.Query = dec.RewrittenQuery
+					}
+					// Decision-model rewrites can introduce constraints that the initially
+					// compatible chain did not have (for example a long query for Doubao or
+					// a time range for Jina). Re-filter after mutation; if the decision leaves
+					// no compatible provider, ignore the incompatible rewrite/selection and
+					// keep the chain and request that were valid before the decision.
+					filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
+					if len(filtered) == 0 {
+						// The decision was generated and counted, but none of its
+						// mutations are applicable to the remaining providers.
+						// Restore the full pre-decision state and keep telemetry honest.
+						if decTrace != nil {
+							decTrace.Fallback = "decision_incompatible"
+						}
+						r.decisionRouter.MarkDecisionDiscarded(decTrace != nil && decTrace.UsedFallbackModel && !decTrace.Cached)
+						chain = preDecisionChain
+						effectiveReq = preDecisionReq
+						effectiveStrategy = preDecisionStrategy
+					} else {
+						chain = filtered
+						// Let decision-model routing keep Zhihu site search on community queries
+						// unless zhihu itself is managed by chinese_weights.
+						if dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
+							keepDecisionPrimary = true
+						}
 					}
 				}
 			}
@@ -569,12 +599,24 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 
 		if len(r.cfg.Routing.ChineseWeights) > 0 &&
 			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
-			isChineseGeneralQuery(effectiveHints) &&
-			!keepDecisionPrimary {
-			var picked string
-			chain, picked = r.applyChineseWeights(chain)
-			if picked != "" {
-				hintsSummary = append(hintsSummary, "chinese_weight="+picked)
+			isChineseGeneralQuery(effectiveHints) {
+			if !keepDecisionPrimary {
+				var picked string
+				chain, picked = r.applyChineseWeights(chain)
+				if picked != "" {
+					hintsSummary = append(hintsSummary, "chinese_weight="+picked)
+				}
+			} else if effectiveStrategy == "fused" && len(chain) >= 2 {
+				// Keep community zhihu primary at slot 0, and pick slot 1 from chinese_weights
+				// so fused pairs include yuanbao/zhihu_global instead of slower unweighted engines.
+				tail, picked := r.applyChineseWeights(chain[1:])
+				if picked != "" {
+					reordered := make([]provider.Searcher, 0, len(chain))
+					reordered = append(reordered, chain[0])
+					reordered = append(reordered, tail...)
+					chain = reordered
+					hintsSummary = append(hintsSummary, "chinese_weight_secondary="+picked)
+				}
 			}
 		}
 
@@ -607,8 +649,11 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
-		stripUTMParams(resp)
-		applySearchContextSize(resp, effectiveReq.Query, req.ContextSize)
+		applySearchContextSize(resp, req.Query, req.ContextSize)
+		postprocessSearchResponse(resp, effectiveHints, req.Query)
+		if req.Count > 0 && len(resp.Results) > req.Count {
+			resp.Results = resp.Results[:req.Count]
+		}
 		resp.Trace = trace
 		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 && (len(resp.Results) > 0 || !traceHasAttemptErrors(trace)) {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
@@ -803,10 +848,16 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 	launch := func(idx int, p provider.Searcher) {
 		go func() {
 			start := time.Now()
+			name := p.Name()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- outcome{idx: idx, name: name, err: fmt.Errorf("provider panic: %v", recovered), elapsed: time.Since(start)}
+				}
+			}()
 			pCtx, cancel := context.WithTimeout(hedgeCtx, r.cfg.Server.ProviderTimeout)
 			defer cancel()
 			resp, err := p.Search(pCtx, req)
-			ch <- outcome{idx: idx, name: p.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+			ch <- outcome{idx: idx, name: name, resp: resp, err: err, elapsed: time.Since(start)}
 		}()
 	}
 
@@ -931,10 +982,16 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 
 		go func(s provider.Searcher) {
 			start := time.Now()
+			name := s.Name()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- outcome{name: name, err: fmt.Errorf("provider panic: %v", recovered), elapsed: time.Since(start)}
+				}
+			}()
 			pCtx, cancel := context.WithTimeout(fuseCtx, r.cfg.Server.ProviderTimeout)
 			defer cancel()
 			resp, err := s.Search(pCtx, req)
-			ch <- outcome{name: s.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+			ch <- outcome{name: name, resp: resp, err: err, elapsed: time.Since(start)}
 		}(p)
 	}
 
@@ -1005,7 +1062,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 			}
 		}
 		if hasResults {
-			return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+			return query.FuseRRF(req.Query, good, weights, 0, time.Since(startAll)), nil
 		}
 	}
 
@@ -1023,7 +1080,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 	}
 
 	if len(good) > 0 {
-		return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+		return query.FuseRRF(req.Query, good, weights, 0, time.Since(startAll)), nil
 	}
 
 	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
@@ -1037,6 +1094,8 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 		return nil, err
 	}
 	if req.MaxChars <= 0 {
+		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
+	} else if r.cfg.Fetch.MaxCharsLimit > 0 && req.MaxChars > r.cfg.Fetch.MaxCharsLimit {
 		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
 	}
 
@@ -1109,6 +1168,9 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 					})
 					failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), blockReason))
 					continue
+				}
+				if req.MaxChars > 0 {
+					resp.Content = truncateRunes(resp.Content, req.MaxChars)
 				}
 				r.fetchStats.RecordSuccess(p.Name(), elapsed)
 				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
@@ -1590,6 +1652,30 @@ func isChineseSiteDomain(d string) bool {
 		d == "gitee.com" || strings.HasSuffix(d, ".gitee.com") ||
 		d == "aliyun.com" || strings.HasSuffix(d, ".aliyun.com") ||
 		d == "tencent.com" || strings.HasSuffix(d, ".tencent.com")
+}
+
+func isChineseGeneralProvider(name string) bool {
+	switch name {
+	case "zhihu", "zhihu_global", "yuanbao", "doubao":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Router) chainHasHealthyGlobalTechProvider(chain []provider.Searcher) bool {
+	for _, p := range chain {
+		if p == nil {
+			continue
+		}
+		switch p.Name() {
+		case "keenable", "tavily", "exa", "firecrawl":
+			if !r.searchStats.IsCircuitOpen(p.Name()) && r.hasHealthyCapacity(p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func traceHasAttemptErrors(trace *provider.RoutingTrace) bool {
@@ -2171,44 +2257,6 @@ func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) str
 	return ""
 }
 
-func stripUTMParams(resp *provider.SearchResponse) {
-	if resp == nil {
-		return
-	}
-	for i := range resp.Results {
-		resp.Results[i].URL = stripURLUTMParams(resp.Results[i].URL)
-	}
-}
-
-func stripURLUTMParams(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.RawQuery == "" {
-		return raw
-	}
-	changed := false
-	parts := strings.Split(u.RawQuery, "&")
-	kept := make([]string, 0, len(parts))
-	for _, part := range parts {
-		key := part
-		if i := strings.IndexByte(key, '='); i >= 0 {
-			key = key[:i]
-		}
-		if decoded, unescapeErr := url.QueryUnescape(key); unescapeErr == nil {
-			key = decoded
-		}
-		if strings.HasPrefix(strings.ToLower(key), "utm_") {
-			changed = true
-			continue
-		}
-		kept = append(kept, part)
-	}
-	if !changed {
-		return raw
-	}
-	u.RawQuery = strings.Join(kept, "&")
-	return u.String()
-}
-
 func applySearchContextSize(resp *provider.SearchResponse, queryText, size string) {
 	if resp == nil {
 		return
@@ -2231,6 +2279,20 @@ func applySearchContextSize(resp *provider.SearchResponse, queryText, size strin
 	for i := range resp.Results {
 		resp.Results[i].Snippet = reader.ExtractSnippet(resp.Results[i].Snippet, q, maxSnippet)
 	}
+}
+
+func truncateRunes(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range text {
+		if count == maxRunes {
+			return text[:i]
+		}
+		count++
+	}
+	return text
 }
 
 // ImageSearch executes an image search with TTL caching, singleflight coalescing,

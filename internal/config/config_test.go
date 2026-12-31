@@ -480,6 +480,30 @@ func TestSearXNGConfigEnvAndValidation(t *testing.T) {
 	}
 }
 
+func TestProxyConfigValidation(t *testing.T) {
+	for _, proxy := range []string{"auto", "direct", "system", "http://proxy.example:8080", "proxy.example:8080"} {
+		cfg := Default()
+		cfg.Network.Proxy = proxy
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("proxy %q should validate, got %v", proxy, err)
+		}
+	}
+	for _, proxy := range []string{"http://", "http://%gh&", "ftp://proxy.example:8080", "http://proxy.example/path?secret=1"} {
+		cfg := Default()
+		cfg.Network.Proxy = proxy
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "network.proxy") {
+			t.Errorf("proxy %q should fail network.proxy validation, got %v", proxy, err)
+		}
+	}
+	if err := func() error {
+		cfg := Default()
+		cfg.Network.Proxy = "http://user:supersecret@proxy.example/path?token=private"
+		return cfg.Validate()
+	}(); err == nil || strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "token=private") {
+		t.Fatalf("proxy validation leaked credentials or query: %v", err)
+	}
+}
+
 func TestHTTPNonLoopbackRequiresBearerToken(t *testing.T) {
 	for _, addr := range []string{"0.0.0.0:3430", ":3430", "[::]:3430", "192.168.1.5:3430"} {
 		cfg := Default()

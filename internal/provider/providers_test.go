@@ -213,6 +213,9 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 		case "/raw.md":
 			w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 			_, _ = w.Write([]byte("# Raw README\n\nDirect markdown content."))
+		case "/utf8-long":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(strings.Repeat("a", 1500) + "中文"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -235,6 +238,14 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	}
 	if rawResp.Title != "Raw README" || !strings.Contains(rawResp.Content, "Direct markdown content") {
 		t.Errorf("unexpected raw markdown response: %+v", rawResp)
+	}
+
+	utf8Resp, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/utf8-long"})
+	if err != nil {
+		t.Fatalf("local UTF-8 fetch failed: %v", err)
+	}
+	if !strings.HasSuffix(utf8Resp.Content, "中文") {
+		t.Fatalf("undeclared UTF-8 content was recoded: %q", utf8Resp.Content[len(utf8Resp.Content)-16:])
 	}
 }
 

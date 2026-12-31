@@ -36,7 +36,7 @@
 - `web_fetch`：Keenable `/v1/fetch` → Tavily `/extract` → Firecrawl Scrape → Jina Reader → 本地 `go-readability` + `html-to-markdown`（带 SSRF IP Pinning 与 Windows 系统代理自动识别），支持单页 `url` 分页（`offset`）及 `urls` 批量并发抓取（最多 5 个 URL，受控并发 + 部分成功容错 + 水桶字数预算分配，全量正文自动缓存供 `web_read`/`offset` 零费用续读；支持 `explain` 输出 Routing-Trace）。
 - `web_read`：中英文 CJK 分词 BM25 章节精读 + `content_id` 变更校验。
 - `web_fetch` / `web_read`：可通过 `provider=firecrawl` 使用 Firecrawl v2 Scrape，返回 JavaScript 渲染后的 Markdown（需配置 `FIRECRAWL_API_KEY`）。
-- `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额，展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
+- `providers_status`：支持 `refresh_quota: true` 现场拉取最新余额、`provider` 过滤单个 provider、`verbose: true` 输出完整 Key pool/零流量统计；默认 compact 输出省略零流量 closed 统计并折叠 >5 Key 的池（保留不健康 Key + 2 个健康样本，用 `omitted_healthy_keys` / `omitted_unhealthy_keys` 标记省略数量），展示 24h Search/Fetch P50/P90、熔断状态、缓存/合并命中数和脱敏后的 Key 健康详情。
 
 ## 构建与运行
 
