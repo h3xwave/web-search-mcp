@@ -286,3 +286,23 @@ func TestYuanbaoRateLimitMessageUses429AndTimeoutParameterStaysNonRetryable(t *t
 		t.Fatal("service outage must remain 503 rather than rate-limit 429")
 	}
 }
+
+func TestYuanbaoRateLimitMessageReturns429AndRetryAfter(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "17")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"触发限流，请稍后重试"}}`))
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"y-one", "y-two"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.StatusCode != http.StatusTooManyRequests || apiErr.RetryAfter < 17*time.Second {
+		t.Fatalf("rate-limit message policy = %#v, want 429 with Retry-After", err)
+	}
+	if calls != 2 {
+		t.Fatalf("rate-limit message should rotate to the next key, calls=%d", calls)
+	}
+}
