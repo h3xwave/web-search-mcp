@@ -274,3 +274,15 @@ func TestYuanbaoBusyMessageRotatesKeys(t *testing.T) {
 		t.Fatalf("busy message should rotate to the next key, calls=%d", calls)
 	}
 }
+
+func TestYuanbaoRateLimitMessageUses429AndTimeoutParameterStaysNonRetryable(t *testing.T) {
+	if isYuanbaoRetryableMessage("timeout must be between 1 and 30") {
+		t.Fatal("parameter validation text must not be treated as an upstream timeout")
+	}
+	if !isYuanbaoRetryableMessage("upstream timeout, please retry") || !isYuanbaoRateLimitMessage("触发限流，请稍后重试") {
+		t.Fatal("explicit transient messages were not classified")
+	}
+	if isYuanbaoRateLimitMessage("service unavailable") {
+		t.Fatal("service outage must remain 503 rather than rate-limit 429")
+	}
+}
