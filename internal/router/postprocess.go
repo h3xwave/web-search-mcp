@@ -177,6 +177,9 @@ func isKnownLocaleSegment(seg string) bool {
 	if strings.Contains(seg, "-") {
 		parts := strings.Split(seg, "-")
 		for _, sub := range parts[1:] {
+			if lang == "hi" && sub == "fi" {
+				return false
+			}
 			if len(sub) == 4 {
 				if !knownLocaleScript(sub) {
 					return false
@@ -269,7 +272,7 @@ func detectQueryLocale(text string) string {
 		}
 	}
 	switch {
-	case kana > 0:
+	case kana >= 2:
 		return "ja"
 	case hangul > 0:
 		return "ko"
@@ -425,10 +428,10 @@ func isLikelyForeignScript(text string) bool {
 			diacritic++
 		}
 	}
-	if kana >= 4 && (han == 0 || kana*3 >= han) {
+	if kana >= 4 && (han == 0 || kana >= han) {
 		return true
 	}
-	if hangul >= 4 && (han == 0 || hangul*3 >= han) {
+	if hangul >= 4 && (han == 0 || hangul >= han) {
 		return true
 	}
 	if cyrillic >= 4 && han == 0 {
