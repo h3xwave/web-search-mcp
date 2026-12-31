@@ -243,7 +243,7 @@ func TestDetectQueryLocale(t *testing.T) {
 	cases := map[string]string{
 		"how to install git":       "en",
 		"comment installer python": "fr",
-		"東京 天気":                    "zh",
+		"東京 天気":                    "ja",
 		"東京 の天気":                   "ja",
 		"北京今天天气预报":                 "zh",
 		"如何安装 macOS 教程":            "mixed",
@@ -368,7 +368,7 @@ func TestLocaleScriptHeuristicsKeepChineseBrandsAndDropJapanesePages(t *testing.
 	if isLikelyForeignScript("中文文章提到ポケモン") {
 		t.Fatal("Chinese content with a Japanese brand must not be treated as foreign")
 	}
-	if !isLikelyChineseContent("東京都の天気予報") {
+	if isLikelyChineseContent("東京都の天気予報") {
 		t.Fatal("pure Japanese Han/kana page must not be treated as Chinese")
 	}
 	if isLikelyForeignScript("中文评测：奈雪の茶 好不好喝") {
