@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -40,8 +41,22 @@ func classifyProviderResponseError(raw []byte) (responseEnvelopePolicy, bool) {
 	if status == "error" || status == "failed" || status == "failure" {
 		meaningful = true
 	}
-	if !meaningful && !isNonSuccessEnvelopeCode(code) {
+	if !meaningful && isSuccessEnvelopeCode(code) {
 		return responseEnvelopePolicy{}, false
+	}
+	if !meaningful {
+		if code == "" && message == "" {
+			return responseEnvelopePolicy{}, false
+		}
+		if code != "" {
+			if n, err := strconv.Atoi(code); err == nil && n < 400 && message == "" {
+				return responseEnvelopePolicy{}, false
+			}
+			if _, err := strconv.Atoi(code); err != nil && message == "" {
+				return responseEnvelopePolicy{}, false
+			}
+		}
+		meaningful = true
 	}
 	policy := responseEnvelopePolicy{Message: message, Scope: ErrorScopeRequest, Status: http.StatusBadRequest}
 	switch code {
@@ -56,10 +71,26 @@ func classifyProviderResponseError(raw []byte) (responseEnvelopePolicy, bool) {
 	case "429", "rate_limit", "ratelimit":
 		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusTooManyRequests
 	}
+	if n, err := strconv.Atoi(code); err == nil && n >= 500 && n <= 599 {
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, n
+	}
+	if !policy.Retryable && isTransientProviderMessage(message) {
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusBadGateway
+	}
 	if policy.Message == "" {
 		policy.Message = "upstream returned an error response"
 	}
 	return policy, true
+}
+
+func isTransientProviderMessage(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"internal error", "server error", "service unavailable", "temporarily unavailable", "gateway timeout", "upstream timeout"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNonSuccessEnvelopeCode(code string) bool {
@@ -71,6 +102,15 @@ func isNonSuccessEnvelopeCode(code string) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+func isSuccessEnvelopeCode(code string) bool {
+	switch code {
+	case "0", "200", "ok", "success", "00000":
+		return true
+	default:
+		return false
 	}
 }
 

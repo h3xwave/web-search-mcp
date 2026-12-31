@@ -77,6 +77,9 @@ func TestParseHintsNormalizesSiteHosts(t *testing.T) {
 			t.Errorf("ParseHints(%q) domains=%v, want %q", tc.raw, h.AllowedDomains, tc.want)
 		}
 	}
+	if h := ParseHints("site:example.com", time.Time{}); h.CleanQuery == "" {
+		t.Fatal("pure site query must not be reduced to an empty downstream query")
+	}
 }
 
 func TestCanonicalizeURLAndFuseRRF(t *testing.T) {

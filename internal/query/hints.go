@@ -80,7 +80,9 @@ func ParseHints(raw string, now time.Time) Hints {
 		return sub[1]
 	})
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
-	h.CleanQuery = cleaned
+	if cleaned != "" {
+		h.CleanQuery = cleaned
+	}
 	h.AllowedDomains = dedupeStrings(allowed)
 	h.BlockedDomains = dedupeStrings(blocked)
 

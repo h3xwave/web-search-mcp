@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -33,8 +34,9 @@ type LocalFetcher struct {
 }
 
 var (
-	_ Fetcher          = (*LocalFetcher)(nil)
-	_ FallbackProvider = (*LocalFetcher)(nil)
+	_             Fetcher          = (*LocalFetcher)(nil)
+	_             FallbackProvider = (*LocalFetcher)(nil)
+	htmlCharsetRe                  = regexp.MustCompile(`(?i)charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)`)
 )
 
 // NewLocalFetcher builds a local fallback fetcher.
@@ -160,6 +162,13 @@ func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
 		if isHTML && !hasHTMLCharsetDeclaration(body) && !hasUTF8OrUTF16BOM(body) {
 			return body, nil
 		}
+		if isHTML {
+			if label := htmlCharsetLabel(body); label != "" {
+				if enc, _ := charset.Lookup(label); enc != nil {
+					return decodeWithEncoding(body, enc)
+				}
+			}
+		}
 		enc, name, _ := charset.DetermineEncoding(body, contentType)
 		if enc == nil || strings.EqualFold(name, "utf-8") {
 			return body, nil
@@ -178,11 +187,19 @@ func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
 }
 
 func hasHTMLCharsetDeclaration(body []byte) bool {
-	probe := bytes.ToLower(body)
+	return htmlCharsetLabel(body) != ""
+}
+
+func htmlCharsetLabel(body []byte) string {
+	probe := body
 	if len(probe) > 4096 {
 		probe = probe[:4096]
 	}
-	return bytes.Contains(probe, []byte("charset=")) || bytes.Contains(probe, []byte("charset ="))
+	match := htmlCharsetRe.FindSubmatch(probe)
+	if len(match) != 2 {
+		return ""
+	}
+	return strings.TrimSpace(string(match[1]))
 }
 
 func decodeWithEncoding(body []byte, enc encoding.Encoding) ([]byte, error) {

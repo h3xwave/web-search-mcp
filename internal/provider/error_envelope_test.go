@@ -24,6 +24,25 @@ func TestProviderResponseBodyLooksLikeError(t *testing.T) {
 	}
 }
 
+func TestClassifyProviderResponseErrorServerCodesAndLegitimateBusinessCodes(t *testing.T) {
+	for _, tc := range []struct {
+		raw       string
+		wantError bool
+		wantRetry bool
+		wantCode  int
+	}{
+		{`{"code":500,"message":"internal error"}`, true, true, 500},
+		{`{"code":503,"message":"busy"}`, true, true, 503},
+		{`{"code":1,"results":[{"url":"https://example.com"}]}`, false, false, 0},
+		{`{"code":"E_INTERNAL","message":"internal error"}`, true, true, 502},
+	} {
+		policy, ok := classifyProviderResponseError([]byte(tc.raw))
+		if ok != tc.wantError || (ok && (policy.Retryable != tc.wantRetry || policy.Status != tc.wantCode)) {
+			t.Errorf("%s => ok=%v policy=%+v, want ok=%v retry=%v status=%d", tc.raw, ok, policy, tc.wantError, tc.wantRetry, tc.wantCode)
+		}
+	}
+}
+
 func TestClassifyProviderResponseErrorScopesRequestFailures(t *testing.T) {
 	policy, ok := classifyProviderResponseError([]byte(`{"error":"bad query"}`))
 	if !ok || policy.Scope != ErrorScopeRequest || policy.Retryable || policy.Status != 400 {
