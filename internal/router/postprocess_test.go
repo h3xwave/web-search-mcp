@@ -332,6 +332,24 @@ func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
 	if isLikelyForeignScript("中文文章提到ポケモン和설화수") {
 		t.Fatal("incidental kana/hangul must not classify a Chinese page as foreign")
 	}
+	if !isLikelyForeignScript("中 삼성전자 출시") {
+		t.Fatal("Han plus Korean text must remain foreign")
+	}
+	if !isLikelyForeignScript("Новости из 北京 сегодня") {
+		t.Fatal("Cyrillic text with a Han place name must remain foreign")
+	}
+	if !isLikelyForeignScript("日本政府の最新発表によると経済成長率は上昇") {
+		t.Fatal("kanji-dominant Japanese prose must remain foreign")
+	}
+	if isLikelyForeignScript("新品 手机 ポケモン") {
+		t.Fatal("Chinese product text with an incidental kana brand must be kept")
+	}
+	if isLikelyForeignScript("商品 価格 ポケモン") {
+		t.Fatal("Han-dominant mixed content must not classify as foreign")
+	}
+	if isLikelyForeignScript("日本政府宣布对半导体设备实施新出口管制") {
+		t.Fatal("Chinese news mentioning 日本政府 must remain Chinese")
+	}
 }
 
 func TestLocaleHeuristicsRejectAmbiguousPathsAndScripts(t *testing.T) {
