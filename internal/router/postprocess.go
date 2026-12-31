@@ -564,7 +564,7 @@ func isLikelyChineseContent(text string) bool {
 	// Reject clearly Japanese-dominant text or a short Japanese grammatical
 	// phrase. A kana-only brand without Japanese grammar is not enough to
 	// discard a Chinese result.
-	if kana*2 > han && hasJapaneseParticle(text) {
+	if kana*2 >= han && hasJapaneseParticle(text) {
 		return false
 	}
 	if kana == 1 && hasJapaneseParticle(text) && han <= 8 {
