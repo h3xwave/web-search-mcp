@@ -299,7 +299,7 @@ func TestLocaleFilterCoversMixedQueriesButNotJapanese(t *testing.T) {
 		}
 	}
 	jp := &provider.SearchResponse{Results: []provider.SearchResult{
-		{Title: "JP", URL: "https://example.com/ja/page", Snippet: "日本語のページ"},
+		{Title: "JP", URL: "https://example.com/ja/page", Snippet: "日本語のページです"},
 		{Title: "ZH", URL: "https://example.com/zh-hans/other", Snippet: "中文内容"},
 	}}
 	postprocessSearchResponse(jp, query.Hints{Language: "zh"}, "東京 天気")
