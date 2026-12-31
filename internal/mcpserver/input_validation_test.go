@@ -40,11 +40,11 @@ func TestInputValidationRejectsNaNAndCountsRunes(t *testing.T) {
 	if err := validateWebSearchInput(webSearchInput{TimeRange: "d"}, cfg); err != nil {
 		t.Fatalf("legacy time_range abbreviation rejected: %v", err)
 	}
-	if err := validateWebReadInput(webReadInput{Focus: strings.Repeat("中", 2000)}, cfg); err != nil {
+	if err := validateWebReadInput(webReadInput{URL: "https://example.com", Focus: strings.Repeat("中", 2000)}, cfg); err != nil {
 		t.Fatalf("2000-rune focus rejected: %v", err)
 	}
 	cfg.Fetch.MaxCharsLimit = 0
-	if err := validateWebReadInput(webReadInput{MaxChars: 100000}, cfg); err != nil {
+	if err := validateWebReadInput(webReadInput{URL: "https://example.com", MaxChars: 100000}, cfg); err != nil {
 		t.Fatalf("zero max_chars limit should not reject explicit value: %v", err)
 	}
 }
