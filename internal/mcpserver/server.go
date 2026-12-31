@@ -694,24 +694,29 @@ func formatSearchResponseWithBudget(resp *provider.SearchResponse, explain bool,
 
 func formatSearchResultHeader(rank int, r provider.SearchResult) string {
 	var b strings.Builder
-	title := r.Title
+	title := sanitizeUntrustedHeaderField(r.Title)
+	url := sanitizeUntrustedHeaderField(r.URL)
 	if title == "" {
-		title = r.URL
+		title = url
 	}
-	if r.URL != "" {
-		fmt.Fprintf(&b, "%d. %s — %s", rank, title, sanitizeUntrustedHeaderField(r.URL))
+	if url != "" {
+		fmt.Fprintf(&b, "%d. %s — %s", rank, title, url)
 	} else {
 		fmt.Fprintf(&b, "%d. %s", rank, title)
 	}
-	if r.PublishedAt != "" {
-		fmt.Fprintf(&b, " (%s)", r.PublishedAt)
+	if publishedAt := sanitizeUntrustedHeaderField(r.PublishedAt); publishedAt != "" {
+		fmt.Fprintf(&b, " (%s)", publishedAt)
 	}
 	if len(r.Sources) > 1 {
-		fmt.Fprintf(&b, " [%s]", strings.Join(r.Sources, "+"))
+		sources := make([]string, 0, len(r.Sources))
+		for _, source := range r.Sources {
+			sources = append(sources, sanitizeUntrustedHeaderField(source))
+		}
+		fmt.Fprintf(&b, " [%s]", strings.Join(sources, "+"))
 	}
 	b.WriteByte('\n')
-	if r.Meta != "" {
-		fmt.Fprintf(&b, "[%s]\n", r.Meta)
+	if meta := sanitizeUntrustedHeaderField(r.Meta); meta != "" {
+		fmt.Fprintf(&b, "[%s]\n", meta)
 	}
 	return b.String()
 }
