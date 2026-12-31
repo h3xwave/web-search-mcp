@@ -431,7 +431,7 @@ func TestBypassCacheDoesNotPolluteSharedCaches(t *testing.T) {
 	}
 }
 
-func TestFetchCacheSeparatesBudgetAndFreshnessWithoutSlidingTTL(t *testing.T) {
+func TestFetchCacheIgnoresPresentationBudgetAndPreservesFreshness(t *testing.T) {
 	cfg := config.Default()
 	cfg.Routing.Policy = "ordered"
 	cfg.Routing.FetchOrder = []string{"keenable"}
@@ -455,21 +455,21 @@ func TestFetchCacheSeparatesBudgetAndFreshnessWithoutSlidingTTL(t *testing.T) {
 		t.Fatalf("first fetch = %+v, err=%v", first, err)
 	}
 	second, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200})
-	if err != nil || second.Cached || calls.Load() != 2 {
-		t.Fatalf("different MaxChars must not reuse cache: %+v err=%v calls=%d", second, err, calls.Load())
+	if err != nil || !second.Cached || calls.Load() != 1 {
+		t.Fatalf("different presentation budgets should reuse the full cache: %+v err=%v calls=%d", second, err, calls.Load())
 	}
 	third, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200})
-	if err != nil || !third.Cached || calls.Load() != 2 {
-		t.Fatalf("same MaxChars should hit cache: %+v err=%v calls=%d", third, err, calls.Load())
+	if err != nil || !third.Cached || calls.Load() != 1 {
+		t.Fatalf("same presentation budget should hit cache: %+v err=%v calls=%d", third, err, calls.Load())
 	}
 	zero := 0.0
 	live, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200, MaxAgeHours: &zero})
-	if err != nil || live.Cached || calls.Load() != 3 {
+	if err != nil || live.Cached || calls.Load() != 2 {
 		t.Fatalf("max_age_hours=0 must bypass cache: %+v err=%v calls=%d", live, err, calls.Load())
 	}
 	negative := -1.0
 	indexOnly, err := r.Fetch(context.Background(), provider.FetchRequest{URL: url, MaxChars: 200, MaxAgeHours: &negative})
-	if err != nil || indexOnly.Cached || calls.Load() != 4 {
+	if err != nil || indexOnly.Cached || calls.Load() != 3 {
 		t.Fatalf("max_age_hours=-1 must bypass local content cache: %+v err=%v calls=%d", indexOnly, err, calls.Load())
 	}
 }
