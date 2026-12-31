@@ -291,8 +291,8 @@ func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
 	p.RecordFailure(1, http.StatusInternalServerError, 0, "second")
 	now = now.Add(40 * time.Second)
 	candidates, err := p.PickOrder()
-	if err != nil || len(candidates) != 1 || !candidates[0].HalfOpen {
-		t.Fatalf("expected one half-open candidate, got %+v err=%v", candidates, err)
+	if err != nil || len(candidates) != 2 || !candidates[0].HalfOpen || !candidates[1].HalfOpen {
+		t.Fatalf("expected both half-open candidates with one promoted, got %+v err=%v", candidates, err)
 	}
 	if candidates[0].Index != 0 {
 		t.Fatalf("expected oldest half-open candidate index 0, got %+v", candidates[0])
@@ -336,6 +336,16 @@ func TestRecordFailureRedactsURLQuery(t *testing.T) {
 	if !strings.Contains(lastError, "https://example.com/article") {
 		t.Fatalf("redacted URL lost its path: %q", lastError)
 	}
+	for _, raw := range []string{
+		"GET https://example.com/a?x=1,next=private",
+		"GET https://example.com/a?x=1; next=private",
+		"GET example.com/a?x=1 failed",
+	} {
+		got := sanitizeErr(raw, "")
+		if strings.Contains(got, "?x=1") {
+			t.Fatalf("URL query was not redacted from %q: %q", raw, got)
+		}
+	}
 }
 
 func TestMonthlyLimitReservesInFlightAttempts(t *testing.T) {
@@ -343,6 +353,9 @@ func TestMonthlyLimitReservesInFlightAttempts(t *testing.T) {
 	p.ConfigureMonthlyLimit(1, time.UTC)
 	if !p.ReserveAttempt(0) {
 		t.Fatal("first attempt should reserve the monthly slot")
+	}
+	if remaining := *p.Snapshot()[0].MonthlyRemaining; remaining != 0 {
+		t.Fatalf("monthly remaining should include in-flight reservation, got %d", remaining)
 	}
 	if p.ReserveAttempt(0) {
 		t.Fatal("concurrent attempt must not over-reserve the monthly slot")

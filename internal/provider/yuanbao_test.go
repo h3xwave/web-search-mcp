@@ -43,6 +43,19 @@ func TestYuanbaoSearchContract(t *testing.T) {
 	}
 }
 
+func TestYuanbaoMessageClassification(t *testing.T) {
+	for _, message := range []string{"未找到结果", "no results", "暂无结果"} {
+		if !isYuanbaoNoResultsMessage(message) {
+			t.Errorf("message %q should be treated as an empty result", message)
+		}
+	}
+	for _, message := range []string{"无权访问", "参数错误", "sensitive query"} {
+		if !isYuanbaoRequestMessage(message) {
+			t.Errorf("message %q should be treated as a request error", message)
+		}
+	}
+}
+
 func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
 	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
 	if _, err := p.Search(context.Background(), SearchRequest{}); err == nil {

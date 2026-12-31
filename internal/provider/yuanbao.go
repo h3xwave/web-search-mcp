@@ -255,8 +255,10 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		}
 		if strings.TrimSpace(parsed.Response.Msg) != "" && len(parsed.Response.Pages) == 0 && len(pages) == 0 {
 			msg := strings.TrimSpace(parsed.Response.Msg)
-			lowerMsg := strings.ToLower(msg)
-			if strings.Contains(lowerMsg, "black") || strings.Contains(lowerMsg, "sensitive") || strings.Contains(lowerMsg, "invalid") || strings.Contains(lowerMsg, "not allowed") {
+			if isYuanbaoNoResultsMessage(msg) {
+				return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: []SearchResult{}, Elapsed: time.Since(start)}, nil
+			}
+			if isYuanbaoRequestMessage(msg) {
 				return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+msg)
 			}
 			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, true, http.StatusServiceUnavailable, retryAfter, "Yuanbao response: "+msg, nil)
@@ -300,6 +302,26 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		results = results[:resultLimit]
 	}
 	return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
+}
+
+func isYuanbaoNoResultsMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"no result", "no results", "未找到", "无结果", "没有找到", "暂无结果", "未检索到"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isYuanbaoRequestMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"black", "sensitive", "invalid", "not allowed", "无权", "权限", "禁止", "不允许", "非法", "敏感", "违规", "参数错误", "请求错误"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeYuanbaoText fixes Tencent Yuanbao upstream halfwidth CJK punctuation

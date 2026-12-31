@@ -495,6 +495,13 @@ func TestProxyConfigValidation(t *testing.T) {
 			t.Errorf("proxy %q should fail network.proxy validation, got %v", proxy, err)
 		}
 	}
+	if err := func() error {
+		cfg := Default()
+		cfg.Network.Proxy = "http://user:supersecret@proxy.example/path?token=private"
+		return cfg.Validate()
+	}(); err == nil || strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "token=private") {
+		t.Fatalf("proxy validation leaked credentials or query: %v", err)
+	}
 }
 
 func TestHTTPNonLoopbackRequiresBearerToken(t *testing.T) {

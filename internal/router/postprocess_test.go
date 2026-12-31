@@ -377,6 +377,27 @@ func TestLocaleScriptHeuristicsKeepChineseBrandsAndDropJapanesePages(t *testing.
 	}
 }
 
+func TestChineseContextOverridesJapanesePlaceHints(t *testing.T) {
+	if got := detectQueryLocale("中文 东京 旅游攻略"); got != "zh" {
+		t.Fatalf("Chinese context with Japanese place name = %q, want zh", got)
+	}
+	if !shouldFilterForeignLocale("中文文章提到ポケモン", "zh") {
+		t.Fatal("Chinese queries with incidental kana should still filter foreign locales")
+	}
+}
+
+func TestLocaleScriptHeuristicsHandleJapaneseWithoutParticles(t *testing.T) {
+	if !isLikelyForeignScript("東京スカイツリー 入場料") {
+		t.Fatal("kana-dominant Japanese text without particles should be foreign")
+	}
+	if isLikelyForeignScript("中文文章提到ポケモン") {
+		t.Fatal("Chinese content with a Japanese brand should not be foreign")
+	}
+	if isLikelyChineseContent("東京都 天気予報") {
+		t.Fatal("Japanese Han-only text with Japanese hints should not be Chinese")
+	}
+}
+
 func TestLocaleFilterUsesChineseContentRatherThanHanCount(t *testing.T) {
 	results := []provider.SearchResult{
 		{Title: "JP", URL: "https://example.com/ja/page", Snippet: "東京都の天気予報"},

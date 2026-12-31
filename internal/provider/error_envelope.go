@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -17,18 +18,12 @@ func providerResponseBodyLooksLikeError(raw []byte) bool {
 	}
 	for _, key := range []string{"error", "errors", "detail"} {
 		value, ok := envelope[key]
-		if ok && len(bytes.TrimSpace(value)) > 0 && string(bytes.TrimSpace(value)) != "null" {
+		if ok && meaningfulErrorValue(value) {
 			return true
 		}
 	}
-	var code string
-	if value, ok := envelope["code"]; ok {
-		_ = json.Unmarshal(value, &code)
-	}
-	var message string
-	if value, ok := envelope["message"]; ok {
-		_ = json.Unmarshal(value, &message)
-	}
+	code := normalizedJSONValue(envelope["code"])
+	message := strings.TrimSpace(normalizedJSONValue(envelope["message"]))
 	var status string
 	if value, ok := envelope["status"]; ok {
 		_ = json.Unmarshal(value, &status)
@@ -45,5 +40,56 @@ func providerResponseBodyLooksLikeError(raw []byte) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+func meaningfulErrorValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return true
+	}
+	switch typed := value.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(typed) != ""
+	case bool:
+		return typed
+	case json.Number:
+		return typed.String() != "0"
+	case []any:
+		return len(typed) > 0
+	case map[string]any:
+		return len(typed) > 0
+	default:
+		return true
+	}
+}
+
+func normalizedJSONValue(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return ""
+	}
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case json.Number:
+		return typed.String()
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(typed)
 	}
 }

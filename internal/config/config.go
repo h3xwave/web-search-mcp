@@ -998,12 +998,31 @@ func validateProxyMode(raw string) error {
 	}
 	u, err := url.Parse(target)
 	if err != nil || u.Host == "" || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("invalid network.proxy %q (want auto, direct, or http(s) proxy URL)", raw)
+		return fmt.Errorf("invalid network.proxy %q (want auto, direct, or http(s) proxy URL)", redactProxyMode(raw))
 	}
 	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("invalid network.proxy %q (proxy URL must not include path, query, or fragment)", raw)
+		return fmt.Errorf("invalid network.proxy %q (proxy URL must not include path, query, or fragment)", redactProxyMode(raw))
 	}
 	return nil
+}
+
+func redactProxyMode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	target := trimmed
+	if !strings.Contains(target, "://") {
+		target = "http://" + target
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return "<redacted>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	if !strings.Contains(trimmed, "://") {
+		return strings.TrimPrefix(u.String(), "http://")
+	}
+	return u.String()
 }
 
 // SplitKeys splits comma/newline/semicolon-separated API keys and trims whitespace.

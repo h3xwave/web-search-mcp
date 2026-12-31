@@ -578,6 +578,9 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 						// The decision was generated and counted, but none of its
 						// mutations are applicable to the remaining providers.
 						// Restore the full pre-decision state and keep telemetry honest.
+						if decTrace != nil {
+							decTrace.Fallback = "decision_incompatible"
+						}
 						r.decisionRouter.MarkDecisionDiscarded(decTrace != nil && decTrace.UsedFallbackModel && !decTrace.Cached)
 						chain = preDecisionChain
 						effectiveReq = preDecisionReq

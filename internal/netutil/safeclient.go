@@ -56,7 +56,7 @@ func ProxyFunc(mode string) func(*http.Request) (*url.URL, error) {
 		parsed, err := url.Parse(raw)
 		if err != nil {
 			return func(*http.Request) (*url.URL, error) {
-				return nil, fmt.Errorf("invalid proxy URL: %w", err)
+				return nil, errors.New("invalid proxy URL")
 			}
 		}
 		return func(req *http.Request) (*url.URL, error) {

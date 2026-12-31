@@ -363,9 +363,23 @@ func runKeyedPool[T any](
 	for _, cand := range candidates {
 		processed++
 		if !pool.ReserveAttempt(cand.Index) {
+			if cand.HalfOpen {
+				pool.CancelAttempt(cand.Index)
+			}
 			continue
 		}
-		resp, elapsed, err := fn(cand)
+		var resp T
+		var elapsed time.Duration
+		var err error
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					pool.CancelAttempt(cand.Index)
+					panic(recovered)
+				}
+			}()
+			resp, elapsed, err = fn(cand)
+		}()
 		if err == nil {
 			pool.RecordSuccess(cand.Index, elapsed)
 			return resp, nil

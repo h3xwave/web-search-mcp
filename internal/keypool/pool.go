@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/netutil"
 	"github.com/h3xwave/web-search-mcp/internal/state"
 )
+
+var embeddedURLRe = regexp.MustCompile(`(?i)(?:https?://|www\.)[^\s,;()<>]+|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/[^\s,;()<>]*)?`)
 
 const (
 	StrategySmart      = "smart"
@@ -369,25 +372,6 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 			score:    p.scoreSlotLocked(s, false, now),
 		})
 	}
-	oldestHalfOpen := -1
-	for i, candidate := range available {
-		if !candidate.halfOpen {
-			continue
-		}
-		if oldestHalfOpen < 0 || p.slots[candidate.idx].coolingUntil.Before(p.slots[available[oldestHalfOpen].idx].coolingUntil) {
-			oldestHalfOpen = i
-		}
-	}
-	if oldestHalfOpen >= 0 {
-		filtered := make([]scoredSlot, 0, len(available))
-		for i, candidate := range available {
-			if !candidate.halfOpen || i == oldestHalfOpen {
-				filtered = append(filtered, candidate)
-			}
-		}
-		available = filtered
-	}
-
 	// Promote at most one stale half-open key per request. Other stale probes
 	// remain behind healthy keys so a pool with many dead keys cannot create a
 	// serial failure storm before reaching a healthy key.
@@ -688,7 +672,7 @@ func (p *Pool) Snapshot() []KeyStatus {
 		}
 		if p.monthlyLimit > 0 {
 			st.MonthlyLimit = p.monthlyLimit
-			rem := p.monthlyLimit - s.localCallsMonth
+			rem := p.monthlyLimit - s.localCallsMonth - s.monthInFlight
 			if rem < 0 {
 				rem = 0
 			}
@@ -983,13 +967,10 @@ func sanitizeErr(reason, key string) string {
 	if key != "" {
 		r = strings.ReplaceAll(r, key, "***")
 	}
-	for _, part := range strings.FieldsFunc(r, func(r rune) bool {
-		return r == ' ' || r == '\n' || r == '\t' || r == ';' || r == ',' || r == '(' || r == ')'
-	}) {
-		if strings.Contains(part, "://") {
-			r = strings.ReplaceAll(r, part, netutil.RedactURL(part))
-		}
-	}
+	r = embeddedURLRe.ReplaceAllStringFunc(r, func(token string) string {
+		core := strings.TrimRight(token, ".,:!?]}\"'")
+		return netutil.RedactURL(core) + token[len(core):]
+	})
 	if len(r) > 200 {
 		r = r[:200] + "..."
 	}

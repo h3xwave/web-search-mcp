@@ -149,15 +149,35 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 }
 
 func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
+	mediaType, params, _ := mime.ParseMediaType(contentType)
+	declaredCharset := strings.TrimSpace(params["charset"]) != ""
+	isHTML := mediaType == "" || strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml")
+	if !declaredCharset && !isHTML && !hasUTF8OrUTF16BOM(body) {
+		return body, nil
+	}
+	if !declaredCharset {
+		_, _, certain := charset.DetermineEncoding(body, contentType)
+		if !certain {
+			return body, nil
+		}
+	}
 	reader, err := charset.NewReader(bytes.NewReader(body), contentType)
 	if err != nil {
-		return body, nil
+		if !declaredCharset {
+			return body, nil
+		}
+		return nil, err
 	}
 	decoded, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
 	}
 	return decoded, nil
+}
+
+func hasUTF8OrUTF16BOM(body []byte) bool {
+	return len(body) >= 2 && ((body[0] == 0xff && body[1] == 0xfe) || (body[0] == 0xfe && body[1] == 0xff)) ||
+		len(body) >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
 }
 
 func isPlainTextMedia(mt string) bool {
