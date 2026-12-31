@@ -150,14 +150,6 @@ func TestGrokChatSearchDomainFiltersAndSummaryFallback(t *testing.T) {
 }
 
 func TestGrokBlockedDomainsDisableSummaryFallback(t *testing.T) {
-	g := NewGrok(config.GrokConfig{
-		Enabled:  true,
-		Protocol: "chat",
-		BaseURL:  "http://127.0.0.1:1",
-		Model:    "grok-4",
-		APIKeys:  []string{"test"},
-	}, http.DefaultClient, time.Hour)
-
 	answer := "The blocked answer cites https://spam.example/post but no allowed source."
 	results := buildGrokSearchResults(
 		SearchRequest{Query: "blocked", BlockedDomains: []string{"spam.example"}},
