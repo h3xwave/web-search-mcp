@@ -261,6 +261,13 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			if isYuanbaoRequestMessage(msg) {
 				return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+msg)
 			}
+			if isYuanbaoRetryableMessage(msg) {
+				status := http.StatusServiceUnavailable
+				if isYuanbaoRateLimitMessage(msg) {
+					status = http.StatusTooManyRequests
+				}
+				return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, true, status, retryAfter, "Yuanbao response: "+msg, nil)
+			}
 			// An unrecognised human-readable message has no stable retry semantics.
 			// Do not cool the current API key or rotate to another key based only on
 			// an opaque Msg; keep the response as a non-retryable provider error.
@@ -321,6 +328,31 @@ func isYuanbaoRequestMessage(message string) bool {
 	lower := strings.ToLower(strings.TrimSpace(message))
 	for _, marker := range []string{"black", "sensitive", "invalid", "not allowed", "无权", "权限", "禁止", "不允许", "非法", "敏感", "违规", "参数错误", "请求错误"} {
 		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isYuanbaoRetryableMessage(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{
+		"服务繁忙", "系统繁忙", "稍后再试", "稍后重试", "限流",
+		"too many requests", "rate limit", "temporarily unavailable",
+		"service unavailable", "internal server error", "request timeout",
+		"gateway timeout", "upstream timeout", "timed out", "超时，请", "超时重试",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isYuanbaoRateLimitMessage(message string) bool {
+	message = strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"限流", "too many requests", "rate limit"} {
+		if strings.Contains(message, marker) {
 			return true
 		}
 	}
