@@ -225,6 +225,9 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 			prefix = append(prefix, []byte{0xc4, 0xe3, 0xba, 0xc3}...)
 			prefix = append(prefix, []byte("</p></article>")...)
 			_, _ = w.Write(prefix)
+		case "/utf8-html-late":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(strings.Repeat(" ", 1200) + "<script>charset=gbk</script><article><p>中文页面</p></article>"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -266,6 +269,10 @@ func TestLocalFetcherHTMLAndPlainText(t *testing.T) {
 	lateResp, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/gbk-meta-tab-late"})
 	if err != nil || !strings.Contains(lateResp.Content, "你好") {
 		t.Fatalf("late/tab meta charset GBK was not decoded: err=%v content=%q", err, lateResp.Content)
+	}
+	utf8HTML, err := lf.Fetch(context.Background(), FetchRequest{URL: srv.URL + "/utf8-html-late"})
+	if err != nil || !strings.Contains(utf8HTML.Content, "中文页面") {
+		t.Fatalf("late undeclared UTF-8 HTML was recoded: err=%v content=%q", err, utf8HTML.Content)
 	}
 }
 

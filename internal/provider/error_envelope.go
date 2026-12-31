@@ -48,15 +48,22 @@ func classifyProviderResponseError(raw []byte) (responseEnvelopePolicy, bool) {
 		if code == "" && message == "" {
 			return responseEnvelopePolicy{}, false
 		}
-		if code != "" {
-			if n, err := strconv.Atoi(code); err == nil && n < 400 && message == "" {
+		if code == "" {
+			if isTransientProviderMessage(message) {
+				meaningful = true
+			} else {
 				return responseEnvelopePolicy{}, false
 			}
-			if _, err := strconv.Atoi(code); err != nil && message == "" {
+		} else if n, err := strconv.Atoi(code); err == nil {
+			if n < 400 {
 				return responseEnvelopePolicy{}, false
 			}
+			meaningful = true
+		} else if message == "" {
+			return responseEnvelopePolicy{}, false
+		} else {
+			meaningful = true
 		}
-		meaningful = true
 	}
 	policy := responseEnvelopePolicy{Message: message, Scope: ErrorScopeRequest, Status: http.StatusBadRequest}
 	switch code {
@@ -69,6 +76,8 @@ func classifyProviderResponseError(raw []byte) (responseEnvelopePolicy, bool) {
 	case "408":
 		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusRequestTimeout
 	case "429", "rate_limit", "ratelimit":
+		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusTooManyRequests
+	case "432", "433", "434", "quota_exceeded", "quota_exhausted":
 		policy.Scope, policy.Retryable, policy.Status = ErrorScopeProvider, true, http.StatusTooManyRequests
 	}
 	if n, err := strconv.Atoi(code); err == nil && n >= 500 && n <= 599 {
@@ -91,18 +100,6 @@ func isTransientProviderMessage(message string) bool {
 		}
 	}
 	return false
-}
-
-func isNonSuccessEnvelopeCode(code string) bool {
-	if code == "" {
-		return false
-	}
-	switch code {
-	case "0", "200", "ok", "success", "00000":
-		return false
-	default:
-		return true
-	}
 }
 
 func isSuccessEnvelopeCode(code string) bool {

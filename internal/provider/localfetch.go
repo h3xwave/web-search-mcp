@@ -36,7 +36,8 @@ type LocalFetcher struct {
 var (
 	_             Fetcher          = (*LocalFetcher)(nil)
 	_             FallbackProvider = (*LocalFetcher)(nil)
-	htmlCharsetRe                  = regexp.MustCompile(`(?i)charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)`)
+	htmlMetaRe                     = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	htmlCharsetRe                  = regexp.MustCompile(`(?i)charset[ \t]*=[ \t]*[\"']?[ \t]*([a-zA-Z0-9._-]+)`)
 )
 
 // NewLocalFetcher builds a local fallback fetcher.
@@ -164,13 +165,16 @@ func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
 		}
 		if isHTML {
 			if label := htmlCharsetLabel(body); label != "" {
+				if strings.EqualFold(label, "utf-8") || strings.EqualFold(label, "utf8") {
+					return body, nil
+				}
 				if enc, _ := charset.Lookup(label); enc != nil {
 					return decodeWithEncoding(body, enc)
 				}
 			}
 		}
-		enc, name, _ := charset.DetermineEncoding(body, contentType)
-		if enc == nil || strings.EqualFold(name, "utf-8") {
+		enc, name, certain := charset.DetermineEncoding(body, contentType)
+		if enc == nil || !certain || strings.EqualFold(name, "utf-8") {
 			return body, nil
 		}
 		return decodeWithEncoding(body, enc)
@@ -195,11 +199,13 @@ func htmlCharsetLabel(body []byte) string {
 	if len(probe) > 4096 {
 		probe = probe[:4096]
 	}
-	match := htmlCharsetRe.FindSubmatch(probe)
-	if len(match) != 2 {
-		return ""
+	for _, tag := range htmlMetaRe.FindAll(probe, -1) {
+		match := htmlCharsetRe.FindSubmatch(tag)
+		if len(match) == 2 {
+			return strings.TrimSpace(string(match[1]))
+		}
 	}
-	return strings.TrimSpace(string(match[1]))
+	return ""
 }
 
 func decodeWithEncoding(body []byte, enc encoding.Encoding) ([]byte, error) {

@@ -909,11 +909,6 @@ func BaseCooldownForStatus(statusCode int, retryAfter time.Duration) (cooldown t
 		return 60 * time.Minute, true
 	case statusCode == http.StatusRequestTimeout: // 408
 		return 30 * time.Second, true
-	case statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusConflict ||
-		statusCode == http.StatusRequestEntityTooLarge || statusCode == http.StatusRequestURITooLong ||
-		statusCode == http.StatusTooEarly || statusCode == http.StatusPreconditionRequired ||
-		statusCode == http.StatusRequestHeaderFieldsTooLarge:
-		return 30 * time.Second, true
 	case statusCode == 434 || statusCode >= 500 || statusCode == 0: // Flex capacity / 5xx / transport error
 		return 30 * time.Second, true
 	default:
