@@ -523,7 +523,7 @@ func ExtractSnippet(text, query string, maxRunes int) string {
 				matchedTerms++
 			}
 		}
-		if matchedTerms > 0 && len(coverageTerms) > 1 {
+		if score > 0 && len(coverageTerms) > 1 {
 			// Reward passages covering more distinct query terms over fluff repeating one generic word.
 			coverage := float64(matchedTerms) / float64(len(coverageTerms))
 			score *= 0.55 + 0.45*coverage
