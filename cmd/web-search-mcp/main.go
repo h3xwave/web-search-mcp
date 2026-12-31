@@ -85,8 +85,10 @@ func run() error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
-
 	r := router.New(cfg)
+	if *checkOnly {
+		r.SetStateReadOnly()
+	}
 	defer func() {
 		if err := r.Close(); err != nil {
 			log.Printf("close router: %v", err)

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -699,6 +700,7 @@ func normalize(cfg *Config, configDir string) {
 	if cfg.Server.Transport == "" {
 		cfg.Server.Transport = "stdio"
 	}
+	cfg.Server.Path = strings.TrimSpace(cfg.Server.Path)
 	if cfg.Server.Path == "" {
 		cfg.Server.Path = "/mcp"
 	}
@@ -924,6 +926,13 @@ func normalize(cfg *Config, configDir string) {
 // Validate verifies enum fields and basic invariants.
 func (c *Config) Validate() error {
 	var errs []error
+	rawPath := c.Server.Path
+	path := strings.TrimSpace(rawPath)
+	trimmedPath := strings.Trim(path, "/")
+	invalidPathChar := strings.IndexFunc(rawPath, func(r rune) bool { return unicode.IsSpace(r) || r < 0x20 || r == 0x7f }) >= 0
+	if rawPath != path || path == "" || !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#{}") || invalidPathChar || strings.EqualFold(trimmedPath, "healthz") {
+		errs = append(errs, fmt.Errorf("invalid server.path %q (must be an HTTP path other than /healthz)", c.Server.Path))
+	}
 	if err := validateProxyMode(c.Network.Proxy); err != nil {
 		errs = append(errs, err)
 	}

@@ -30,9 +30,10 @@ import (
 // singleflight request coalescing, TTL caches, 24h rolling telemetry, live quota sync,
 // and atomic non-secret state persistence.
 type Router struct {
-	cfg      *config.Config
-	registry *provider.Registry
-	store    *state.Store
+	cfg           *config.Config
+	registry      *provider.Registry
+	store         *state.Store
+	stateReadOnly atomic.Bool
 
 	searchCoordinator *SearchCoordinator
 	fetchCoordinator  *FetchCoordinator
@@ -75,6 +76,10 @@ type Router struct {
 	flightMu     sync.Mutex
 	searchFlight map[string]*flightRef
 	fetchFlight  map[string]*flightRef
+}
+
+func (r *Router) SetStateReadOnly() {
+	r.stateReadOnly.Store(true)
 }
 
 type flightRef struct {
@@ -249,7 +254,7 @@ func (r *Router) RefreshQuotas(ctx context.Context) map[string]string {
 
 // FlushState writes the current non-secret key pools and rolling stats to disk.
 func (r *Router) FlushState() error {
-	if r.store == nil || r.store.Path() == "" {
+	if r.stateReadOnly.Load() || r.store == nil || r.store.Path() == "" {
 		return nil
 	}
 	f := &state.File{
@@ -288,7 +293,7 @@ func (r *Router) loadState() {
 }
 
 func (r *Router) scheduleSave() {
-	if r.store == nil || r.store.Path() == "" {
+	if r.stateReadOnly.Load() || r.store == nil || r.store.Path() == "" {
 		return
 	}
 	r.saveMu.Lock()
