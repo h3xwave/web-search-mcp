@@ -10,56 +10,76 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/provider"
 )
 
-func TestSearchHedgedSingleProviderZeroHitOrErrorDoesNotPanic(t *testing.T) {
-	tests := []struct {
-		name   string
-		search func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error)
-	}{
-		{
-			name: "zero_hits",
-			search: func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
-				return &provider.SearchResponse{Provider: "keenable", Query: req.Query}, nil
-			},
-		},
-		{
-			name: "error",
-			search: func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
-				return nil, errors.New("provider unavailable")
-			},
-		},
+func TestSearchHedgedSingleProviderEntryShortcut(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	cfg.Routing.Policy = "ordered"
+	cfg.Routing.SearchStrategy = "hedged"
+	cfg.Routing.SearchCacheTTL = 0
+	cfg.Routing.SearchOrder = []string{"keenable"}
+	cfg.Routing.HedgeDelay = time.Millisecond
+
+	providerFn := func(name string, fn func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error)) *stubProvider {
+		return &stubProvider{name: name, configured: true, searchFn: fn}
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := config.Default()
-			cfg.Server.StateFile = ""
-			cfg.Routing.Policy = "ordered"
-			cfg.Routing.SearchStrategy = "hedged"
-			cfg.Routing.SearchCacheTTL = 0
-			cfg.Routing.SearchOrder = []string{"keenable"}
-			cfg.Routing.HedgeDelay = time.Millisecond
+	t.Run("empty_chain", func(t *testing.T) {
+		r := NewWithProviders(cfg, nil, nil)
+		trace := &provider.RoutingTrace{}
+		resp, err := r.searchHedged(context.Background(), provider.SearchRequest{Query: "single"}, nil, trace)
+		if err == nil || resp != nil {
+			t.Fatalf("empty chain should fail without panic: resp=%+v err=%v", resp, err)
+		}
+		if trace.HedgeDelayMs != 0 {
+			t.Fatalf("single-provider shortcut polluted trace HedgeDelayMs: %d", trace.HedgeDelayMs)
+		}
+	})
 
-			stub := &stubProvider{
-				name:       "keenable",
-				configured: true,
-				searchFn:   test.search,
-			}
-			r := NewWithProviders(cfg, []provider.Searcher{stub}, nil)
+	t.Run("zero_hits", func(t *testing.T) {
+		stub := providerFn("keenable", func(_ context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			return &provider.SearchResponse{Provider: "keenable", Query: req.Query}, nil
+		})
+		r := NewWithProviders(cfg, []provider.Searcher{stub}, nil)
+		trace := &provider.RoutingTrace{}
+		resp, err := r.searchHedged(context.Background(), provider.SearchRequest{Query: "single"}, []provider.Searcher{stub}, trace)
+		if err != nil || resp == nil || len(resp.Results) != 0 {
+			t.Fatalf("zero-hit single provider search = %+v, err=%v", resp, err)
+		}
+		if trace.HedgeDelayMs != 0 {
+			t.Fatalf("single-provider shortcut polluted trace HedgeDelayMs: %d", trace.HedgeDelayMs)
+		}
+	})
 
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
+	t.Run("error", func(t *testing.T) {
+		stub := providerFn("keenable", func(context.Context, provider.SearchRequest) (*provider.SearchResponse, error) {
+			return nil, errors.New("provider unavailable")
+		})
+		r := NewWithProviders(cfg, []provider.Searcher{stub}, nil)
+		resp, err := r.searchHedged(context.Background(), provider.SearchRequest{Query: "single"}, []provider.Searcher{stub}, &provider.RoutingTrace{})
+		if err == nil || resp != nil {
+			t.Fatalf("expected provider error, got resp=%+v err=%v", resp, err)
+		}
+	})
 
-			resp, err := r.Search(ctx, provider.SearchRequest{
-				Query:    "single",
-				Strategy: "hedged",
-			})
-			if test.name == "zero_hits" {
-				if err != nil || resp == nil || len(resp.Results) != 0 {
-					t.Fatalf("zero-hit search = %+v, err=%v", resp, err)
-				}
-			} else if err == nil {
-				t.Fatalf("expected provider error, got response %+v", resp)
+	t.Run("slow_single_provider", func(t *testing.T) {
+		stub := providerFn("keenable", func(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
+			select {
+			case <-time.After(20 * time.Millisecond):
+				return &provider.SearchResponse{Provider: "keenable", Query: req.Query, Results: []provider.SearchResult{{Title: "slow", URL: "https://example.com/slow"}}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		})
-	}
+		r := NewWithProviders(cfg, []provider.Searcher{stub}, nil)
+		trace := &provider.RoutingTrace{}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		resp, err := r.searchHedged(ctx, provider.SearchRequest{Query: "single"}, []provider.Searcher{stub}, trace)
+		if err != nil || resp == nil || len(resp.Results) != 1 || resp.Results[0].Title != "slow" {
+			t.Fatalf("slow single provider search = %+v, err=%v", resp, err)
+		}
+		if trace.HedgeDelayMs != 0 {
+			t.Fatalf("single-provider shortcut polluted trace HedgeDelayMs: %d", trace.HedgeDelayMs)
+		}
+	})
 }
