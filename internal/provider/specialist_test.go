@@ -261,7 +261,6 @@ func TestJinaFetchRejectsHTTP200TargetErrorWarningWithoutCoolingKeys(t *testing.
 	}
 }
 
-
 func TestSpecialistGETRateLimitIsProviderRetryable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "7")
