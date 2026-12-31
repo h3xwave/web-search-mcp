@@ -2223,6 +2223,9 @@ func isAuthOrChallengePath(rawURL string) bool {
 // interstitials so web_fetch fails over to another extractor instead of caching garbage.
 var (
 	xTwitterWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])`)
+	// Match x.com/twitter.com as complete host labels, including optional subdomains,
+	// while rejecting substrings such as x.computer and notwitter.com.
+	xTwitterDomainRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\\.)*(?:x\\.com|twitter\\.com)(?:$|[^a-z0-9_.-])`)
 	fetchTargetWarningRe = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*`)
 )
 
@@ -2279,7 +2282,10 @@ func isExplicitXTwitterQuery(req provider.SearchRequest) bool {
 	if q == "" {
 		return false
 	}
-	for _, kw := range []string{"twitter.com", "x.com", "推特", "推文", "发推", "x平台"} {
+	if xTwitterDomainRe.MatchString(q) {
+		return true
+	}
+	for _, kw := range []string{"推特", "推文", "发推", "x平台"} {
 		if strings.Contains(q, kw) {
 			return true
 		}
