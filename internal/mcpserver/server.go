@@ -458,7 +458,7 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	}
 	b.WriteString(fenceUntrustedPageContent(body.String()))
 	if !res.ReturnedAll {
-		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, resp.Provider, res.ContentID)
+		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", sanitizeUntrustedHeaderField(resp.URL), resp.Provider, res.ContentID)
 	}
 	return textResult(b.String()), nil, nil
 }
