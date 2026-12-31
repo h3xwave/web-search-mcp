@@ -410,8 +410,8 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	case StrategyOrdered:
 		sort.SliceStable(available, func(i, j int) bool {
-			if available[i].staleHalfOpen != available[j].staleHalfOpen {
-				return available[i].staleHalfOpen
+			if available[i].staleProbe != available[j].staleProbe {
+				return available[i].staleProbe
 			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
@@ -421,8 +421,8 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	case StrategyLeastUsed:
 		sort.SliceStable(available, func(i, j int) bool {
-			if available[i].staleHalfOpen != available[j].staleHalfOpen {
-				return available[i].staleHalfOpen
+			if available[i].staleProbe != available[j].staleProbe {
+				return available[i].staleProbe
 			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
@@ -440,8 +440,8 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	default: // StrategySmart
 		sort.SliceStable(available, func(i, j int) bool {
-			if available[i].staleHalfOpen != available[j].staleHalfOpen {
-				return available[i].staleHalfOpen
+			if available[i].staleProbe != available[j].staleProbe {
+				return available[i].staleProbe
 			}
 			if math.Abs(available[i].score-available[j].score) > 1e-6 {
 				return available[i].score > available[j].score
