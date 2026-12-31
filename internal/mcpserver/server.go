@@ -935,8 +935,9 @@ func formatBatchFetchResponse(items []provider.BatchFetchItem, totalBudget int, 
 }
 
 func batchContinuationHint(item provider.BatchFetchItem, offset int) string {
-	fetchArgs := []string{fmt.Sprintf("url=%q", item.URL)}
-	readArgs := []string{fmt.Sprintf("url=%q", item.URL)}
+	safeURL := sanitizeUntrustedHeaderField(item.URL)
+	fetchArgs := []string{fmt.Sprintf("url=%q", safeURL)}
+	readArgs := []string{fmt.Sprintf("url=%q", safeURL)}
 	if item.Provider != "" {
 		fetchArgs = append(fetchArgs, fmt.Sprintf("provider=%q", item.Provider))
 		readArgs = append(readArgs, fmt.Sprintf("provider=%q", item.Provider))
