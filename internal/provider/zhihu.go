@@ -354,7 +354,7 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 			if r.isZhihu {
 				if z.scope == zhihuScopeSite {
 					if r.voteUp > 0 {
-						base += 0.08 * math.Log1p(float64(r.voteUp))
+						base += 0.12 * math.Log1p(float64(r.voteUp))
 					}
 					if r.commentCount > 0 {
 						base += 0.03 * math.Log1p(float64(r.commentCount))
@@ -415,6 +415,9 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 		"戳图加购",
 		"领券下单",
 		"团购价",
+		"0.00001%",
+		"0.000001%",
+		"颗芯片",
 	} {
 		if strings.Contains(combined, cue) {
 			return true

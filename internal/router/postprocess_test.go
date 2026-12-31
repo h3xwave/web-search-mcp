@@ -92,6 +92,46 @@ func TestPostprocessSearchResponseCleansTagsDedupesAndCapsMatrixSpam(t *testing.
 	}
 }
 
+func TestPostprocessCleansBoilerplateLabelsAndProductNoise(t *testing.T) {
+	resp := &provider.SearchResponse{Results: []provider.SearchResult{
+		{Title: "央视网", URL: "https://big5.cctv.com/health/a", Snippet: "半夜頻繁自然醒14個原因\n###### 原標題: 睡眠原因\n聯系電話:010-123\nAI生成图"},
+		{Title: "润唇膏女排行榜", URL: "https://www.jd.com/phb/1", Snippet: "Dior 004 润唇膏排行榜\n¥ 已有200000人评论"},
+		{Title: "润唇油女排行榜", URL: "https://www.jd.com/phb/2", Snippet: "Dior 999 口红排行榜"},
+		{Title: "医生问答", URL: "https://www.bohe.cn/ask/1", Snippet: "失眠怎么办"},
+	}}
+	postprocessSearchResponse(resp, query.Hints{Language: "zh"}, "润唇膏 女 推荐")
+	if len(resp.Results) != 3 {
+		t.Fatalf("unexpected result count: %+v", resp.Results)
+	}
+	if strings.Contains(resp.Results[0].Snippet, "聯系電話") || strings.Contains(resp.Results[0].Snippet, "AI生成图") || strings.Contains(resp.Results[0].Snippet, "######") {
+		t.Fatalf("boilerplate cleanup failed: %q", resp.Results[0].Snippet)
+	}
+	for _, item := range resp.Results {
+		if strings.Contains(item.URL, "/phb/2") {
+			t.Fatalf("obvious product mismatch survived: %+v", item)
+		}
+		if strings.Contains(item.URL, "/phb/1") && !strings.Contains(item.Meta, "电商排行榜页") {
+			t.Fatalf("missing JD source label: %q", item.Meta)
+		}
+		if strings.Contains(item.URL, "bohe.cn") && !strings.Contains(item.Meta, "医疗问答") {
+			t.Fatalf("missing medical source label: %q", item.Meta)
+		}
+	}
+}
+
+func TestPostprocessCollapsesTraditionalMirrorAndDoctorReposts(t *testing.T) {
+	resp := &provider.SearchResponse{Results: []provider.SearchResult{
+		{Title: "半夜老醒14个原因", URL: "https://cctv.com/a", Snippet: "半夜老醒的常见原因包括压力、环境和睡眠习惯，建议规律作息并减少咖啡因摄入。"},
+		{Title: "半夜老醒14個原因", URL: "https://big5.cctv.com/a", Snippet: "半夜老醒的常見原因包括壓力、環境和睡眠習慣，建議規律作息並減少咖啡因攝入。"},
+		{Title: "医生回答1", URL: "https://bohe.cn/a/1", Meta: "作者：邵自强 · 医生问答", Snippet: "### 1、睡眠环境\n保持安静，限制卧床时间，必要时遵医嘱使用右佐匹克隆。"},
+		{Title: "医生回答2", URL: "https://bohe.cn/a/2", Meta: "作者：邵自强 · 医生问答", Snippet: "### 1、睡眠环境\n保持安静，限制卧床时间，必要时遵医嘱使用右佐匹克隆。"},
+	}}
+	postprocessSearchResponse(resp, query.Hints{Language: "zh"}, "半夜醒怎么办")
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected mirror and same-doctor duplicates removed, got %+v", resp.Results)
+	}
+}
+
 func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *testing.T) {
 	decSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
