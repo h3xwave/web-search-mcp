@@ -431,6 +431,8 @@ func (r *Router) FetchBatch(ctx context.Context, reqs []provider.FetchRequest) (
 
 func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest) (*provider.SearchResponse, error) {
 	req.Query = strings.TrimSpace(req.Query)
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	req.Strategy = strings.ToLower(strings.TrimSpace(req.Strategy))
 	req.ContextSize = strings.ToLower(strings.TrimSpace(req.ContextSize))
 	if req.ContextSize != "" && req.ContextSize != "low" && req.ContextSize != "medium" && req.ContextSize != "high" {
 		return nil, fmt.Errorf("invalid search_context_size %q (want low, medium, or high)", req.ContextSize)
@@ -644,8 +646,8 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
-		applySearchContextSize(resp, effectiveReq.Query, req.ContextSize)
-		postprocessSearchResponse(resp, effectiveHints, effectiveReq.Query)
+		applySearchContextSize(resp, req.Query, req.ContextSize)
+		postprocessSearchResponse(resp, effectiveHints, req.Query)
 		if req.Count > 0 && len(resp.Results) > req.Count {
 			resp.Results = resp.Results[:req.Count]
 		}
@@ -840,10 +842,16 @@ func (r *Router) searchHedged(ctx context.Context, req provider.SearchRequest, c
 	launch := func(idx int, p provider.Searcher) {
 		go func() {
 			start := time.Now()
+			name := p.Name()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- outcome{idx: idx, name: name, err: fmt.Errorf("provider panic: %v", recovered), elapsed: time.Since(start)}
+				}
+			}()
 			pCtx, cancel := context.WithTimeout(hedgeCtx, r.cfg.Server.ProviderTimeout)
 			defer cancel()
 			resp, err := p.Search(pCtx, req)
-			ch <- outcome{idx: idx, name: p.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+			ch <- outcome{idx: idx, name: name, resp: resp, err: err, elapsed: time.Since(start)}
 		}()
 	}
 
@@ -968,10 +976,16 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 
 		go func(s provider.Searcher) {
 			start := time.Now()
+			name := s.Name()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ch <- outcome{name: name, err: fmt.Errorf("provider panic: %v", recovered), elapsed: time.Since(start)}
+				}
+			}()
 			pCtx, cancel := context.WithTimeout(fuseCtx, r.cfg.Server.ProviderTimeout)
 			defer cancel()
 			resp, err := s.Search(pCtx, req)
-			ch <- outcome{name: s.Name(), resp: resp, err: err, elapsed: time.Since(start)}
+			ch <- outcome{name: name, resp: resp, err: err, elapsed: time.Since(start)}
 		}(p)
 	}
 
@@ -1075,6 +1089,8 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 	}
 	if req.MaxChars <= 0 {
 		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
+	} else if r.cfg.Fetch.MaxCharsLimit > 0 && req.MaxChars > r.cfg.Fetch.MaxCharsLimit {
+		req.MaxChars = r.cfg.Fetch.MaxCharsLimit
 	}
 
 	bypassCache := req.MaxAgeHours != nil && *req.MaxAgeHours <= 0
@@ -1146,6 +1162,9 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 					})
 					failures = append(failures, fmt.Sprintf("%s: %s", p.Name(), blockReason))
 					continue
+				}
+				if req.MaxChars > 0 {
+					resp.Content = truncateRunes(resp.Content, req.MaxChars)
 				}
 				r.fetchStats.RecordSuccess(p.Name(), elapsed)
 				trace.Attempts = append(trace.Attempts, provider.AttemptTrace{
@@ -2254,6 +2273,20 @@ func applySearchContextSize(resp *provider.SearchResponse, queryText, size strin
 	for i := range resp.Results {
 		resp.Results[i].Snippet = reader.ExtractSnippet(resp.Results[i].Snippet, q, maxSnippet)
 	}
+}
+
+func truncateRunes(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range text {
+		if count == maxRunes {
+			return text[:i]
+		}
+		count++
+	}
+	return text
 }
 
 // ImageSearch executes an image search with TTL caching, singleflight coalescing,

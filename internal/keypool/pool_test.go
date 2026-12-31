@@ -3,6 +3,7 @@ package keypool
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -282,6 +283,23 @@ func TestHalfOpenLeaseReleaseAndCancel(t *testing.T) {
 	}
 }
 
+func TestPickOrderPromotesOneOldestHalfOpenKey(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	p := NewWithClock("test", []string{"key-a", "key-b"}, StrategyRoundRobin, func() time.Time { return now })
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "first")
+	now = now.Add(time.Second)
+	p.RecordFailure(1, http.StatusInternalServerError, 0, "second")
+	now = now.Add(40 * time.Second)
+	candidates, err := p.PickOrder()
+	if err != nil || len(candidates) != 1 || !candidates[0].HalfOpen {
+		t.Fatalf("expected one half-open candidate, got %+v err=%v", candidates, err)
+	}
+	if candidates[0].Index != 0 {
+		t.Fatalf("expected oldest half-open candidate index 0, got %+v", candidates[0])
+	}
+	p.ReleaseUnused(candidates, 0)
+}
+
 func TestQuotaExhaustedExpiresAfterTTL(t *testing.T) {
 	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
 	pool := NewWithClock("test", []string{"key-a", "key-b"}, StrategySmart, func() time.Time { return now })
@@ -306,4 +324,35 @@ func TestQuotaExhaustedExpiresAfterTTL(t *testing.T) {
 		t.Fatalf("expected 2 eligible keys after quota TTL expiry, got %+v err=%v", cands, err)
 	}
 	pool.ReleaseUnused(cands, 0)
+}
+
+func TestRecordFailureRedactsURLQuery(t *testing.T) {
+	p := NewWithClock("test", []string{"secret-key"}, StrategySmart, time.Now)
+	p.RecordFailure(0, http.StatusInternalServerError, 0, "GET https://example.com/article?token=secret&query=private#section failed")
+	lastError := p.Snapshot()[0].LastError
+	if strings.Contains(lastError, "token=") || strings.Contains(lastError, "query=") || strings.Contains(lastError, "#section") {
+		t.Fatalf("failure URL was not redacted: %q", lastError)
+	}
+	if !strings.Contains(lastError, "https://example.com/article") {
+		t.Fatalf("redacted URL lost its path: %q", lastError)
+	}
+}
+
+func TestMonthlyLimitReservesInFlightAttempts(t *testing.T) {
+	p := NewWithClock("test", []string{"key"}, StrategySmart, time.Now)
+	p.ConfigureMonthlyLimit(1, time.UTC)
+	if !p.ReserveAttempt(0) {
+		t.Fatal("first attempt should reserve the monthly slot")
+	}
+	if p.ReserveAttempt(0) {
+		t.Fatal("concurrent attempt must not over-reserve the monthly slot")
+	}
+	p.CancelAttempt(0)
+	if !p.ReserveAttempt(0) {
+		t.Fatal("canceled reservation should be reusable")
+	}
+	p.RecordSuccess(0, time.Millisecond)
+	if p.ReserveAttempt(0) {
+		t.Fatal("completed attempt should consume the monthly slot")
+	}
 }

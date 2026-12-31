@@ -113,6 +113,11 @@ type providersStatusInput struct {
 	Verbose      bool   `json:"verbose,omitempty" jsonschema:"Include full per-key arrays even for large pools (>5 keys) and zero-traffic stats (default false for compact output)"`
 }
 
+const (
+	maxWebReadOutlineSections = 200
+	maxWebReadOutlineChars    = 12000
+)
+
 // New creates a configured MCP server with all search/fetch/read tools registered.
 func New(cfg *config.Config, r *router.Router) *Server {
 	s := &Server{
@@ -401,8 +406,23 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	fmt.Fprintf(&b, "Content-ID: %s | Total: %d chars | Sections: %d\n\n", res.ContentID, res.TotalChars, len(res.Outline))
 
 	b.WriteString("## Outline\n")
+	outlines := 0
+	outlineChars := 0
 	for _, sec := range res.Outline {
-		fmt.Fprintf(&b, "- `%s` %s (%d chars)\n", sec.ID, sec.Heading, sec.Chars)
+		if outlines >= maxWebReadOutlineSections {
+			break
+		}
+		line := fmt.Sprintf("- `%s` %s (%d chars)\n", sec.ID, sec.Heading, sec.Chars)
+		lineChars := len([]rune(line))
+		if outlineChars+lineChars > maxWebReadOutlineChars {
+			break
+		}
+		b.WriteString(line)
+		outlines++
+		outlineChars += lineChars
+	}
+	if outlines < len(res.Outline) {
+		fmt.Fprintf(&b, "- ... (%d more sections omitted)\n", len(res.Outline)-outlines)
 	}
 	b.WriteString("\n## Selected Passages\n\n")
 	for i, sec := range res.Selected {

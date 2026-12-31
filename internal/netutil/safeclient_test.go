@@ -39,6 +39,29 @@ func TestIsPublicAddr(t *testing.T) {
 	}
 }
 
+func TestIsPublicAddrRejectsSpecialRanges(t *testing.T) {
+	for _, addr := range []netip.Addr{
+		netip.AddrFrom4([4]byte{192, 0, 0, 1}),
+		netip.AddrFrom4([4]byte{192, 0, 2, 1}),
+		netip.AddrFrom4([4]byte{198, 51, 100, 1}),
+		netip.AddrFrom4([4]byte{203, 0, 113, 1}),
+		netip.MustParseAddr("64:ff9b::1"),
+		netip.MustParseAddr("2002::1"),
+		netip.MustParseAddr("2001:db8::1"),
+	} {
+		if IsPublicAddr(addr) {
+			t.Errorf("IsPublicAddr(%s) = true, want false", addr)
+		}
+	}
+}
+
+func TestProxyFuncRejectsMalformedExplicitURL(t *testing.T) {
+	proxy := ProxyFunc("http://%gh&")
+	if _, err := proxy(nil); err == nil {
+		t.Fatal("malformed explicit proxy should return an error")
+	}
+}
+
 func TestValidateTargetURLBlocksSSRF(t *testing.T) {
 	blocked := []string{
 		"",
@@ -76,7 +99,7 @@ func TestSafeClientRedirectGuardRevalidatesTarget(t *testing.T) {
 		case "/start":
 			http.Redirect(w, r, "http://127.0.0.1:8080/private", http.StatusFound)
 		case "/public":
-			http.Redirect(w, r, "http://198.51.100.11/final", http.StatusFound)
+			http.Redirect(w, r, "http://1.1.1.1/final", http.StatusFound)
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
@@ -98,10 +121,10 @@ func TestSafeClientRedirectGuardRevalidatesTarget(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 	}
 	client := newSafeFetchClient("direct", time.Second, false, dial)
-	if _, err := client.Get("http://198.51.100.10/start"); err == nil {
+	if _, err := client.Get("http://1.1.1.1/start"); err == nil {
 		t.Fatalf("expected redirect to loopback to be blocked")
 	}
-	resp, err := client.Get("http://198.51.100.10/public")
+	resp, err := client.Get("http://1.1.1.1/public")
 	if err != nil {
 		t.Fatalf("expected public redirect through injected dialer: %v", err)
 	}

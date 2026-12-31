@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 
 	readability "codeberg.org/readeck/go-readability/v2"
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"golang.org/x/net/html/charset"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
 	"github.com/h3xwave/web-search-mcp/internal/keypool"
@@ -101,6 +103,10 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	body, err = decodeFetchBody(body, resp.Header.Get("Content-Type"))
+	if err != nil {
+		return nil, NewResponseError("local", "decode response charset", err)
+	}
 
 	finalURL := req.URL
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -140,6 +146,18 @@ func (l *LocalFetcher) Fetch(ctx context.Context, req FetchRequest) (*FetchRespo
 	default:
 		return nil, NewRequestError("local", fmt.Sprintf("unsupported content-type %q for %s", mediaType, netutil.RedactURL(finalURL)))
 	}
+}
+
+func decodeFetchBody(body []byte, contentType string) ([]byte, error) {
+	reader, err := charset.NewReader(bytes.NewReader(body), contentType)
+	if err != nil {
+		return body, nil
+	}
+	decoded, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	return decoded, nil
 }
 
 func isPlainTextMedia(mt string) bool {

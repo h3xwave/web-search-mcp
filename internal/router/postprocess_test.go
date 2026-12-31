@@ -223,6 +223,7 @@ func TestLocaleSegmentsAmbiguityAndBCP47(t *testing.T) {
 		{"it", false}, {"it-it", true}, {"id", false}, {"uk", false},
 		{"pt", true}, {"pt-br", true}, {"zh-hans", true}, {"zh-hant-tw", true},
 		{"es-419", true}, {"sr-latn-rs", true}, {"uk-ua", true},
+		{"no-code", false}, {"hi-fi", false}, {"it-news", false},
 	}
 	for _, tc := range cases {
 		if got := isKnownLocaleSegment(tc.seg); got != tc.want {

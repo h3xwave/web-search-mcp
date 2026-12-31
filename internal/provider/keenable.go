@@ -134,8 +134,8 @@ type keenableBillingResp struct {
 	Account *struct {
 		Balance struct {
 			Available struct {
-				Amount   float64 `json:"amount"`
-				Currency string  `json:"currency"`
+				Amount   *float64 `json:"amount"`
+				Currency string   `json:"currency"`
 			} `json:"available"`
 		} `json:"balance"`
 	} `json:"account"`
@@ -163,15 +163,18 @@ func (k *Keenable) fetchBilling(ctx context.Context, apiKey string) (keypool.Quo
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return keypool.QuotaInfo{}, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
+	if providerResponseBodyLooksLikeError(raw) {
+		return keypool.QuotaInfo{}, NewAPIError("keenable", http.StatusBadGateway, 0, extractErrorMessage(raw, "upstream returned an error response"))
+	}
 	var parsed keenableBillingResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return keypool.QuotaInfo{}, NewAPIError("keenable", 0, 0, "decode billing response: "+err.Error(), err)
 	}
-	if parsed.Account == nil {
-		return keypool.QuotaInfo{SyncedAt: time.Now()}, nil
+	if parsed.Account == nil || parsed.Account.Balance.Available.Amount == nil {
+		return keypool.QuotaInfo{}, nil
 	}
 	return keypool.QuotaInfo{
-		BalanceUSD:   parsed.Account.Balance.Available.Amount,
+		BalanceUSD:   *parsed.Account.Balance.Available.Amount,
 		BalanceKnown: true,
 		SyncedAt:     time.Now(),
 	}, nil
@@ -388,6 +391,9 @@ func (k *Keenable) postJSON(ctx context.Context, endpoint, apiKey string, payloa
 		return nil, NewTransportError("keenable", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if providerResponseBodyLooksLikeError(raw) {
+			return nil, NewAPIError("keenable", http.StatusBadGateway, 0, extractErrorMessage(raw, "upstream returned an error response"))
+		}
 		return raw, nil
 	}
 	return nil, NewAPIError("keenable", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))

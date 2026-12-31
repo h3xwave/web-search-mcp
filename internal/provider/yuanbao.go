@@ -254,7 +254,12 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, scope, retryable, status, retryAfter, message, nil)
 		}
 		if strings.TrimSpace(parsed.Response.Msg) != "" && len(parsed.Response.Pages) == 0 && len(pages) == 0 {
-			return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+strings.TrimSpace(parsed.Response.Msg))
+			msg := strings.TrimSpace(parsed.Response.Msg)
+			lowerMsg := strings.ToLower(msg)
+			if strings.Contains(lowerMsg, "black") || strings.Contains(lowerMsg, "sensitive") || strings.Contains(lowerMsg, "invalid") || strings.Contains(lowerMsg, "not allowed") {
+				return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+msg)
+			}
+			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, true, http.StatusServiceUnavailable, retryAfter, "Yuanbao response: "+msg, nil)
 		}
 		if len(pages) == 0 {
 			pages = parsed.Response.Pages

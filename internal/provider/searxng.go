@@ -224,7 +224,7 @@ func (s *SearXNG) SearchImages(ctx context.Context, req ImageSearchRequest) (*Im
 }
 
 func (s *SearXNG) imageSearchURL(req ImageSearchRequest) (string, error) {
-	parsed, err := url.Parse(s.baseURL() + "/search")
+	parsed, err := s.searchEndpointURL()
 	if err != nil {
 		return "", err
 	}
@@ -309,7 +309,7 @@ func mustJSONString(v any) string {
 }
 
 func (s *SearXNG) searchURL(req SearchRequest) (string, error) {
-	parsed, err := url.Parse(s.baseURL() + "/search")
+	parsed, err := s.searchEndpointURL()
 	if err != nil {
 		return "", err
 	}
@@ -350,6 +350,17 @@ func (s *SearXNG) searchURL(req SearchRequest) (string, error) {
 	}
 	parsed.RawQuery = values.Encode()
 	return parsed.String(), nil
+}
+
+func (s *SearXNG) searchEndpointURL() (*url.URL, error) {
+	parsed, err := url.Parse(s.baseURL())
+	if err != nil {
+		return nil, err
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/search"
+	parsed.RawPath = ""
+	parsed.Fragment = ""
+	return parsed, nil
 }
 
 func (s *SearXNG) doGet(ctx context.Context, endpoint string) ([]byte, error) {

@@ -533,13 +533,14 @@ func (d *DecisionRouter) validateDecision(res *DecisionResult, sortedCands []str
 	if res == nil || !containsString(sortedCands, res.Provider) {
 		return nil, "invalid_provider"
 	}
-	if res.HasConfidence {
-		if !isValidUnitFloat(res.Confidence) {
-			return nil, "invalid_confidence"
-		}
-		if res.Confidence < d.cfg.MinConfidence {
-			return res, "low_confidence"
-		}
+	if !res.HasConfidence {
+		return nil, "missing_confidence"
+	}
+	if !isValidUnitFloat(res.Confidence) {
+		return nil, "invalid_confidence"
+	}
+	if res.Confidence < d.cfg.MinConfidence {
+		return res, "low_confidence"
 	}
 	return res, ""
 }

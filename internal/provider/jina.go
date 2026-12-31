@@ -149,10 +149,10 @@ func (j *Jina) doSearch(ctx context.Context, apiKey, keyHint string, body jinaSe
 	if err != nil {
 		return nil, err
 	}
-	results := parseJinaSearchText(string(raw), count)
-	if len(results) == 0 && jinaSearchBodyLooksLikeError(raw) {
+	if jinaSearchBodyLooksLikeError(raw) {
 		return nil, NewAPIErrorWithPolicy(jinaProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Jina search returned an HTML or JSON error response", nil)
 	}
+	results := parseJinaSearchText(string(raw), count)
 	return &SearchResponse{
 		Provider: jinaProviderName,
 		KeyHint:  keyHint,

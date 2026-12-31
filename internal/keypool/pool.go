@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/netutil"
 	"github.com/h3xwave/web-search-mcp/internal/state"
 )
 
@@ -105,6 +106,7 @@ type slot struct {
 	successes           int64
 	failures            int64
 	localCallsMonth     int64
+	monthInFlight       int64
 	monthKey            string
 	lastError           string
 	quotaUsed           int64
@@ -367,6 +369,24 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 			score:    p.scoreSlotLocked(s, false, now),
 		})
 	}
+	oldestHalfOpen := -1
+	for i, candidate := range available {
+		if !candidate.halfOpen {
+			continue
+		}
+		if oldestHalfOpen < 0 || p.slots[candidate.idx].coolingUntil.Before(p.slots[available[oldestHalfOpen].idx].coolingUntil) {
+			oldestHalfOpen = i
+		}
+	}
+	if oldestHalfOpen >= 0 {
+		filtered := make([]scoredSlot, 0, len(available))
+		for i, candidate := range available {
+			if !candidate.halfOpen || i == oldestHalfOpen {
+				filtered = append(filtered, candidate)
+			}
+		}
+		available = filtered
+	}
 
 	// Promote at most one stale half-open key per request. Other stale probes
 	// remain behind healthy keys so a pool with many dead keys cannot create a
@@ -503,8 +523,28 @@ func (p *Pool) CancelAttempt(index int) {
 	if index < 0 || index >= len(p.slots) {
 		return
 	}
+	if p.slots[index].monthInFlight > 0 {
+		p.slots[index].monthInFlight--
+	}
 	p.slots[index].probeInFlight = false
 	p.slots[index].probeExpiresAt = time.Time{}
+}
+
+// ReserveAttempt atomically reserves one local monthly-limit slot before an
+// upstream call begins. It returns false when the key has no remaining capacity.
+func (p *Pool) ReserveAttempt(index int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.slots) {
+		return false
+	}
+	p.rolloverMonthLocked(p.now())
+	s := &p.slots[index]
+	if p.monthlyLimit > 0 && s.localCallsMonth+s.monthInFlight >= p.monthlyLimit {
+		return false
+	}
+	s.monthInFlight++
+	return true
 }
 
 // RecordSuccess marks a key healthy, resets its failure streak, updates EMA latency,
@@ -517,6 +557,9 @@ func (p *Pool) RecordSuccess(index int, elapsed time.Duration) {
 	}
 	p.rolloverMonthLocked(p.now())
 	s := &p.slots[index]
+	if s.monthInFlight > 0 {
+		s.monthInFlight--
+	}
 	s.successes++
 	s.localCallsMonth++
 	s.consecutiveFailures = 0
@@ -553,6 +596,9 @@ func (p *Pool) RecordFailure(index int, statusCode int, retryAfter time.Duration
 	}
 
 	s := &p.slots[index]
+	if s.monthInFlight > 0 {
+		s.monthInFlight--
+	}
 	s.failures++
 	s.probeInFlight = false
 	s.probeExpiresAt = time.Time{}
@@ -605,10 +651,8 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 	if q.Plan != "" {
 		s.plan = q.Plan
 	}
-	if !q.SyncedAt.IsZero() {
+	if !q.SyncedAt.IsZero() && (q.QuotaKnown || q.BalanceKnown || q.QuotaReset) {
 		s.quotaSyncedAt = q.SyncedAt
-	} else {
-		s.quotaSyncedAt = now
 	}
 	p.mu.Unlock()
 	p.notifyChange()
@@ -832,7 +876,7 @@ func slotQuotaHeadroomWithLimit(s *slot, now time.Time, monthlyLimit int64) floa
 }
 
 func (p *Pool) isExhaustedLocked(s *slot, now time.Time) bool {
-	if p.monthlyLimit > 0 && s.localCallsMonth >= p.monthlyLimit {
+	if p.monthlyLimit > 0 && s.localCallsMonth+s.monthInFlight >= p.monthlyLimit {
 		return true
 	}
 	if isQuotaStale(s, now) {
@@ -867,6 +911,8 @@ func BaseCooldownForStatus(statusCode int, retryAfter time.Duration) (cooldown t
 		return 10 * time.Minute, true
 	case statusCode == http.StatusPaymentRequired || statusCode == 432 || statusCode == 433: // 402, Tavily 432/433
 		return 60 * time.Minute, true
+	case statusCode == http.StatusRequestTimeout: // 408
+		return 30 * time.Second, true
 	case statusCode == 434 || statusCode >= 500 || statusCode == 0: // Flex capacity / 5xx / transport error
 		return 30 * time.Second, true
 	default:
@@ -936,6 +982,13 @@ func sanitizeErr(reason, key string) string {
 	r := strings.TrimSpace(reason)
 	if key != "" {
 		r = strings.ReplaceAll(r, key, "***")
+	}
+	for _, part := range strings.FieldsFunc(r, func(r rune) bool {
+		return r == ' ' || r == '\n' || r == '\t' || r == ';' || r == ',' || r == '(' || r == ')'
+	}) {
+		if strings.Contains(part, "://") {
+			r = strings.ReplaceAll(r, part, netutil.RedactURL(part))
+		}
 	}
 	if len(r) > 200 {
 		r = r[:200] + "..."

@@ -17,6 +17,21 @@ var (
 	benchPrefix = netip.MustParsePrefix("198.18.0.0/15")
 )
 
+var specialPrefixes = []netip.Prefix{
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 0, 0}), 24),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, 0}), 24),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 88, 99, 0}), 24),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 51, 100, 0}), 24),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{203, 0, 113, 0}), 24),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
 // ProxyFunc builds an http.Transport Proxy function honoring:
 //   - "direct": never proxy
 //   - "auto" / "": HTTP(S)_PROXY env -> OS system proxy (Windows Internet Settings) -> direct
@@ -40,7 +55,9 @@ func ProxyFunc(mode string) func(*http.Request) (*url.URL, error) {
 		}
 		parsed, err := url.Parse(raw)
 		if err != nil {
-			return http.ProxyFromEnvironment
+			return func(*http.Request) (*url.URL, error) {
+				return nil, fmt.Errorf("invalid proxy URL: %w", err)
+			}
 		}
 		return func(req *http.Request) (*url.URL, error) {
 			if req != nil && req.URL != nil {
@@ -111,6 +128,11 @@ func IsPublicAddr(addr netip.Addr) bool {
 		}
 		b := addr.As4()
 		if b[0] == 0 || b[0] >= 240 { // 0.0.0.0/8, reserved/broadcast
+			return false
+		}
+	}
+	for _, prefix := range specialPrefixes {
+		if prefix.Contains(addr) {
 			return false
 		}
 	}

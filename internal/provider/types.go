@@ -357,11 +357,14 @@ func runKeyedPool[T any](
 	}
 
 	var lastErr error
-	attempted := 0
-	defer func() { pool.ReleaseUnused(candidates, attempted) }()
+	processed := 0
+	defer func() { pool.ReleaseUnused(candidates, processed) }()
 
 	for _, cand := range candidates {
-		attempted++
+		processed++
+		if !pool.ReserveAttempt(cand.Index) {
+			continue
+		}
 		resp, elapsed, err := fn(cand)
 		if err == nil {
 			pool.RecordSuccess(cand.Index, elapsed)
@@ -385,6 +388,9 @@ func runKeyedPool[T any](
 			continue
 		}
 		pool.RecordFailure(cand.Index, 0, 0, err.Error())
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all API keys reached their monthly limit")
 	}
 	return zero, lastErr
 }

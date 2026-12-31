@@ -295,7 +295,10 @@ func FuseRRF(query string, responses []*provider.SearchResponse, weights map[str
 		if len(merged[i].sources) != len(merged[j].sources) {
 			return len(merged[i].sources) > len(merged[j].sources)
 		}
-		return merged[i].bestRank < merged[j].bestRank
+		if merged[i].bestRank != merged[j].bestRank {
+			return merged[i].bestRank < merged[j].bestRank
+		}
+		return merged[i].canonical < merged[j].canonical
 	})
 
 	merged = collapseSimilarTitles(merged)
