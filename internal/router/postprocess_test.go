@@ -350,14 +350,29 @@ func TestLocaleHeuristicsRejectAmbiguousPathsAndScripts(t *testing.T) {
 	if got := detectQueryLocale("東京 の天気予報"); got != "ja" {
 		t.Fatalf("Japanese query locale = %q, want ja", got)
 	}
-	if got := detectQueryLocale("中文文章提到ポケモン"); got != "ja" {
-		t.Fatalf("mixed Japanese-script query locale = %q, want ja", got)
+	if got := detectQueryLocale("中文文章提到ポケモン"); got != "zh" {
+		t.Fatalf("Chinese query with a Japanese brand locale = %q, want zh", got)
+	}
+	if got := detectQueryLocale("東京 weather"); got != "ja" {
+		t.Fatalf("Japanese query with an English term locale = %q, want ja", got)
 	}
 	if isLikelyForeignScript("中文文章包含駅和黒糖品牌名") {
 		t.Fatal("incidental Han characters must not classify Chinese content as foreign")
 	}
 	if !isLikelyForeignScript("東京都の天気予報") {
 		t.Fatal("Japanese page text must be classified as foreign")
+	}
+}
+
+func TestLocaleScriptHeuristicsKeepChineseBrandsAndDropJapanesePages(t *testing.T) {
+	if isLikelyForeignScript("中文文章提到ポケモン") {
+		t.Fatal("Chinese content with a Japanese brand must not be treated as foreign")
+	}
+	if !isLikelyChineseContent("東京都の天気予報") {
+		t.Fatal("pure Japanese Han/kana page must not be treated as Chinese")
+	}
+	if isLikelyForeignScript("中文评测：奈雪の茶 好不好喝") {
+		t.Fatal("Chinese review with a Japanese brand particle must be kept")
 	}
 }
 
