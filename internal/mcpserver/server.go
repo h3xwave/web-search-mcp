@@ -979,7 +979,7 @@ func formatFetchSourceLabel(resp *provider.FetchResponse) string {
 }
 
 func writePageHeader(b *strings.Builder, resp *provider.FetchResponse) {
-	fmt.Fprintf(b, "URL: %s\n", resp.URL)
+	fmt.Fprintf(b, "URL: %s\n", sanitizeUntrustedHeaderField(resp.URL))
 	if resp.Title != "" {
 		fmt.Fprintf(b, "Title: %s\n", sanitizeUntrustedHeaderField(resp.Title))
 	}
