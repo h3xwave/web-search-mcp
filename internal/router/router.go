@@ -323,9 +323,9 @@ type StatusReport struct {
 	CacheBudget      int64                     `json:"cache_budget_bytes"`
 	CoalescedHits    int64                     `json:"singleflight_coalesced_hits"`
 	DecisionRouter   *DecisionRouterStatus     `json:"decision_router,omitempty"`
-	SearchStats24h   map[string]stats.Summary  `json:"search_stats_24h"`
-	ImageStats24h    map[string]stats.Summary  `json:"image_stats_24h"`
-	FetchStats24h    map[string]stats.Summary  `json:"fetch_stats_24h"`
+	SearchStats24h   map[string]stats.Summary  `json:"search_stats_24h,omitempty"`
+	ImageStats24h    map[string]stats.Summary  `json:"image_stats_24h,omitempty"`
+	FetchStats24h    map[string]stats.Summary  `json:"fetch_stats_24h,omitempty"`
 	Providers        []provider.ProviderStatus `json:"providers"`
 	SyncErrors       map[string]string         `json:"quota_sync_errors,omitempty"`
 }
@@ -528,7 +528,14 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			dec, tr := r.decisionRouter.Decide(workCtx, effectiveReq, hints, candNames)
 			decTrace = tr
 			if dec != nil {
-				chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
+				protectTechChain := (effectiveHints.Intent == query.IntentCodeDocs ||
+					effectiveHints.Intent == query.IntentAcademic ||
+					prefersGlobalOverChinese(effectiveHints.AllowedDomains)) &&
+					isChineseGeneralProvider(dec.Provider) &&
+					chainHasGlobalTechProvider(chain)
+				if !protectTechChain {
+					chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
+				}
 				if dec.Fresh && !hints.FreshHint {
 					hints.FreshHint = true
 					if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
@@ -560,7 +567,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					chain = filtered
 					// Let decision-model routing keep Zhihu site search on community queries
 					// unless zhihu itself is managed by chinese_weights.
-					if dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
+					if !protectTechChain && dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
 						keepDecisionPrimary = true
 					}
 				}
@@ -569,12 +576,24 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 
 		if len(r.cfg.Routing.ChineseWeights) > 0 &&
 			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
-			isChineseGeneralQuery(effectiveHints) &&
-			!keepDecisionPrimary {
-			var picked string
-			chain, picked = r.applyChineseWeights(chain)
-			if picked != "" {
-				hintsSummary = append(hintsSummary, "chinese_weight="+picked)
+			isChineseGeneralQuery(effectiveHints) {
+			if !keepDecisionPrimary {
+				var picked string
+				chain, picked = r.applyChineseWeights(chain)
+				if picked != "" {
+					hintsSummary = append(hintsSummary, "chinese_weight="+picked)
+				}
+			} else if effectiveStrategy == "fused" && len(chain) >= 2 {
+				// Keep community zhihu primary at slot 0, and pick slot 1 from chinese_weights
+				// so fused pairs include yuanbao/zhihu_global instead of slower unweighted engines.
+				tail, picked := r.applyChineseWeights(chain[1:])
+				if picked != "" {
+					reordered := make([]provider.Searcher, 0, len(chain))
+					reordered = append(reordered, chain[0])
+					reordered = append(reordered, tail...)
+					chain = reordered
+					hintsSummary = append(hintsSummary, "chinese_weight_secondary="+picked)
+				}
 			}
 		}
 
@@ -607,7 +626,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
-		stripUTMParams(resp)
+		postprocessSearchResponse(resp, effectiveHints)
 		applySearchContextSize(resp, effectiveReq.Query, req.ContextSize)
 		resp.Trace = trace
 		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 && (len(resp.Results) > 0 || !traceHasAttemptErrors(trace)) {
@@ -1589,6 +1608,28 @@ func isChineseSiteDomain(d string) bool {
 		d == "tencent.com" || strings.HasSuffix(d, ".tencent.com")
 }
 
+func isChineseGeneralProvider(name string) bool {
+	switch name {
+	case "zhihu", "zhihu_global", "yuanbao", "doubao":
+		return true
+	default:
+		return false
+	}
+}
+
+func chainHasGlobalTechProvider(chain []provider.Searcher) bool {
+	for _, p := range chain {
+		if p == nil {
+			continue
+		}
+		switch p.Name() {
+		case "keenable", "tavily", "exa", "firecrawl":
+			return true
+		}
+	}
+	return false
+}
+
 func traceHasAttemptErrors(trace *provider.RoutingTrace) bool {
 	if trace == nil {
 		return false
@@ -2166,44 +2207,6 @@ func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) str
 		}
 	}
 	return ""
-}
-
-func stripUTMParams(resp *provider.SearchResponse) {
-	if resp == nil {
-		return
-	}
-	for i := range resp.Results {
-		resp.Results[i].URL = stripURLUTMParams(resp.Results[i].URL)
-	}
-}
-
-func stripURLUTMParams(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.RawQuery == "" {
-		return raw
-	}
-	changed := false
-	parts := strings.Split(u.RawQuery, "&")
-	kept := make([]string, 0, len(parts))
-	for _, part := range parts {
-		key := part
-		if i := strings.IndexByte(key, '='); i >= 0 {
-			key = key[:i]
-		}
-		if decoded, unescapeErr := url.QueryUnescape(key); unescapeErr == nil {
-			key = decoded
-		}
-		if strings.HasPrefix(strings.ToLower(key), "utm_") {
-			changed = true
-			continue
-		}
-		kept = append(kept, part)
-	}
-	if !changed {
-		return raw
-	}
-	u.RawQuery = strings.Join(kept, "&")
-	return u.String()
 }
 
 func applySearchContextSize(resp *provider.SearchResponse, queryText, size string) {

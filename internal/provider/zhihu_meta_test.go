@@ -74,24 +74,101 @@ func TestZhihuQualitySignalsPopulatedForZhihuItemsAndSkippedForExternalWeb(t *te
 		t.Fatalf("got %d results, want 3", len(resp.Results))
 	}
 
-	got0 := resp.Results[0].Meta
+	byURL := make(map[string]SearchResult, len(resp.Results))
+	for _, r := range resp.Results {
+		byURL[r.URL] = r
+	}
+
+	got0 := byURL["https://www.zhihu.com/question/1/answer/2"].Meta
 	for _, want := range []string{"知乎回答", "赞同 3240", "评论 182", "作者：张三（硬件工程师）", "初发：2022-01-15"} {
 		if !strings.Contains(got0, want) {
-			t.Errorf("result[0].Meta = %q, missing %q", got0, want)
+			t.Errorf("answer Meta = %q, missing %q", got0, want)
 		}
 	}
 
-	got1 := resp.Results[1].Meta
+	got1 := byURL["https://zhuanlan.zhihu.com/p/999"].Meta
 	for _, want := range []string{"知乎专栏", "赞同 0", "评论 0", "作者：测试小号"} {
 		if !strings.Contains(got1, want) {
-			t.Errorf("result[1].Meta = %q, missing %q", got1, want)
+			t.Errorf("article Meta = %q, missing %q", got1, want)
 		}
 	}
 	if strings.Contains(got1, "初发：") {
 		t.Errorf("same-day article should not emit 初发, got %q", got1)
 	}
 
-	if got2 := resp.Results[2].Meta; got2 != "" {
+	if got2 := byURL["https://www.ithome.com/0/800/123.htm"].Meta; got2 != "" {
 		t.Errorf("external web result in global_search should have empty Meta, got %q", got2)
+	}
+	// 0-upvote Zhihu Article should also be demoted behind the external IT之家 result.
+	if resp.Results[2].URL != "https://zhuanlan.zhihu.com/p/999" {
+		t.Errorf("expected 0-upvote Zhihu article demoted to last, got order: %v, %v, %v", resp.Results[0].URL, resp.Results[1].URL, resp.Results[2].URL)
+	}
+}
+
+func TestZhihuEngagementRerankAndPromoTagging(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Code":    0,
+			"Message": "ok",
+			"Data": map[string]any{
+				"Items": []map[string]any{
+					{
+						"Title":        "低赞专栏软文",
+						"ContentType":  "Article",
+						"ContentText":  "普通种草文案",
+						"Url":          "https://zhuanlan.zhihu.com/p/1",
+						"VoteUpCount":  2,
+						"CommentCount": 0,
+						"AuthorName":   "营销号A",
+					},
+					{
+						"Title":        "品牌通稿团购文",
+						"ContentType":  "Article",
+						"ContentText":  "【产品描述】建议零售价 198 元，推文价 99 元，戳图加购！",
+						"Url":          "https://zhuanlan.zhihu.com/p/2",
+						"VoteUpCount":  0,
+						"CommentCount": 0,
+						"AuthorName":   "团购号B",
+					},
+					{
+						"Title":        "高赞真实长期评测",
+						"ContentType":  "Answer",
+						"ContentText":  "自费买过 5 款润唇膏实测三年对比。",
+						"Url":          "https://www.zhihu.com/question/10/answer/20",
+						"VoteUpCount":  580,
+						"CommentCount": 64,
+						"AuthorName":   "老用户C",
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	z := NewZhihu(config.ZhihuConfig{Enabled: true, AccessSecret: "sec", BaseURL: srv.URL}, srv.Client(), time.Minute)
+	resp, err := z.Search(context.Background(), SearchRequest{Query: "润唇膏 推荐", Count: 3})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("got %d results, want 3", len(resp.Results))
+	}
+	if resp.Results[0].Title != "高赞真实长期评测" {
+		t.Fatalf("expected high-upvote answer promoted to #1, got order: %q, %q, %q", resp.Results[0].Title, resp.Results[1].Title, resp.Results[2].Title)
+	}
+	if resp.Results[2].Title != "品牌通稿团购文" {
+		t.Fatalf("expected PR/group-buy promo sunk to last, got #3=%q", resp.Results[2].Title)
+	}
+	if !strings.Contains(resp.Results[2].Meta, "含推广/导购词") {
+		t.Fatalf("expected promo tag on PR/group-buy item, got Meta=%q", resp.Results[2].Meta)
+	}
+}
+
+func TestNormalizeYuanbaoHalfwidthPunctuation(t *testing.T) {
+	in := "选购唇膏送女友:润色\uff64修护与礼赠包装怎么取舍\uff61干唇\uff64敏感肌适用\uff61"
+	want := "选购唇膏送女友:润色、修护与礼赠包装怎么取舍。干唇、敏感肌适用。"
+	if got := normalizeYuanbaoText(in); got != want {
+		t.Fatalf("normalizeYuanbaoText() = %q, want %q", got, want)
 	}
 }

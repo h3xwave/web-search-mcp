@@ -547,7 +547,8 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 		p.mu.Unlock()
 		return
 	}
-	p.rolloverMonthLocked(p.now())
+	now := p.now()
+	p.rolloverMonthLocked(now)
 	s := &p.slots[index]
 	if q.QuotaReset {
 		s.quotaKnown = false
@@ -571,7 +572,16 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 	if !q.SyncedAt.IsZero() {
 		s.quotaSyncedAt = q.SyncedAt
 	} else {
-		s.quotaSyncedAt = p.now()
+		s.quotaSyncedAt = now
+	}
+	// If a live quota/balance GET check succeeded after cooldown expired and the key still
+	// has usable capacity, clear stale half_open streaks so healthy keys don't starve forever.
+	if s.consecutiveFailures > 0 && (q.QuotaKnown || q.BalanceKnown) &&
+		(s.coolingUntil.IsZero() || !now.Before(s.coolingUntil)) &&
+		!p.isExhaustedLocked(s, now) {
+		s.consecutiveFailures = 0
+		s.coolingUntil = time.Time{}
+		s.lastError = ""
 	}
 	p.mu.Unlock()
 	p.notifyChange()
@@ -725,9 +735,12 @@ func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool, now time.Time) float64 {
 
 	total := 0.55*quotaScore + 0.25*latencyScore + 0.20*relScore
 	if halfOpen {
-		// Deprioritize half-open recovery probes behind fully healthy keys so probes
-		// naturally run once healthy headroom is low or on failover, while still recovering promptly.
-		total *= 0.65
+		// Deprioritize recently failed half-open probes behind healthy keys, but once
+		// cooldown expired >= 30m ago allow one single-flight probe to compete normally
+		// so keys without QuotaSyncer cannot starve in half_open indefinitely.
+		if !s.coolingUntil.IsZero() && now.Sub(s.coolingUntil) < 30*time.Minute {
+			total *= 0.65
+		}
 	}
 	return total
 }

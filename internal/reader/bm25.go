@@ -505,16 +505,23 @@ func ExtractSnippet(text, query string, maxRunes int) string {
 		}
 		effDL := math.Max(float64(len(docTokens[i])), 25.0)
 		score := 0.0
+		matchedTerms := 0
 		for _, qt := range qTerms {
 			freq := tf[qt]
 			if freq == 0 {
 				continue
 			}
+			matchedTerms++
 			df := float64(docFreq[qt])
 			idf := math.Log(1.0 + (float64(n)-df+0.5)/(df+0.5))
 			num := freq * (bm25K1 + 1.0)
 			den := freq + bm25K1*(1.0-bm25B+bm25B*(effDL/avgDL))
 			score += idf * (num / den)
+		}
+		if matchedTerms > 0 && len(qTerms) > 1 {
+			// Reward passages covering more distinct query terms over fluff repeating one generic word.
+			coverage := float64(matchedTerms) / float64(len(qTerms))
+			score *= 0.55 + 0.45*coverage
 		}
 		cLen := len([]rune(chunks[i]))
 		if cLen < 40 {

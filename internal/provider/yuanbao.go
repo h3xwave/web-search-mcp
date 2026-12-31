@@ -277,7 +277,13 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		if snippet == "" {
 			snippet = strings.TrimSpace(page.Content)
 		}
-		results = append(results, SearchResult{Title: strings.TrimSpace(page.Title), URL: strings.TrimSpace(page.URL), Snippet: snippet, PublishedAt: strings.TrimSpace(page.Date), Sources: []string{yuanbaoProviderName}})
+		results = append(results, SearchResult{
+			Title:       normalizeYuanbaoText(page.Title),
+			URL:         strings.TrimSpace(page.URL),
+			Snippet:     normalizeYuanbaoText(snippet),
+			PublishedAt: strings.TrimSpace(page.Date),
+			Sources:     []string{yuanbaoProviderName},
+		})
 	}
 	if len(results) == 0 {
 		return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, ErrorScopeProvider, false, http.StatusBadGateway, 0, "Yuanbao response has no parseable pages", nil)
@@ -287,4 +293,14 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		results = results[:resultLimit]
 	}
 	return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
+}
+
+// normalizeYuanbaoText fixes Tencent Yuanbao upstream halfwidth CJK punctuation
+// (U+FF64 ､ -> U+3001 、, U+FF61 ｡ -> U+3002 。) without altering regular text.
+func normalizeYuanbaoText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return strings.NewReplacer("\uff64", "、", "\uff61", "。").Replace(s)
 }

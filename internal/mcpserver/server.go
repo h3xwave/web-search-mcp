@@ -14,9 +14,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/h3xwave/web-search-mcp/internal/config"
+	"github.com/h3xwave/web-search-mcp/internal/keypool"
 	"github.com/h3xwave/web-search-mcp/internal/provider"
 	"github.com/h3xwave/web-search-mcp/internal/reader"
 	"github.com/h3xwave/web-search-mcp/internal/router"
+	"github.com/h3xwave/web-search-mcp/internal/stats"
 )
 
 type requestIDContextKey struct{}
@@ -106,7 +108,9 @@ type webReadInput struct {
 }
 
 type providersStatusInput struct {
-	RefreshQuota bool `json:"refresh_quota,omitempty" jsonschema:"When true, live-sync Tavily GET /usage, Keenable GET /v1/billing, and Zhihu GET /api/v1/quota before returning status"`
+	RefreshQuota bool   `json:"refresh_quota,omitempty" jsonschema:"When true, live-sync Tavily GET /usage, Keenable GET /v1/billing, and Zhihu GET /api/v1/quota before returning status"`
+	Provider     string `json:"provider,omitempty" jsonschema:"Optional provider name to inspect in full detail (e.g. keenable, tavily, jina, doubao, yuanbao, zhihu)"`
+	Verbose      bool   `json:"verbose,omitempty" jsonschema:"Include full per-key arrays even for large pools (>5 keys) and zero-traffic stats (default false for compact output)"`
 }
 
 // New creates a configured MCP server with all search/fetch/read tools registered.
@@ -424,11 +428,92 @@ func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolReque
 	if len(syncErrs) > 0 {
 		status.SyncErrors = syncErrs
 	}
+	status = compactStatusReport(status, in.Provider, in.Verbose)
 	raw, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
 		return errorResult(err.Error()), nil, nil
 	}
 	return textResult(string(raw)), nil, nil
+}
+
+const (
+	compactKeyPoolThreshold = 5
+	compactHealthyKeySample = 2
+)
+
+func compactStatusReport(st router.StatusReport, filterProvider string, verbose bool) router.StatusReport {
+	target := strings.ToLower(strings.TrimSpace(filterProvider))
+	if target != "" {
+		var matched []provider.ProviderStatus
+		for _, p := range st.Providers {
+			if strings.EqualFold(p.Name, target) {
+				matched = append(matched, p)
+			}
+		}
+		st.Providers = matched
+		st.SearchStats24h = filterStatsMap(st.SearchStats24h, target, true)
+		st.ImageStats24h = filterStatsMap(st.ImageStats24h, target, true)
+		st.FetchStats24h = filterStatsMap(st.FetchStats24h, target, true)
+		return st
+	}
+	if verbose {
+		return st
+	}
+
+	st.SearchStats24h = filterStatsMap(st.SearchStats24h, "", false)
+	st.ImageStats24h = filterStatsMap(st.ImageStats24h, "", false)
+	st.FetchStats24h = filterStatsMap(st.FetchStats24h, "", false)
+
+	compactProvs := make([]provider.ProviderStatus, 0, len(st.Providers))
+	for _, p := range st.Providers {
+		if !p.Enabled && !p.Configured {
+			p.Keys = nil
+			compactProvs = append(compactProvs, p)
+			continue
+		}
+		if len(p.Keys) > compactKeyPoolThreshold {
+			var kept []keypool.KeyStatus
+			healthyShown := 0
+			omitted := 0
+			for _, k := range p.Keys {
+				if k.State != "healthy" {
+					kept = append(kept, k)
+					continue
+				}
+				if healthyShown < compactHealthyKeySample {
+					kept = append(kept, k)
+					healthyShown++
+				} else {
+					omitted++
+				}
+			}
+			p.Keys = kept
+			p.OmittedHealthyKeys = omitted
+		}
+		compactProvs = append(compactProvs, p)
+	}
+	st.Providers = compactProvs
+	return st
+}
+
+func filterStatsMap(in map[string]stats.Summary, target string, keepEmpty bool) map[string]stats.Summary {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]stats.Summary, len(in))
+	for name, s := range in {
+		if target != "" && !strings.EqualFold(name, target) {
+			continue
+		}
+		if !keepEmpty && s.Successes == 0 && s.Failures == 0 && (s.CircuitState == "" || s.CircuitState == "closed") {
+			continue
+		}
+		out[name] = s
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func formatSearchResponse(resp *provider.SearchResponse, explain bool) string {

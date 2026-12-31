@@ -121,8 +121,9 @@ func ParseHints(raw string, now time.Time) Hints {
 	case containsAny(lower, "arxiv", "paper", "preprint", "doi", "benchmark", "论文", "综述", "学术") ||
 		hasDomainSuffix(h.AllowedDomains, "arxiv.org", "scholar.google.com", "semanticscholar.org", "ieee.org", "acm.org"):
 		h.Intent = IntentAcademic
-	case containsAny(lower, "github", "gitlab", "golang", "rust", "python", "typescript", "api reference", "kubectl", "kubernetes", "docker", "postgres", "sqlite", "linux", "openwrt", "bootloader", "magisk", "error", "exception", "文档", "源码", "报错", "接口", "开源", "刷机", "固件", "命令行", "插件", "脚本", "编译器") ||
+	case containsAny(lower, "github", "gitlab", "golang", "rust", "python", "typescript", "api reference", "kubectl", "kubernetes", "docker", "postgres", "sqlite", "linux", "ubuntu", "macos", "hackintosh", "黑苹果", "openwrt", "bootloader", "magisk", "虚拟机", "qemu", "vmware", "homebrew", "error", "exception", "文档", "源码", "报错", "接口", "开源", "刷机", "固件", "命令行", "插件", "脚本", "编译器") ||
 		codeWordRe.MatchString(lower) ||
+		(containsAny(lower, "windows", "ipados", "debian", "arch") && containsAny(lower, "安装", "运行", "编译", "部署", "怎么装", "教程")) ||
 		hasDomainSuffix(h.AllowedDomains, "github.com", "pkg.go.dev", "docs.rs", "docs.python.org", "developer.mozilla.org"):
 		h.Intent = IntentCodeDocs
 	case h.FreshHint || containsAny(lower, "news", "price", "stock", "weather", "新闻", "行情", "股价", "发布"):
