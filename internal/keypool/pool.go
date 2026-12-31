@@ -443,6 +443,12 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 			if available[i].staleProbe != available[j].staleProbe {
 				return available[i].staleProbe
 			}
+			// Healthy keys must stay ahead of every non-promoted half-open probe.
+			// Without this tie-break, stale probes skip the 0.65 penalty and can
+			// outrank healthy keys under the default smart strategy.
+			if available[i].halfOpen != available[j].halfOpen {
+				return !available[i].halfOpen
+			}
 			if math.Abs(available[i].score-available[j].score) > 1e-6 {
 				return available[i].score > available[j].score
 			}
