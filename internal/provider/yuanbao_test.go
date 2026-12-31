@@ -255,3 +255,22 @@ func TestYuanbaoUnknownMessageDoesNotRotateOrCoolKeys(t *testing.T) {
 		t.Fatalf("unknown message cooled or rotated keys: healthy=%d total=%d status=%+v", healthy, total, p.Status().Keys)
 	}
 }
+
+func TestYuanbaoBusyMessageRotatesKeys(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"系统繁忙，请稍后重试"}}`))
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"y-one", "y-two"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	apiErr, ok := err.(*APIError)
+	if !ok || !apiErr.IsRetryable() || apiErr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("busy message should be retryable 503, got %T %v", err, err)
+	}
+	if calls != 2 {
+		t.Fatalf("busy message should rotate to the next key, calls=%d", calls)
+	}
+}
