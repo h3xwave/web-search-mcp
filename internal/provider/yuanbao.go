@@ -22,6 +22,8 @@ const (
 	yuanbaoMaxResponseBytes = 8 << 20
 )
 
+var yuanbaoTextReplacer = strings.NewReplacer("\uff64", "、", "\uff61", "。")
+
 type Yuanbao struct {
 	cfg    config.YuanbaoConfig
 	pool   *keypool.Pool
@@ -302,5 +304,5 @@ func normalizeYuanbaoText(s string) string {
 	if s == "" {
 		return ""
 	}
-	return strings.NewReplacer("\uff64", "、", "\uff61", "。").Replace(s)
+	return yuanbaoTextReplacer.Replace(s)
 }

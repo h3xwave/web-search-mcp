@@ -13,6 +13,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/keypool"
 	"github.com/h3xwave/web-search-mcp/internal/provider"
 	"github.com/h3xwave/web-search-mcp/internal/router"
+	"github.com/h3xwave/web-search-mcp/internal/stats"
 )
 
 func TestFormatSearchResponseRendersMetaLineWhenPresent(t *testing.T) {
@@ -102,5 +103,62 @@ func TestHandleProvidersStatusCompactModeAndProviderFilter(t *testing.T) {
 	}
 	if len(fullReport.Providers) != 1 || len(fullReport.Providers[0].Keys) != 20 || fullReport.Providers[0].OmittedHealthyKeys != 0 {
 		t.Fatalf("unexpected filtered provider keys: len=%d omitted=%d", len(fullReport.Providers[0].Keys), fullReport.Providers[0].OmittedHealthyKeys)
+	}
+}
+
+func TestHandleProvidersStatusVerboseUnknownAndUnhealthyCap(t *testing.T) {
+	keys := make([]keypool.KeyStatus, 20)
+	for i := range keys {
+		keys[i] = keypool.KeyStatus{Index: i, Masked: fmt.Sprintf("jina_…%04d", i), State: "half_open"}
+	}
+	cfg := config.Default()
+	cfg.Server.StateFile = ""
+	r := router.NewWithProviders(cfg, []provider.Searcher{&stubLargePoolProvider{name: "jina", keys: keys}}, nil)
+	s := New(cfg, r)
+	res, _, err := s.handleProvidersStatus(context.Background(), nil, providersStatusInput{})
+	if err != nil || res.IsError {
+		t.Fatalf("compact unhealthy status err=%v res=%+v", err, res)
+	}
+	var report router.StatusReport
+	if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Providers) != 1 || len(report.Providers[0].Keys) != 10 || report.Providers[0].OmittedUnhealthyKeys != 10 {
+		t.Fatalf("unexpected unhealthy cap: keys=%d omitted=%d", len(report.Providers[0].Keys), report.Providers[0].OmittedUnhealthyKeys)
+	}
+	resVerbose, _, err := s.handleProvidersStatus(context.Background(), nil, providersStatusInput{Verbose: true})
+	if err != nil || resVerbose.IsError {
+		t.Fatalf("verbose status err=%v res=%+v", err, resVerbose)
+	}
+	var verbose router.StatusReport
+	if err := json.Unmarshal([]byte(resVerbose.Content[0].(*mcp.TextContent).Text), &verbose); err != nil {
+		t.Fatal(err)
+	}
+	if len(verbose.Providers[0].Keys) != 20 {
+		t.Fatalf("verbose status should keep all keys, got %d", len(verbose.Providers[0].Keys))
+	}
+	unknown, _, err := s.handleProvidersStatus(context.Background(), nil, providersStatusInput{Provider: "missing"})
+	if err != nil || unknown == nil || !unknown.IsError {
+		t.Fatalf("unknown provider should return an error result: err=%v res=%+v", err, unknown)
+	}
+	filtered := compactStatusReport(router.StatusReport{
+		Providers:  []provider.ProviderStatus{{Name: "jina"}},
+		SyncErrors: map[string]string{"jina": "jina error", "tavily": "tavily error"},
+	}, "jina", false)
+	if len(filtered.Providers) != 1 || len(filtered.SyncErrors) != 1 || filtered.SyncErrors["jina"] != "jina error" {
+		t.Fatalf("provider filter leaked sync errors or providers: %+v", filtered)
+	}
+	empty := compactStatusReport(router.StatusReport{Providers: []provider.ProviderStatus{{Name: "jina"}}}, "missing", false)
+	if empty.Providers == nil || len(empty.Providers) != 0 {
+		t.Fatalf("missing filter should produce an empty non-nil provider list: %#v", empty.Providers)
+	}
+}
+
+func TestFilterStatsMapKeepsConsecutiveFailures(t *testing.T) {
+	got := filterStatsMap(map[string]stats.Summary{
+		"keenable": {ConsecutiveFailures: 1},
+	}, "", false)
+	if len(got) != 1 {
+		t.Fatalf("zero-traffic stat with consecutive failures was dropped: %+v", got)
 	}
 }

@@ -165,7 +165,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "providers_status",
-		Description: "Inspect routing policy, 24h rolling search/fetch P50/P90 latency & success rates, cache/singleflight stats, and redacted multi-key pool health & live quotas.",
+		Description: "Inspect routing policy, 24h rolling search/fetch P50/P90 latency & success rates, cache/singleflight stats, and redacted multi-key pool health & live quotas. Optional provider filter and verbose full output; default compact mode omits zero-traffic closed stats and folds large key pools.",
 		Annotations: readOnlyLocal,
 	}, s.handleProvidersStatus)
 
@@ -428,6 +428,18 @@ func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolReque
 	if len(syncErrs) > 0 {
 		status.SyncErrors = syncErrs
 	}
+	if target := strings.TrimSpace(in.Provider); target != "" {
+		found := false
+		for _, p := range status.Providers {
+			if strings.EqualFold(p.Name, target) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errorResult(fmt.Sprintf("unknown provider %q", in.Provider)), nil, nil
+		}
+	}
 	status = compactStatusReport(status, in.Provider, in.Verbose)
 	raw, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
@@ -437,14 +449,15 @@ func (s *Server) handleProvidersStatus(ctx context.Context, _ *mcp.CallToolReque
 }
 
 const (
-	compactKeyPoolThreshold = 5
-	compactHealthyKeySample = 2
+	compactKeyPoolThreshold   = 5
+	compactHealthyKeySample   = 2
+	compactUnhealthyKeySample = 10
 )
 
 func compactStatusReport(st router.StatusReport, filterProvider string, verbose bool) router.StatusReport {
 	target := strings.ToLower(strings.TrimSpace(filterProvider))
 	if target != "" {
-		var matched []provider.ProviderStatus
+		matched := make([]provider.ProviderStatus, 0)
 		for _, p := range st.Providers {
 			if strings.EqualFold(p.Name, target) {
 				matched = append(matched, p)
@@ -454,6 +467,19 @@ func compactStatusReport(st router.StatusReport, filterProvider string, verbose 
 		st.SearchStats24h = filterStatsMap(st.SearchStats24h, target, true)
 		st.ImageStats24h = filterStatsMap(st.ImageStats24h, target, true)
 		st.FetchStats24h = filterStatsMap(st.FetchStats24h, target, true)
+		if len(st.SyncErrors) > 0 {
+			filtered := make(map[string]string, 1)
+			for name, msg := range st.SyncErrors {
+				if strings.EqualFold(name, target) {
+					filtered[name] = msg
+				}
+			}
+			if len(filtered) == 0 {
+				st.SyncErrors = nil
+			} else {
+				st.SyncErrors = filtered
+			}
+		}
 		return st
 	}
 	if verbose {
@@ -474,21 +500,29 @@ func compactStatusReport(st router.StatusReport, filterProvider string, verbose 
 		if len(p.Keys) > compactKeyPoolThreshold {
 			var kept []keypool.KeyStatus
 			healthyShown := 0
-			omitted := 0
+			unhealthyShown := 0
+			omittedHealthy := 0
+			omittedUnhealthy := 0
 			for _, k := range p.Keys {
 				if k.State != "healthy" {
-					kept = append(kept, k)
+					if unhealthyShown < compactUnhealthyKeySample {
+						kept = append(kept, k)
+						unhealthyShown++
+					} else {
+						omittedUnhealthy++
+					}
 					continue
 				}
 				if healthyShown < compactHealthyKeySample {
 					kept = append(kept, k)
 					healthyShown++
 				} else {
-					omitted++
+					omittedHealthy++
 				}
 			}
 			p.Keys = kept
-			p.OmittedHealthyKeys = omitted
+			p.OmittedHealthyKeys = omittedHealthy
+			p.OmittedUnhealthyKeys = omittedUnhealthy
 		}
 		compactProvs = append(compactProvs, p)
 	}
@@ -505,7 +539,7 @@ func filterStatsMap(in map[string]stats.Summary, target string, keepEmpty bool) 
 		if target != "" && !strings.EqualFold(name, target) {
 			continue
 		}
-		if !keepEmpty && s.Successes == 0 && s.Failures == 0 && (s.CircuitState == "" || s.CircuitState == "closed") {
+		if !keepEmpty && s.Successes == 0 && s.Failures == 0 && s.ConsecutiveFailures == 0 && (s.CircuitState == "" || s.CircuitState == "closed") {
 			continue
 		}
 		out[name] = s

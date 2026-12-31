@@ -39,7 +39,7 @@ func TestPostprocessSearchResponseCleansTagsDedupesAndCapsMatrixSpam(t *testing.
 		},
 	}
 
-	postprocessSearchResponse(resp, query.Hints{Language: "zh"})
+	postprocessSearchResponse(resp, query.Hints{Language: "zh"}, "润唇膏 推荐")
 
 	sohuCount := 0
 	var jdMeta, ghURL, ghSnippet string
@@ -166,6 +166,9 @@ func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *tes
 	if rTech.Provider != "keenable" {
 		t.Fatalf("expected keenable protected on macOS code_docs query, got %q (trace=%+v)", rTech.Provider, rTech.Trace)
 	}
+	if rTech.Trace == nil || rTech.Trace.Decision == nil || rTech.Trace.Decision.Fallback != "tech_guard" {
+		t.Fatalf("expected tech_guard decision trace when provider selection is protected, got %+v", rTech.Trace)
+	}
 
 	// 2. Community fused queries keep zhihu at slot 0 and alternate slot 1 across chinese_weights (zhihu_global / yuanbao), skipping doubao.
 	f1, err := r.Search(context.Background(), provider.SearchRequest{Query: "润唇膏 送女生 礼物 推荐", Strategy: "fused", Explain: true})
@@ -182,5 +185,119 @@ func TestCodeDocsProtectsTechChainAndFusedRespectsChineseWeightsSecondary(t *tes
 	}
 	if f2.Trace.CandidateOrder[0] != "zhihu" || f2.Trace.CandidateOrder[1] != "yuanbao" {
 		t.Fatalf("f2 candidate_order = %v, want [zhihu yuanbao ...]", f2.Trace.CandidateOrder)
+	}
+}
+
+func TestLocaleDedupePreservesQueriesAndCase(t *testing.T) {
+	results := []provider.SearchResult{
+		{Title: "Video A", URL: "https://www.youtube.com/watch?v=abc123"},
+		{Title: "Video B", URL: "https://www.youtube.com/watch?v=def456"},
+		{Title: "Case A", URL: "https://example.com/Article/One"},
+		{Title: "Case B", URL: "https://example.com/article/one"},
+	}
+	if got := dedupeMultiLocaleResults(results, "en"); len(got) != len(results) {
+		t.Fatalf("distinct query/case results were folded: kept %d of %d: %+v", len(got), len(results), got)
+	}
+	variants := []provider.SearchResult{
+		{Title: "PT", URL: "https://example.com/pt-br/a?id=1"},
+		{Title: "EN", URL: "https://example.com/en-us/a?id=1"},
+		{Title: "PT2", URL: "https://example.com/pt-br/a?id=2"},
+	}
+	got := dedupeMultiLocaleResults(variants, "en")
+	if len(got) != 2 || got[0].Title != "EN" || got[1].Title != "PT2" {
+		t.Fatalf("locale variants folded incorrectly: %+v", got)
+	}
+}
+
+func TestLocaleSegmentsAmbiguityAndBCP47(t *testing.T) {
+	cases := []struct {
+		seg  string
+		want bool
+	}{
+		{"it", false}, {"it-it", true}, {"id", false}, {"uk", false},
+		{"pt", true}, {"pt-br", true}, {"zh-hans", true}, {"zh-hant-tw", true},
+		{"es-419", true}, {"sr-latn-rs", true}, {"uk-ua", true},
+	}
+	for _, tc := range cases {
+		if got := isKnownLocaleSegment(tc.seg); got != tc.want {
+			t.Errorf("isKnownLocaleSegment(%q) = %v, want %v", tc.seg, got, tc.want)
+		}
+	}
+	canon, loc := extractLocaleFromURL("https://www.Example.com/PT-BR/Article/One?id=1#frag")
+	if canon != "example.com/Article/One?id=1#frag" || loc != "pt-br" {
+		t.Fatalf("unexpected locale canonicalization: canonical=%q locale=%q", canon, loc)
+	}
+	canon, loc = extractLocaleFromURL("https://example.com/it/db/40072.html")
+	if loc != "" || !strings.Contains(canon, "/it/db/40072.html") {
+		t.Fatalf("ambiguous /it/ path was treated as locale: canonical=%q locale=%q", canon, loc)
+	}
+}
+
+func TestDetectQueryLocale(t *testing.T) {
+	cases := map[string]string{
+		"how to install git":       "en",
+		"comment installer python": "fr",
+		"東京 天気":                    "ja",
+		"東京 の天気":                   "ja",
+		"北京今天天气预报":                 "zh",
+		"如何安装 macOS 教程":            "mixed",
+	}
+	for query, want := range cases {
+		if got := detectQueryLocale(query); got != want {
+			t.Errorf("detectQueryLocale(%q) = %q, want %q", query, got, want)
+		}
+	}
+}
+
+func TestLocaleDedupeUsesDetectedQueryLocale(t *testing.T) {
+	results := []provider.SearchResult{
+		{Title: "FR", URL: "https://example.com/fr/article"},
+		{Title: "EN", URL: "https://example.com/en/article"},
+	}
+	got := dedupeMultiLocaleResults(results, detectQueryLocale("comment installer python"))
+	if len(got) != 1 || got[0].Title != "FR" {
+		t.Fatalf("French query should keep the French locale: %+v", got)
+	}
+}
+
+func TestIsLikelyForeignScriptJapanese(t *testing.T) {
+	if !isLikelyForeignScript("アップル iPad の使い方") {
+		t.Fatal("typical Japanese text should be detected as foreign script")
+	}
+	if isLikelyForeignScript("中文内容") {
+		t.Fatal("Chinese text should not be detected as foreign script")
+	}
+	key := extractAccountKey(provider.SearchResult{URL: "https://www.zhihu.com/question/1/answer/2", Meta: "作者：匿名用户 · 知乎回答"})
+	if key != "" {
+		t.Fatalf("placeholder author must not form an account cap key: %q", key)
+	}
+	key = extractAccountKey(provider.SearchResult{URL: "https://www.zhihu.com/question/1/answer/2", Meta: "作者：张三（硬件工程师） · 知乎回答"})
+	if !strings.Contains(key, "zhihu.com:张三") {
+		t.Fatalf("unexpected author account key: %q", key)
+	}
+}
+
+func TestLocaleFilterCoversMixedQueriesButNotJapanese(t *testing.T) {
+	mixed := &provider.SearchResponse{Results: []provider.SearchResult{
+		{Title: "PT", URL: "https://example.com/pt/foo", Snippet: "texto"},
+		{Title: "ZH", URL: "https://example.com/zh-hans/bar", Snippet: "中文内容"},
+		{Title: "Other", URL: "https://example.com/baz", Snippet: "中文内容"},
+	}}
+	postprocessSearchResponse(mixed, query.Hints{Language: "mixed"}, "如何安装 macOS 指南")
+	if len(mixed.Results) != 2 {
+		t.Fatalf("mixed query should drop foreign locale page: %+v", mixed.Results)
+	}
+	for _, r := range mixed.Results {
+		if strings.Contains(r.URL, "/pt/") {
+			t.Fatalf("foreign locale page survived mixed query: %q", r.URL)
+		}
+	}
+	jp := &provider.SearchResponse{Results: []provider.SearchResult{
+		{Title: "JP", URL: "https://example.com/ja/page", Snippet: "日本語のページ"},
+		{Title: "ZH", URL: "https://example.com/zh-hans/other", Snippet: "中文内容"},
+	}}
+	postprocessSearchResponse(jp, query.Hints{Language: "zh"}, "東京 天気")
+	if len(jp.Results) != 2 {
+		t.Fatalf("Japanese query should not have /ja/ page filtered: %+v", jp.Results)
 	}
 }

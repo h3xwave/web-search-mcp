@@ -264,6 +264,21 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	return st
 }
 
+// MarkProviderSelectionDiscarded adjusts the applied counter when a decision
+// result was produced but its provider selection was intentionally ignored by
+// a router guard such as the code-docs tech-chain protection.
+func (d *DecisionRouter) MarkProviderSelectionDiscarded() {
+	if d == nil {
+		return
+	}
+	for {
+		cur := d.applied.Load()
+		if cur <= 0 || d.applied.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
 func (d *DecisionRouter) isPrimaryCoolingDown(now time.Time) bool {
 	d.primaryMu.Lock()
 	defer d.primaryMu.Unlock()

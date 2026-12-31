@@ -266,7 +266,7 @@ HTTP 服务如果需要被其他机器访问，应同时配置 Bearer Token、TL
 - `web_fetch`：抓取正文，支持 provider、分页 offset、最大字符数和 `explain`（输出 Routing-Trace）。
 - `web_read`：按 BM25 选择章节，使用 `content_id` 继续读取。
 - `web_fetch` / `web_read`：可通过 `provider: firecrawl` 使用 Firecrawl v2 Scrape（需 `FIRECRAWL_API_KEY`）。
-- `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态。
+- `providers_status`：查看脱敏的 provider、Key pool、缓存、熔断、P50/P90 和额度状态；支持 `provider` 过滤与 `verbose: true` 完整输出，默认 compact 模式会省略零流量 closed 统计并折叠大 Key 池。
 
 ## 6. 安全边界
 

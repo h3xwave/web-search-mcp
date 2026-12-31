@@ -111,3 +111,19 @@ func TestExtractSnippetRanksRelevantPassageOverFluffIntro(t *testing.T) {
 		t.Fatalf("fallback snippet len=%d suffix=%q", len([]rune(fb)), fb[len(fb)-3:])
 	}
 }
+
+func TestCoverageTermsIgnoreStopWordsAndCJKUnigrams(t *testing.T) {
+	terms := Tokenize("how to install git")
+	if strings.Join(terms, ",") != "install,git" {
+		t.Fatalf("stopwords should be excluded from tokenization, got %v", terms)
+	}
+	cov := coverageQueryTerms(Tokenize("智能门锁"))
+	if len(cov) == 0 {
+		t.Fatal("CJK query lost all coverage terms")
+	}
+	for _, term := range cov {
+		if len([]rune(term)) < 2 {
+			t.Fatalf("single CJK unigram leaked into coverage terms: %q (%v)", term, cov)
+		}
+	}
+}

@@ -50,6 +50,35 @@ func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
 	}
 }
 
+func TestYuanbaoSearchNormalizesHalfwidthPunctuation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"Response": map[string]any{"Pages": []any{
+			map[string]any{
+				"title":   "润色\uff64修护",
+				"url":     "https://example.com/a",
+				"passage": "干唇\uff64敏感肌适用\uff61",
+				"date":    "2026-12-30",
+			},
+		}}})
+	}))
+	defer server.Close()
+	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}, BaseURL: server.URL}, server.Client(), time.Minute)
+	resp, err := p.Search(context.Background(), SearchRequest{Query: "润唇膏", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("results = %+v", resp.Results)
+	}
+	got := resp.Results[0]
+	if got.Title != "润色、修护" || got.Snippet != "干唇、敏感肌适用。" {
+		t.Fatalf("halfwidth punctuation not normalized: title=%q snippet=%q", got.Title, got.Snippet)
+	}
+	if got.URL != "https://example.com/a" || got.PublishedAt != "2026-12-30" {
+		t.Fatalf("non-text fields changed: url=%q date=%q", got.URL, got.PublishedAt)
+	}
+}
+
 func TestYuanbaoCombinesDomainFiltersLocally(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"Response": map[string]any{"Pages": []any{

@@ -172,3 +172,51 @@ func TestNormalizeYuanbaoHalfwidthPunctuation(t *testing.T) {
 		t.Fatalf("normalizeYuanbaoText() = %q, want %q", got, want)
 	}
 }
+
+func TestZhihuGlobalExternalContentTypeIsNotZhihu(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Code": 0,
+			"Data": map[string]any{"Items": []map[string]any{
+				{"Title": "External A", "ContentType": "Article", "ContentText": "external", "Url": "https://example.com/a", "EditTime": int64(1766990000)},
+				{"Title": "Zhihu Answer", "ContentType": "Answer", "ContentText": "answer", "Url": "https://www.zhihu.com/question/1/answer/2", "VoteUpCount": 100, "CommentCount": 5, "EditTime": int64(1766990000)},
+				{"Title": "External B", "ContentType": "", "ContentText": "external b", "Url": "https://example.com/b", "EditTime": int64(1766990000)},
+			}},
+		})
+	}))
+	defer srv.Close()
+	z := NewZhihuGlobal(config.ZhihuConfig{Enabled: true, AccessSecret: "sec", BaseURL: srv.URL}, srv.Client(), time.Minute)
+	resp, err := z.Search(context.Background(), SearchRequest{Query: "test", Count: 3})
+	if err != nil {
+		t.Fatalf("global Search failed: %v", err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("results = %d, want 3", len(resp.Results))
+	}
+	byTitle := make(map[string]SearchResult, 3)
+	for _, r := range resp.Results {
+		byTitle[r.Title] = r
+	}
+	if byTitle["External A"].Meta != "" || byTitle["External B"].Meta != "" {
+		t.Fatalf("external global results got Zhihu metadata: A=%q B=%q", byTitle["External A"].Meta, byTitle["External B"].Meta)
+	}
+	if !strings.Contains(byTitle["Zhihu Answer"].Meta, "知乎回答") {
+		t.Fatalf("real Zhihu answer lost metadata: %q", byTitle["Zhihu Answer"].Meta)
+	}
+	if resp.Results[0].Title != "External A" || resp.Results[1].Title != "Zhihu Answer" {
+		t.Fatalf("global scope should not boost Zhihu vote counts above external first result: %+v", resp.Results)
+	}
+}
+
+func TestZhihuPromoSignalsAvoidBroadFalsePositives(t *testing.T) {
+	if hasZhihuPromoSignals("官旗店入手，折腾了两年", "自费购买") {
+		t.Fatal("normal 折腾 review was misclassified as promo")
+	}
+	if hasZhihuPromoSignals("建议零售价 1299 元，自费使用两年", "真实评测") {
+		t.Fatal("normal review mentioning retail price was misclassified as promo")
+	}
+	if !hasZhihuPromoSignals("【产品描述】建议零售价 198 元，推文价 99 元，戳图加购", "") {
+		t.Fatal("explicit PR/group-buy copy was not detected")
+	}
+}

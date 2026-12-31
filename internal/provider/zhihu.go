@@ -312,6 +312,7 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 	}
 	ranked := make([]rankedZhihu, 0, len(parsed.Data.Items))
 	hasZhihuItem := false
+	hasPromoItem := false
 	for _, item := range parsed.Data.Items {
 		// zhihu_search does not accept domain/recency filters, so apply them locally.
 		if z.scope == zhihuScopeSite && !zhihuItemMatchesFilters(item, req, z.now()) {
@@ -323,9 +324,12 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 		hasPromo := hasZhihuPromoSignals(title, snippet)
 		meta := formatZhihuMeta(item, hasPromo)
 		ct := strings.ToLower(strings.TrimSpace(item.ContentType))
-		isZh := ct != "" || isZhihuContentURL(item.URL)
+		isZh := isZhihuContentURL(item.URL)
 		if isZh {
 			hasZhihuItem = true
+		}
+		if hasPromo {
+			hasPromoItem = true
 		}
 		ranked = append(ranked, rankedZhihu{
 			result: SearchResult{
@@ -338,21 +342,23 @@ func (z *Zhihu) doSearch(ctx context.Context, accessSecret, keyHint string, req 
 			},
 			origIdx:      len(ranked),
 			isZhihu:      isZh,
-			isArticle:    ct == "article",
+			isArticle:    isZh && ct == "article",
 			voteUp:       item.VoteUpCount,
 			commentCount: item.CommentCount,
 			hasPromo:     hasPromo,
 		})
 	}
-	if hasZhihuItem && len(ranked) > 1 {
+	if (hasZhihuItem || hasPromoItem) && len(ranked) > 1 {
 		scoreOf := func(r rankedZhihu) float64 {
 			base := 1.0 / (1.0 + 0.18*float64(r.origIdx))
 			if r.isZhihu {
-				if r.voteUp > 0 {
-					base += 0.08 * math.Log1p(float64(r.voteUp))
-				}
-				if r.commentCount > 0 {
-					base += 0.03 * math.Log1p(float64(r.commentCount))
+				if z.scope == zhihuScopeSite {
+					if r.voteUp > 0 {
+						base += 0.08 * math.Log1p(float64(r.voteUp))
+					}
+					if r.commentCount > 0 {
+						base += 0.03 * math.Log1p(float64(r.commentCount))
+					}
 				}
 				if r.isArticle && r.voteUp <= 2 {
 					base -= 0.18
@@ -403,7 +409,6 @@ func isZhihuContentURL(raw string) bool {
 func hasZhihuPromoSignals(title, snippet string) bool {
 	combined := title + "\n" + snippet
 	for _, cue := range []string{
-		"建议零售价",
 		"产品资料库",
 		"【产品描述】",
 		"推文价",
@@ -416,14 +421,29 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 			return true
 		}
 	}
-	return strings.Contains(combined, "官旗") && strings.Contains(combined, "折")
+	if strings.Contains(combined, "建议零售价") && containsAnyPromoSignal(combined, "下单", "抢购", "到手价", "优惠", "折扣", "领券", "折起", "折后") {
+		return true
+	}
+	if strings.Contains(combined, "官旗") && containsAnyPromoSignal(combined, "折扣", "折起", "折后", "优惠", "领券", "券") {
+		return true
+	}
+	return false
+}
+
+func containsAnyPromoSignal(text string, cues ...string) bool {
+	for _, cue := range cues {
+		if strings.Contains(text, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 // formatZhihuMeta surfaces engagement and author quality signals for Zhihu items
 // while keeping external web pages returned by global_search free of meaningless zero counts.
 func formatZhihuMeta(item zhihuSearchItem, hasPromo bool) string {
 	ct := strings.TrimSpace(item.ContentType)
-	isZhihu := ct != "" || isZhihuContentURL(item.URL)
+	isZhihu := isZhihuContentURL(item.URL)
 	if !isZhihu {
 		if hasPromo {
 			return "含推广/导购词"

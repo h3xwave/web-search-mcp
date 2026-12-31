@@ -314,9 +314,10 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 	}
 
 	type scoredSlot struct {
-		idx      int
-		halfOpen bool
-		score    float64
+		idx           int
+		halfOpen      bool
+		staleHalfOpen bool
+		score         float64
 	}
 
 	var available []scoredSlot
@@ -352,9 +353,10 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 				continue
 			}
 			available = append(available, scoredSlot{
-				idx:      i,
-				halfOpen: true,
-				score:    p.scoreSlotLocked(s, true, now),
+				idx:           i,
+				halfOpen:      true,
+				staleHalfOpen: p.isHalfOpenStale(s, now),
+				score:         p.scoreSlotLocked(s, true, now),
 			})
 			continue
 		}
@@ -377,7 +379,9 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 	case StrategyRoundRobin:
 		start := p.cursor % n
 		sort.SliceStable(available, func(i, j int) bool {
-			// Prefer fully healthy keys before half-open probes unless none exist.
+			if available[i].staleHalfOpen != available[j].staleHalfOpen {
+				return available[i].staleHalfOpen
+			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
 			}
@@ -389,6 +393,9 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	case StrategyOrdered:
 		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].staleHalfOpen != available[j].staleHalfOpen {
+				return available[i].staleHalfOpen
+			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
 			}
@@ -397,6 +404,9 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	case StrategyLeastUsed:
 		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].staleHalfOpen != available[j].staleHalfOpen {
+				return available[i].staleHalfOpen
+			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
 			}
@@ -413,6 +423,9 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 
 	default: // StrategySmart
 		sort.SliceStable(available, func(i, j int) bool {
+			if available[i].staleHalfOpen != available[j].staleHalfOpen {
+				return available[i].staleHalfOpen
+			}
 			if math.Abs(available[i].score-available[j].score) > 1e-6 {
 				return available[i].score > available[j].score
 			}
@@ -574,15 +587,6 @@ func (p *Pool) UpdateQuota(index int, q QuotaInfo) {
 	} else {
 		s.quotaSyncedAt = now
 	}
-	// If a live quota/balance GET check succeeded after cooldown expired and the key still
-	// has usable capacity, clear stale half_open streaks so healthy keys don't starve forever.
-	if s.consecutiveFailures > 0 && (q.QuotaKnown || q.BalanceKnown) &&
-		(s.coolingUntil.IsZero() || !now.Before(s.coolingUntil)) &&
-		!p.isExhaustedLocked(s, now) {
-		s.consecutiveFailures = 0
-		s.coolingUntil = time.Time{}
-		s.lastError = ""
-	}
 	p.mu.Unlock()
 	p.notifyChange()
 }
@@ -736,13 +740,27 @@ func (p *Pool) scoreSlotLocked(s *slot, halfOpen bool, now time.Time) float64 {
 	total := 0.55*quotaScore + 0.25*latencyScore + 0.20*relScore
 	if halfOpen {
 		// Deprioritize recently failed half-open probes behind healthy keys, but once
-		// cooldown expired >= 30m ago allow one single-flight probe to compete normally
-		// so keys without QuotaSyncer cannot starve in half_open indefinitely.
-		if !s.coolingUntil.IsZero() && now.Sub(s.coolingUntil) < 30*time.Minute {
+		// cooldown has been expired for the stale-after window allow the probe to
+		// compete normally so keys without a QuotaSyncer cannot starve forever.
+		if !p.isHalfOpenStale(s, now) {
 			total *= 0.65
 		}
 	}
 	return total
+}
+
+func (p *Pool) halfOpenStaleAfter() time.Duration {
+	const fallback = 30 * time.Minute
+	if p.maxCooldown > 0 {
+		if d := p.maxCooldown / 2; d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+func (p *Pool) isHalfOpenStale(s *slot, now time.Time) bool {
+	return !s.coolingUntil.IsZero() && now.Sub(s.coolingUntil) >= p.halfOpenStaleAfter()
 }
 
 func slotQuotaHeadroom(s *slot, now time.Time) float64 {

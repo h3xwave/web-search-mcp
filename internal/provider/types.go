@@ -146,18 +146,19 @@ type BatchFetchItem struct {
 
 // ProviderStatus reports runtime status for a single provider (strictly redacted).
 type ProviderStatus struct {
-	Name               string              `json:"name"`
-	Enabled            bool                `json:"enabled"`
-	Configured         bool                `json:"configured"`
-	Supports           []string            `json:"supports"`
-	BaseURL            string              `json:"base_url,omitempty"`
-	KeyStrategy        string              `json:"key_strategy,omitempty"`
-	AllowPublic        bool                `json:"allow_public,omitempty"`
-	HealthyKeys        int                 `json:"healthy_keys,omitempty"`
-	TotalKeys          int                 `json:"total_keys,omitempty"`
-	OmittedHealthyKeys int                 `json:"omitted_healthy_keys,omitempty"`
-	QuotaRatio         float64             `json:"quota_headroom_ratio,omitempty"`
-	Keys               []keypool.KeyStatus `json:"keys,omitempty"`
+	Name                 string              `json:"name"`
+	Enabled              bool                `json:"enabled"`
+	Configured           bool                `json:"configured"`
+	Supports             []string            `json:"supports"`
+	BaseURL              string              `json:"base_url,omitempty"`
+	KeyStrategy          string              `json:"key_strategy,omitempty"`
+	AllowPublic          bool                `json:"allow_public,omitempty"`
+	HealthyKeys          int                 `json:"healthy_keys,omitempty"`
+	TotalKeys            int                 `json:"total_keys,omitempty"`
+	OmittedHealthyKeys   int                 `json:"omitted_healthy_keys,omitempty"`
+	OmittedUnhealthyKeys int                 `json:"omitted_unhealthy_keys,omitempty"`
+	QuotaRatio           float64             `json:"quota_headroom_ratio,omitempty"`
+	Keys                 []keypool.KeyStatus `json:"keys,omitempty"`
 }
 
 // Provider is the common interface implemented by search/fetch backends.

@@ -531,10 +531,14 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 				protectTechChain := (effectiveHints.Intent == query.IntentCodeDocs ||
 					effectiveHints.Intent == query.IntentAcademic ||
 					prefersGlobalOverChinese(effectiveHints.AllowedDomains)) &&
+					!locksChineseDomains(effectiveHints.AllowedDomains) &&
 					isChineseGeneralProvider(dec.Provider) &&
-					chainHasGlobalTechProvider(chain)
+					r.chainHasHealthyGlobalTechProvider(chain)
 				if !protectTechChain {
 					chain = r.applyDecisionToChain(chain, candProviders, candNames, dec)
+				} else if decTrace != nil {
+					decTrace.Fallback = "tech_guard"
+					r.decisionRouter.MarkProviderSelectionDiscarded()
 				}
 				if dec.Fresh && !hints.FreshHint {
 					hints.FreshHint = true
@@ -626,8 +630,11 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if err != nil {
 			return nil, err
 		}
-		postprocessSearchResponse(resp, effectiveHints)
 		applySearchContextSize(resp, effectiveReq.Query, req.ContextSize)
+		postprocessSearchResponse(resp, effectiveHints, effectiveReq.Query)
+		if req.Count > 0 && len(resp.Results) > req.Count {
+			resp.Results = resp.Results[:req.Count]
+		}
 		resp.Trace = trace
 		if !req.NoCache && r.cfg.Routing.SearchCacheTTL > 0 && (len(resp.Results) > 0 || !traceHasAttemptErrors(trace)) {
 			r.putCachedSearch(cacheKey, cloneSearchResponse(*resp))
@@ -1021,7 +1028,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 			}
 		}
 		if hasResults {
-			return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+			return query.FuseRRF(req.Query, good, weights, 0, time.Since(startAll)), nil
 		}
 	}
 
@@ -1039,7 +1046,7 @@ func (r *Router) searchFused(ctx context.Context, req provider.SearchRequest, ch
 	}
 
 	if len(good) > 0 {
-		return query.FuseRRF(req.Query, good, weights, req.Count, time.Since(startAll)), nil
+		return query.FuseRRF(req.Query, good, weights, 0, time.Since(startAll)), nil
 	}
 
 	return nil, fmt.Errorf("all search providers failed (%s)", strings.Join(failures, "; "))
@@ -1617,14 +1624,16 @@ func isChineseGeneralProvider(name string) bool {
 	}
 }
 
-func chainHasGlobalTechProvider(chain []provider.Searcher) bool {
+func (r *Router) chainHasHealthyGlobalTechProvider(chain []provider.Searcher) bool {
 	for _, p := range chain {
 		if p == nil {
 			continue
 		}
 		switch p.Name() {
 		case "keenable", "tavily", "exa", "firecrawl":
-			return true
+			if !r.searchStats.IsCircuitOpen(p.Name()) && r.hasHealthyCapacity(p) {
+				return true
+			}
 		}
 	}
 	return false

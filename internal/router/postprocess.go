@@ -18,13 +18,13 @@ const (
 var (
 	dupProtoRe    = regexp.MustCompile(`(?i)https?://(https?://)`)
 	sohuArticleRe = regexp.MustCompile(`^/a/\d+_(\d+)`)
-	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2}(?:-[a-z]{2,4})?$`)
+	localeSegRe   = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$`)
 )
 
 // postprocessSearchResponse cleans cross-source URLs/text, tags synthetic JD GEO guides,
 // deduplicates multi-locale copies and foreign-locale pages on Chinese queries, caps
 // per-account matrix spam, and folds near-duplicate snippets within a single response.
-func postprocessSearchResponse(resp *provider.SearchResponse, hints query.Hints) {
+func postprocessSearchResponse(resp *provider.SearchResponse, hints query.Hints, queryText string) {
 	if resp == nil || len(resp.Results) == 0 {
 		return
 	}
@@ -33,8 +33,12 @@ func postprocessSearchResponse(resp *provider.SearchResponse, hints query.Hints)
 		resp.Results[i].Snippet = cleanResultSnippet(resp.Results[i].Snippet)
 		tagSyntheticGuideMeta(&resp.Results[i])
 	}
-	resp.Results = dedupeMultiLocaleResults(resp.Results, hints.Language)
-	if hints.Language == "zh" {
+	queryLocale := detectQueryLocale(queryText)
+	if queryLocale == "" {
+		queryLocale = hints.Language
+	}
+	resp.Results = dedupeMultiLocaleResults(resp.Results, queryLocale)
+	if queryLocale == "zh" || queryLocale == "mixed" {
 		resp.Results = filterForeignLocaleForChinese(resp.Results)
 	}
 	resp.Results = capPerAccountAndFoldNearDuplicates(resp.Results)
@@ -52,6 +56,7 @@ func cleanResultURL(raw string) string {
 		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
 		if len(segs) == 2 {
 			u.Path = "/" + segs[0] + "/" + segs[1][:len(segs[1])-4]
+			u.RawPath = ""
 			return u.String()
 		}
 	}
@@ -126,23 +131,36 @@ func stripURLUTMParams(raw string) string {
 func extractLocaleFromURL(raw string) (string, string) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return strings.ToLower(strings.TrimSpace(raw)), ""
+		return strings.TrimSpace(raw), ""
 	}
-	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
-	trimmed := strings.Trim(u.Path, "/")
-	if trimmed == "" {
-		return host + "/", ""
+	host := strings.ToLower(u.Host)
+	host = strings.TrimPrefix(host, "www.")
+	escaped := u.EscapedPath()
+	if escaped == "" {
+		escaped = "/"
 	}
-	segs := strings.Split(trimmed, "/")
-	first := strings.ToLower(segs[0])
-	if isKnownLocaleSegment(first) && len(segs) >= 2 {
-		rest := "/" + strings.Join(segs[1:], "/")
-		return host + strings.ToLower(rest), first
+	path := strings.TrimPrefix(escaped, "/")
+	locale := ""
+	if path != "" {
+		segs := strings.Split(path, "/")
+		first := strings.ToLower(segs[0])
+		if len(segs) >= 2 && isKnownLocaleSegment(first) {
+			locale = first
+			path = strings.Join(segs[1:], "/")
+		}
 	}
-	return host + "/" + strings.ToLower(trimmed), ""
+	canonical := host + "/" + path
+	if u.RawQuery != "" {
+		canonical += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		canonical += "#" + u.Fragment
+	}
+	return canonical, locale
 }
 
 func isKnownLocaleSegment(seg string) bool {
+	seg = strings.ToLower(strings.TrimSpace(seg))
 	if !localeSegRe.MatchString(seg) {
 		return false
 	}
@@ -150,17 +168,120 @@ func isKnownLocaleSegment(seg string) bool {
 	if i := strings.IndexByte(lang, '-'); i >= 0 {
 		lang = lang[:i]
 	}
+	if !knownLocaleLanguage(lang) {
+		return false
+	}
+	if !strings.Contains(seg, "-") && ambiguousBareLocale(lang) {
+		return false
+	}
+	return true
+}
+
+func knownLocaleLanguage(lang string) bool {
 	switch lang {
-	case "zh", "en", "pt", "es", "fr", "de", "ja", "ko", "ru", "it", "nl", "vi", "th", "ar", "tr", "pl", "id", "ms", "sv", "no", "da", "fi", "cs", "hu", "ro", "uk", "el", "he", "hi":
+	case "zh", "en", "pt", "es", "fr", "de", "ja", "ko", "ru", "it", "nl", "vi", "th", "ar", "tr", "pl", "id", "ms", "sv", "no", "da", "fi", "cs", "hu", "ro", "uk", "el", "he", "hi", "sr", "bg", "hr", "sk", "lt", "lv", "et", "is", "ga", "cy", "sq", "mk", "bs", "ka", "hy", "az", "kk", "uz", "fa", "ur", "bn", "ta", "te", "ml", "mr", "gu", "pa", "ne", "si", "km", "lo", "my", "am", "sw", "af", "eu", "ca", "gl", "fil":
 		return true
 	default:
 		return false
 	}
 }
 
+// ambiguousBareLocale avoids treating common technical path segments such as
+// /it/ or /id/ as standalone locales without a region/script subtag.
+func ambiguousBareLocale(lang string) bool {
+	switch lang {
+	case "it", "id", "no", "cs", "ms", "uk", "ar", "hi", "tr":
+		return true
+	default:
+		return false
+	}
+}
+
+const japaneseShinjitaiChars = "気図対実発変売読駅円広県検権焼鉄薬歳様総続経験顔黒竜戦"
+
+// latinLocaleStopWords is a lightweight language guess for Latin-script queries.
+// It is only used to pick a locale variant during deduplication, never to drop
+// results solely on this heuristic.
+var latinLocaleStopWords = map[string]string{
+	"en": " the and for with how what best review vs install guide tutorial download latest news price where which is are to of in on at by or as if from can use using ",
+	"fr": " le la les des une un pour avec comment installer telecharger telechargement tutoriel guide meilleur meilleurs prix actualite actualites ou est sont du au aux en ",
+	"es": " el la los las para con como instalar descargar guia guias mejores mejor precio noticias donde es son del al ",
+	"de": " der die das und mit fur wie installieren herunterladen anleitung beste besten preis wo ist sind im zu den dem ein eine ",
+	"pt": " o a os as para com como instalar baixar guia guias melhores melhor preco noticias onde e sao do da dos das ",
+	"it": " il lo la i gli le per con come installare scaricare guida migliori migliore prezzo notizie dove e sono del della ",
+	"nl": " het een voor met hoe installeren downloaden handleiding beste prijs waar is zijn van de ",
+	"vi": " cai cach huong dan tai huong dan nao la nhat ",
+	"id": " cara dan untuk dengan yang terbaru unduh panduan terbaik adalah ",
+	"tr": " nasil ve icin ile en iyi indir rehber en son nedir ",
+}
+
+// detectQueryLocale refines the coarse zh/en/mixed hint using unobtrusive
+// script and stopword signals, so locale dedup/filtering does not treat every
+// Latin-script query as English or every Han query as Chinese.
+func detectQueryLocale(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	var han, kana, hangul, cyrillic, latin int
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			han++
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		case unicode.Is(unicode.Cyrillic, r):
+			cyrillic++
+		case unicode.IsLetter(r):
+			latin++
+		}
+	}
+	switch {
+	case kana > 0:
+		return "ja"
+	case strings.ContainsAny(text, japaneseShinjitaiChars):
+		return "ja"
+	case hangul > 0:
+		return "ko"
+	case cyrillic > 0:
+		return "ru"
+	case han > 0 && latin > 0:
+		return "mixed"
+	case han > 0:
+		return "zh"
+	}
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(words) == 0 {
+		return ""
+	}
+	bestLang := ""
+	bestHits := 0
+	for _, lang := range []string{"en", "fr", "es", "de", "pt", "it", "nl", "vi", "id", "tr"} {
+		hits := 0
+		for _, w := range words {
+			if strings.Contains(latinLocaleStopWords[lang], " "+w+" ") {
+				hits++
+			}
+		}
+		if hits > bestHits {
+			bestHits = hits
+			bestLang = lang
+		}
+	}
+	return bestLang
+}
+
 func localePreferenceScore(locale, queryLang string) int {
 	l := strings.ToLower(locale)
-	switch queryLang {
+	q := strings.ToLower(queryLang)
+	if q == "mixed" {
+		q = "zh"
+	}
+	switch q {
 	case "zh", "mixed":
 		switch {
 		case l == "zh-cn" || l == "zh-hans" || l == "zh":
@@ -187,7 +308,14 @@ func localePreferenceScore(locale, queryLang string) int {
 		}
 	default:
 		if l == "" {
-			return 3
+			return 4
+		}
+		lang := l
+		if i := strings.IndexByte(lang, '-'); i >= 0 {
+			lang = lang[:i]
+		}
+		if q != "" && lang == q {
+			return 5
 		}
 		return 2
 	}
@@ -254,29 +382,32 @@ func isForeignNonChineseNonEnglishLocale(loc string) bool {
 // isLikelyForeignScript identifies pages with zero Han characters and obvious non-English
 // diacritic/script characters (Portuguese/Spanish/French/German/Japanese/Korean/Cyrillic).
 func isLikelyForeignScript(text string) bool {
-	han := 0
-	foreign := 0
+	var han, kana, hangul, cyrillic, diacritic int
 	for _, r := range text {
-		if unicode.Is(unicode.Han, r) {
+		switch {
+		case unicode.Is(unicode.Han, r):
 			han++
-			if han >= 2 {
-				return false
-			}
-			continue
-		}
-		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) ||
-			unicode.Is(unicode.Hangul, r) || unicode.Is(unicode.Cyrillic, r) ||
-			(r >= 0x00C0 && r <= 0x024F) {
-			foreign++
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		case unicode.Is(unicode.Cyrillic, r):
+			cyrillic++
+		case r >= 0x00C0 && r <= 0x024F:
+			diacritic++
 		}
 	}
-	return han == 0 && foreign >= 4
+	if strings.ContainsAny(text, japaneseShinjitaiChars) {
+		return true
+	}
+	return kana >= 2 || hangul >= 2 || cyrillic >= 4 || (han == 0 && diacritic >= 4)
 }
 
 func extractAccountKey(res provider.SearchResult) string {
+	host := ""
 	u, err := url.Parse(strings.TrimSpace(res.URL))
 	if err == nil && u.Host != "" {
-		host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+		host = strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
 		if host == "sohu.com" || strings.HasSuffix(host, ".sohu.com") {
 			if m := sohuArticleRe.FindStringSubmatch(u.Path); len(m) == 2 {
 				return "sohu:" + m[1]
@@ -293,11 +424,26 @@ func extractAccountKey(res provider.SearchResult) string {
 				rest = rest[:cut]
 			}
 			if author := strings.TrimSpace(rest); author != "" {
+				if isPlaceholderAuthor(author) {
+					return ""
+				}
+				if host != "" {
+					return "author:" + host + ":" + strings.ToLower(author)
+				}
 				return "author:" + strings.ToLower(author)
 			}
 		}
 	}
 	return ""
+}
+
+func isPlaceholderAuthor(author string) bool {
+	switch strings.ToLower(strings.TrimSpace(author)) {
+	case "匿名用户", "知乎用户", "匿名", "已注销", "unknown", "anonymous":
+		return true
+	default:
+		return false
+	}
 }
 
 func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provider.SearchResult {
@@ -343,9 +489,6 @@ func snippetShingles(s string) map[string]struct{} {
 	for _, r := range strings.ToLower(s) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Han, r) {
 			runes = append(runes, r)
-		}
-		if len(runes) >= 400 {
-			break
 		}
 	}
 	if len(runes) < 40 {
