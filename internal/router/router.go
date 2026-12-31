@@ -2221,12 +2221,12 @@ func isAuthOrChallengePath(rawURL string) bool {
 
 // detectFetchBlockPage identifies high-confidence anti-bot challenge or login-wall
 // interstitials so web_fetch fails over to another extractor instead of caching garbage.
+// xTwitterDomainRe matches complete x.com/twitter.com host labels, including optional subdomains.
+// It rejects substrings such as x.computer and notwitter.com.
 var (
-	xTwitterWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])`)
-	// Match x.com/twitter.com as complete host labels, including optional subdomains,
-	// while rejecting substrings such as x.computer and notwitter.com.
-	xTwitterDomainRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\\.)*(?:x\\.com|twitter\\.com)(?:$|[^a-z0-9_.-])`)
-	fetchTargetWarningRe = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*`)
+	xTwitterWordRe       = regexp.MustCompile(\`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])\`)
+	xTwitterDomainRe     = regexp.MustCompile(\`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)*(?:x\.com|twitter\.com)(?:$|[^a-z0-9_.-])\`)
+	fetchTargetWarningRe = regexp.MustCompile(\`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*\`)
 )
 
 func (r *Router) prependMatchingSpecialist(chain []provider.Fetcher, req provider.FetchRequest) []provider.Fetcher {
