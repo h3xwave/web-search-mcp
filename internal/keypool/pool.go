@@ -317,6 +317,7 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 		idx           int
 		halfOpen      bool
 		staleHalfOpen bool
+		staleProbe    bool
 		score         float64
 	}
 
@@ -367,6 +368,22 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 		})
 	}
 
+	// Promote at most one stale half-open key per request. Other stale probes
+	// remain behind healthy keys so a pool with many dead keys cannot create a
+	// serial failure storm before reaching a healthy key.
+	staleProbe := -1
+	for i, av := range available {
+		if !av.staleHalfOpen {
+			continue
+		}
+		if staleProbe < 0 || p.slots[av.idx].coolingUntil.Before(p.slots[available[staleProbe].idx].coolingUntil) {
+			staleProbe = i
+		}
+	}
+	if staleProbe >= 0 {
+		available[staleProbe].staleProbe = true
+	}
+
 	if len(available) == 0 {
 		return nil, &AllCoolingError{
 			Provider:        p.provider,
@@ -379,8 +396,8 @@ func (p *Pool) PickOrder() ([]Candidate, error) {
 	case StrategyRoundRobin:
 		start := p.cursor % n
 		sort.SliceStable(available, func(i, j int) bool {
-			if available[i].staleHalfOpen != available[j].staleHalfOpen {
-				return available[i].staleHalfOpen
+			if available[i].staleProbe != available[j].staleProbe {
+				return available[i].staleProbe
 			}
 			if available[i].halfOpen != available[j].halfOpen {
 				return !available[i].halfOpen
