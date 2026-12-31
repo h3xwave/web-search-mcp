@@ -2224,9 +2224,9 @@ func isAuthOrChallengePath(rawURL string) bool {
 // xTwitterDomainRe matches complete x.com/twitter.com host labels, including optional subdomains.
 // It rejects substrings such as x.computer and notwitter.com.
 var (
-	xTwitterWordRe       = regexp.MustCompile(\`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])\`)
-	xTwitterDomainRe     = regexp.MustCompile(\`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)*(?:x\.com|twitter\.com)(?:$|[^a-z0-9_.-])\`)
-	fetchTargetWarningRe = regexp.MustCompile(\`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*\`)
+	xTwitterWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])`)
+	xTwitterDomainRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)*(?:x\.com|twitter\.com)(?:$|[^a-z0-9_.-])`)
+	fetchTargetWarningRe = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*`)
 )
 
 func (r *Router) prependMatchingSpecialist(chain []provider.Fetcher, req provider.FetchRequest) []provider.Fetcher {
