@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,12 +123,14 @@ func New(cfg *config.Config) *Router {
 	searxng := provider.NewSearXNG(cfg.Providers.SearXNG, apiClient)
 	yuanbao := provider.NewYuanbao(cfg.Providers.Yuanbao, apiClient, cfg.Providers.CooldownMax)
 	doubao := provider.NewDoubao(cfg.Providers.Doubao, apiClient, cfg.Providers.CooldownMax)
+	grok := provider.NewGrok(cfg.Providers.Grok, apiClient, cfg.Providers.CooldownMax)
+	specialist := provider.NewSpecialistFetcher(cfg.Fetch, apiClient)
 	local := provider.NewLocalFetcher(cfg.Fetch, cfg.Network.Proxy, cfg.Server.ProviderTimeout)
 
 	return NewWithProviders(
 		cfg,
-		[]provider.Searcher{keenable, tavily, doubao, firecrawl, zhihu, zhihuGlobal, yuanbao, jina, exa, you, searxng, duck},
-		[]provider.Fetcher{keenable, tavily, firecrawl, jina, local},
+		[]provider.Searcher{keenable, tavily, doubao, firecrawl, zhihu, zhihuGlobal, yuanbao, jina, exa, you, searxng, duck, grok},
+		[]provider.Fetcher{specialist, keenable, tavily, firecrawl, jina, local},
 	)
 }
 
@@ -524,8 +527,20 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		preDecisionChain := append([]provider.Searcher(nil), chain...)
 		var decTrace *provider.DecisionTrace
 		keepDecisionPrimary := false
+		grokPinnedOnX := false
 
-		if r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
+		if r.cfg.Providers.Grok.AutoOnXQueryEnabled() &&
+			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
+			isExplicitXTwitterQuery(effectiveReq) {
+			if g, ok := r.registry.Searcher("grok"); ok && g.Configured() &&
+				!r.searchStats.IsCircuitOpen(g.Name()) && r.hasHealthyCapacity(g) {
+				chain = prependSearcher(chain, g)
+				grokPinnedOnX = true
+				hintsSummary = append(hintsSummary, "x_query=grok")
+			}
+		}
+
+		if !grokPinnedOnX && r.decisionRouter != nil && (req.Provider == "" || strings.EqualFold(req.Provider, "auto")) {
 			candProviders, candNames := r.decisionCandidates(chain, effectiveHints)
 			dec, tr := r.decisionRouter.Decide(workCtx, effectiveReq, hints, candNames)
 			decTrace = tr
@@ -597,7 +612,7 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 			}
 		}
 
-		if len(r.cfg.Routing.ChineseWeights) > 0 &&
+		if !grokPinnedOnX && len(r.cfg.Routing.ChineseWeights) > 0 &&
 			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
 			isChineseGeneralQuery(effectiveHints) {
 			if !keepDecisionPrimary {
@@ -1137,6 +1152,7 @@ func (r *Router) fetchInternal(ctx context.Context, req provider.FetchRequest) (
 		if err != nil {
 			return nil, err
 		}
+		chain = r.prependMatchingSpecialist(chain, req)
 
 		names := make([]string, len(chain))
 		for i, c := range chain {
@@ -2206,9 +2222,116 @@ func isAuthOrChallengePath(rawURL string) bool {
 
 // detectFetchBlockPage identifies high-confidence anti-bot challenge or login-wall
 // interstitials so web_fetch fails over to another extractor instead of caching garbage.
+// xTwitterDomainRe matches complete x.com/twitter.com host labels, including optional subdomains.
+// It rejects substrings such as x.computer and notwitter.com.
+var (
+	xTwitterWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])`)
+	xTwitterDomainRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)*(?:x\.com|twitter\.com)(?:$|[^a-z0-9_.-])`)
+	negatedSiteTokenRe   = regexp.MustCompile(`(?i)(?:^|\s)-site:\S+`)
+	fetchTargetWarningRe = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*`)
+)
+
+func (r *Router) prependMatchingSpecialist(chain []provider.Fetcher, req provider.FetchRequest) []provider.Fetcher {
+	if req.Provider != "" && !strings.EqualFold(req.Provider, "auto") {
+		return chain
+	}
+	// Strip any URLMatcher (e.g. specialist listed in routing.fetch_order) that
+	// does not support this URL so non-matching URLs never emit wasted HTTP 400 attempts.
+	filtered := make([]provider.Fetcher, 0, len(chain))
+	for _, f := range chain {
+		if matcher, ok := f.(provider.URLMatcher); ok && !matcher.SupportsURL(req.URL) {
+			continue
+		}
+		filtered = append(filtered, f)
+	}
+	if strings.TrimSpace(req.Prompt) != "" || !r.cfg.Fetch.SpecialistsEnabled() {
+		return filtered
+	}
+	spec, ok := r.registry.Fetcher("specialist")
+	if !ok || !spec.Configured() || r.fetchStats.IsCircuitOpen(spec.Name()) {
+		return filtered
+	}
+	matcher, ok := spec.(provider.URLMatcher)
+	if !ok || !matcher.SupportsURL(req.URL) {
+		return filtered
+	}
+	out := make([]provider.Fetcher, 0, len(filtered)+1)
+	out = append(out, spec)
+	for _, f := range filtered {
+		if f.Name() != spec.Name() {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func prependSearcher(chain []provider.Searcher, head provider.Searcher) []provider.Searcher {
+	out := make([]provider.Searcher, 0, len(chain)+1)
+	out = append(out, head)
+	for _, s := range chain {
+		if s.Name() != head.Name() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isXTwitterHost(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.TrimPrefix(norm, "https://")
+	norm = strings.TrimPrefix(norm, "http://")
+	if idx := strings.IndexByte(norm, '/'); idx >= 0 {
+		norm = norm[:idx]
+	}
+	norm = strings.TrimPrefix(norm, "*.")
+	return norm == "x.com" || strings.HasSuffix(norm, ".x.com") || norm == "twitter.com" || strings.HasSuffix(norm, ".twitter.com")
+}
+
+func isExplicitXTwitterQuery(req provider.SearchRequest) bool {
+	for _, d := range req.BlockedDomains {
+		if isXTwitterHost(d) {
+			return false
+		}
+	}
+	if len(req.AllowedDomains) > 0 {
+		for _, d := range req.AllowedDomains {
+			if isXTwitterHost(d) {
+				return true
+			}
+		}
+		// Explicit non-X domain lock (e.g. site:docs.go.dev twitter oauth) should
+		// not be overridden by Grok X/Twitter auto-pinning.
+		return false
+	}
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	if q == "" {
+		return false
+	}
+	// Strip explicit negative site filters (e.g. "-site:x.com") so queries that
+	// exclude X/Twitter do not route to Grok even when query_hints is disabled.
+	q = strings.TrimSpace(negatedSiteTokenRe.ReplaceAllString(q, " "))
+	if xTwitterDomainRe.MatchString(q) {
+		return true
+	}
+	for _, kw := range []string{"推特", "推文", "发推", "x平台"} {
+		if strings.Contains(q, kw) {
+			return true
+		}
+	}
+	return xTwitterWordRe.MatchString(q)
+}
+
 func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) string {
 	if resp == nil {
 		return ""
+	}
+	if strings.EqualFold(resp.Provider, "jina") {
+		if trimmedBody := strings.TrimSpace(resp.Content); trimmedBody != "" {
+			prefix := truncateRunes(trimmedBody, 600)
+			if m := fetchTargetWarningRe.FindString(prefix); m != "" {
+				return fmt.Sprintf("reader reported target error (%s)", strings.TrimSpace(m))
+			}
+		}
 	}
 	reqIsAuth := isAuthOrChallengePath(requestedURL)
 	if !reqIsAuth && resp.URL != "" && isAuthOrChallengePath(resp.URL) {

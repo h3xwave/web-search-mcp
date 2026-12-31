@@ -91,6 +91,8 @@ routing:
   query_hints: true
   # 默认返回结果数（1–20）
   default_search_count: 6
+  # web_search 整包输出字符硬上限（rune 数，防止高 count 撑爆客户端上下文；0 = 不限制）
+  search_max_total_chars: 32000
   # 可选决策模型路由（默认关闭，保持零外部模型依赖；开启后会将未缓存的查询文本发送到 base_url，可能改写查询/补全 time_range/升级 fused 并产生额外模型费用，超时或校验失败静默回退本地规则）
   decision_router:
     enabled: false
@@ -126,6 +128,10 @@ fetch:
   allow_private_urls: false
   # 本地兜底抓取时使用的 User-Agent
   local_user_agent: "web-search-mcp/0.2 (+https://github.com/h3xwave/web-search-mcp)"
+  # 内置免 Key 结构化专家抓取器（命中 GitHub Issue/PR/Release、StackExchange、arXiv、Wikipedia 时优先走官方公开 API，失败自动回退 fetch_order）
+  specialists: true
+  # 可选 GitHub Token（提高 GitHub Issue/PR/Release API 限额；也可用 GITHUB_TOKEN 环境变量注入，不填也能免 Key 抓取公开仓库）
+  github_token: ""
 
 providers:
   # 后台刷新各 provider 额度的周期：
@@ -241,3 +247,16 @@ providers:
     key_strategy: smart         # smart | least_used | round_robin | ordered
     base_url: https://open.feedcoopapi.com/search_api/web_search
     monthly_limit: 0            # 可选每把 Key 北京时间自然月上限（0 = 不限制；搜索与搜图共用；免费额度 500/月可设为 497）
+
+  grok:
+    # 可选按需 Grok / X(Twitter) 实时检索（默认关闭且不进默认 search_order，不影响普通搜索延迟与成本）
+    # 开启后仅在显式 provider="grok" 或命中 X/Twitter 查询意图（auto_on_x_query: true）时触发
+    enabled: false
+    protocol: auto              # auto（api.x.ai 走 responses，其余网关走 chat）| responses | chat
+    api_keys: []                # 也可用 GROK_ENABLED=true / GROK_API_KEY / GROK_BASE_URL / GROK_MODEL 注入
+    key_strategy: smart         # smart | least_used | round_robin | ordered
+    base_url: https://api.x.ai  # 官方 xAI 或兼容 OpenAI /v1/chat/completions 的自建网关（如 http://127.0.0.1:8000）
+    model: grok-4
+    web_search: true            # responses 协议下是否启用 web_search 工具
+    x_search: true              # responses 协议下是否启用 x_search（X/Twitter）工具
+    auto_on_x_query: true       # 自动将显式 X/Twitter 查询路由到 grok（失败自动回退常规搜索链）

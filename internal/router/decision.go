@@ -114,6 +114,7 @@ var providerDescriptions = map[string]string{
 	"exa":          "Neural semantic search for research papers, niche technical blogs, company profiles, and conceptual discovery.",
 	"you":          "General web search with fresh news snippets and broad multilingual coverage.",
 	"searxng":      "Self-hosted meta-search instance aggregating multiple upstream engines; privacy-friendly and coverage depends on instance settings.",
+	"grok":         "Optional Grok real-time web and X/Twitter search for live social posts and breaking updates on x.com/twitter.com.",
 }
 
 func newDecisionRouter(cfg config.DecisionRouterConfig, proxyMode string, now func() time.Time) *DecisionRouter {

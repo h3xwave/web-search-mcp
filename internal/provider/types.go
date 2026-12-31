@@ -122,14 +122,15 @@ type FetchRequest struct {
 
 // FetchResponse holds the full extracted Markdown/text of a page (before client-side offset slicing).
 type FetchResponse struct {
-	Provider string        `json:"provider"`
-	KeyHint  string        `json:"key_hint,omitempty"`
-	URL      string        `json:"url"`
-	Title    string        `json:"title,omitempty"`
-	Content  string        `json:"content"`
-	Cached   bool          `json:"cached,omitempty"`
-	Elapsed  time.Duration `json:"elapsed_ms"`
-	Trace    *RoutingTrace `json:"trace,omitempty"`
+	Provider   string        `json:"provider"`
+	SourceType string        `json:"source_type,omitempty"`
+	KeyHint    string        `json:"key_hint,omitempty"`
+	URL        string        `json:"url"`
+	Title      string        `json:"title,omitempty"`
+	Content    string        `json:"content"`
+	Cached     bool          `json:"cached,omitempty"`
+	Elapsed    time.Duration `json:"elapsed_ms"`
+	Trace      *RoutingTrace `json:"trace,omitempty"`
 }
 
 // BatchFetchItem holds the per-URL outcome of a concurrent FetchBatch call.
@@ -238,6 +239,12 @@ type QuotaSyncer interface {
 // keyed API providers ahead of them unless explicitly ordered first.
 type FallbackProvider interface {
 	IsFallback() bool
+}
+
+// URLMatcher is optionally implemented by specialist fetchers that handle only a
+// known set of URL patterns (e.g. GitHub issues/PRs/releases, StackExchange, arXiv, Wikipedia).
+type URLMatcher interface {
+	SupportsURL(rawURL string) bool
 }
 
 // ErrorScope identifies which boundary produced a provider failure.
