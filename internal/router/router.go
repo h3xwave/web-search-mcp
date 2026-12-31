@@ -2293,10 +2293,15 @@ func isExplicitXTwitterQuery(req provider.SearchRequest) bool {
 			return false
 		}
 	}
-	for _, d := range req.AllowedDomains {
-		if isXTwitterHost(d) {
-			return true
+	if len(req.AllowedDomains) > 0 {
+		for _, d := range req.AllowedDomains {
+			if isXTwitterHost(d) {
+				return true
+			}
 		}
+		// Explicit non-X domain lock (e.g. site:docs.go.dev twitter oauth) should
+		// not be overridden by Grok X/Twitter auto-pinning.
+		return false
 	}
 	q := strings.ToLower(strings.TrimSpace(req.Query))
 	if q == "" {

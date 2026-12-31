@@ -24,8 +24,9 @@ const (
 )
 
 var (
-	jinaURLPattern         = regexp.MustCompile("https?://[^\\s<>\"')]+")
-	jinaTargetErrorPattern = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(\d{3})\b[^\r\n]*`)
+	jinaURLPattern              = regexp.MustCompile("https?://[^\\s<>\"')]+")
+	jinaTargetErrorPattern      = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(\d{3})\b[^\r\n]*`)
+	jinaWarningFieldErrorRegexp = regexp.MustCompile(`(?im)^(?:Warning:\s*)?Target URL returned error\s+(\d{3})\b[^\r\n]*`)
 )
 
 // Jina implements Searcher, Fetcher, and PoolAware using Jina's Search and Reader APIs.
@@ -279,16 +280,20 @@ func (j *Jina) doFetch(ctx context.Context, apiKey, keyHint string, body jinaRea
 // an upstream target HTTP error (401/403/404/410/429/451/5xx) in data.warning
 // or the leading lines of data.content.
 func detectJinaTargetError(warning, content string) (int, string, bool) {
-	candidates := make([]string, 0, 2)
+	type check struct {
+		sample string
+		re     *regexp.Regexp
+	}
+	checks := make([]check, 0, 2)
 	if w := strings.TrimSpace(warning); w != "" {
-		candidates = append(candidates, w)
+		checks = append(checks, check{sample: w, re: jinaWarningFieldErrorRegexp})
 	}
 	trimmed := strings.TrimSpace(content)
 	if trimmed != "" {
-		candidates = append(candidates, leadingRunes(trimmed, 600))
+		checks = append(checks, check{sample: leadingRunes(trimmed, 600), re: jinaTargetErrorPattern})
 	}
-	for _, sample := range candidates {
-		m := jinaTargetErrorPattern.FindStringSubmatch(sample)
+	for _, c := range checks {
+		m := c.re.FindStringSubmatch(c.sample)
 		if len(m) < 2 {
 			continue
 		}

@@ -727,11 +727,23 @@ func formatSearchResponseWithBudget(resp *provider.SearchResponse, explain bool,
 	}
 
 	out := strings.TrimRight(b.String(), "\n")
+	if maxTotalChars > 0 {
+		if traceBlock != "" {
+			if utf8.RuneCountInString(out)+traceRunes <= maxTotalChars {
+				return out + traceBlock
+			}
+			// Clip only the body to bodyBudget so Routing-Trace JSON is never sliced in half.
+			if bodyBudget > 0 {
+				return truncateRunesEllipsis(out, bodyBudget) + traceBlock
+			}
+		}
+		if utf8.RuneCountInString(out) > maxTotalChars {
+			return truncateRunesEllipsis(out, maxTotalChars)
+		}
+		return out
+	}
 	if traceBlock != "" {
 		out += traceBlock
-	}
-	if maxTotalChars > 0 && utf8.RuneCountInString(out) > maxTotalChars {
-		return truncateRunesEllipsis(out, maxTotalChars)
 	}
 	return out
 }

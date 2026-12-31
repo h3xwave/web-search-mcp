@@ -244,6 +244,13 @@ func TestRouterOptInGrokRoutingOnExplicitXQueries(t *testing.T) {
 	}); err != nil || respBlocked.Provider != "keenable" {
 		t.Fatalf("blocked twitter.com should not route to grok, got resp=%+v err=%v", respBlocked, err)
 	}
+	if respNonXDomain, err := r.Search(context.Background(), provider.SearchRequest{
+		Query:          "twitter oauth setup",
+		AllowedDomains: []string{"docs.go.dev"},
+		NoCache:        true,
+	}); err != nil || respNonXDomain.Provider != "keenable" {
+		t.Fatalf("non-X allowed_domains lock should not route to grok, got resp=%+v err=%v", respNonXDomain, err)
+	}
 	if grokCalls.Load() != 0 {
 		t.Fatalf("grok should not be called on ordinary/excluded queries, got %d calls", grokCalls.Load())
 	}

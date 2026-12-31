@@ -130,6 +130,28 @@ func TestFormatSearchResponseEnforcesTotalCharBudget(t *testing.T) {
 		t.Fatalf("Routing-Trace JSON was corrupted under budget truncation: err=%v raw=%q", err, parts[1])
 	}
 
+	// Long URL + explain=true must still preserve intact Routing-Trace JSON within budget.
+	longURLResp := &provider.SearchResponse{
+		Provider: "keenable",
+		Results: []provider.SearchResult{
+			{Title: "Long URL Result", URL: "https://example.com/" + strings.Repeat("a", 650), Snippet: "snippet"},
+			{Title: "Second", URL: "https://example.com/2", Snippet: "second"},
+		},
+		Trace: &provider.RoutingTrace{Policy: "adaptive", Strategy: "single"},
+	}
+	longOut := formatSearchResponseWithBudget(longURLResp, true, 600)
+	if runes := utf8.RuneCountInString(longOut); runes > 600 {
+		t.Fatalf("long URL search response exceeded 600-rune budget: got %d", runes)
+	}
+	longParts := strings.SplitN(longOut, "\n\nRouting-Trace: ", 2)
+	if len(longParts) != 2 {
+		t.Fatalf("expected intact Routing-Trace for long URL response:\n%s", longOut)
+	}
+	var longTrace provider.RoutingTrace
+	if err := json.Unmarshal([]byte(longParts[1]), &longTrace); err != nil || longTrace.Policy != "adaptive" {
+		t.Fatalf("long URL Routing-Trace JSON was sliced: err=%v raw=%q", err, longParts[1])
+	}
+
 	// Budget 0 disables total cap.
 	unlimited := formatSearchResponseWithBudget(resp, false, 0)
 	if strings.Contains(unlimited, "[Output truncated:") || !strings.Contains(unlimited, "10. Result Title") {
