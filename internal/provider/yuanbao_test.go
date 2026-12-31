@@ -43,6 +43,19 @@ func TestYuanbaoSearchContract(t *testing.T) {
 	}
 }
 
+func TestYuanbaoMessageClassification(t *testing.T) {
+	for _, message := range []string{"未找到结果", "no results", "暂无结果"} {
+		if !isYuanbaoNoResultsMessage(message) {
+			t.Errorf("message %q should be treated as an empty result", message)
+		}
+	}
+	for _, message := range []string{"无权访问", "参数错误", "sensitive query"} {
+		if !isYuanbaoRequestMessage(message) {
+			t.Errorf("message %q should be treated as a request error", message)
+		}
+	}
+}
+
 func TestYuanbaoRejectsEmptyQuery(t *testing.T) {
 	p := NewYuanbao(config.YuanbaoConfig{Enabled: true, APIKeys: []string{"yb-test"}}, http.DefaultClient, time.Minute)
 	if _, err := p.Search(context.Background(), SearchRequest{}); err == nil {
@@ -215,5 +228,30 @@ func TestYuanbaoBlockedQueryMsgAndErrorPolicies(t *testing.T) {
 		if retryable != tc.wantRetry || status != tc.wantStatus {
 			t.Errorf("code=%q got (retry=%v, status=%d) want (retry=%v, status=%d)", tc.code, retryable, status, tc.wantRetry, tc.wantStatus)
 		}
+	}
+}
+
+func TestYuanbaoUnknownMessageDoesNotRotateOrCoolKeys(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Response":{"Pages":[],"Msg":"session expired; please sign in"}}`))
+	}))
+	defer server.Close()
+
+	p := NewYuanbao(config.YuanbaoConfig{
+		Enabled: true,
+		APIKeys: []string{"y-one", "y-two"},
+		BaseURL: server.URL,
+	}, server.Client(), time.Minute)
+	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.IsRetryable() {
+		t.Fatalf("unknown message should be a non-retryable provider error, got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "session expired") {
+		t.Fatalf("unknown message was not preserved: %v", err)
+	}
+	if healthy, total, _ := p.Headroom(); healthy != 2 || total != 2 {
+		t.Fatalf("unknown message cooled or rotated keys: healthy=%d total=%d status=%+v", healthy, total, p.Status().Keys)
 	}
 }

@@ -254,7 +254,17 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 			return nil, NewAPIErrorWithPolicy(yuanbaoProviderName, scope, retryable, status, retryAfter, message, nil)
 		}
 		if strings.TrimSpace(parsed.Response.Msg) != "" && len(parsed.Response.Pages) == 0 && len(pages) == 0 {
-			return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+strings.TrimSpace(parsed.Response.Msg))
+			msg := strings.TrimSpace(parsed.Response.Msg)
+			if isYuanbaoNoResultsMessage(msg) {
+				return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: []SearchResult{}, Elapsed: time.Since(start)}, nil
+			}
+			if isYuanbaoRequestMessage(msg) {
+				return nil, NewRequestError(yuanbaoProviderName, "Yuanbao response: "+msg)
+			}
+			// An unrecognised human-readable message has no stable retry semantics.
+			// Do not cool the current API key or rotate to another key based only on
+			// an opaque Msg; keep the response as a non-retryable provider error.
+			return nil, NewResponseError(yuanbaoProviderName, "Yuanbao response: "+msg, nil)
 		}
 		if len(pages) == 0 {
 			pages = parsed.Response.Pages
@@ -295,6 +305,26 @@ func (y *Yuanbao) doSearch(ctx context.Context, apiKey, keyHint string, body yua
 		results = results[:resultLimit]
 	}
 	return &SearchResponse{Provider: yuanbaoProviderName, KeyHint: keyHint, Query: body.Query, Results: results, Elapsed: time.Since(start)}, nil
+}
+
+func isYuanbaoNoResultsMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"no result", "no results", "未找到", "无结果", "没有找到", "暂无结果", "未检索到"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isYuanbaoRequestMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	for _, marker := range []string{"black", "sensitive", "invalid", "not allowed", "无权", "权限", "禁止", "不允许", "非法", "敏感", "违规", "参数错误", "请求错误"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeYuanbaoText fixes Tencent Yuanbao upstream halfwidth CJK punctuation

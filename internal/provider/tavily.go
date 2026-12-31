@@ -155,6 +155,9 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return keypool.QuotaInfo{}, NewAPIError("tavily", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))
 	}
+	if providerResponseBodyLooksLikeError(raw) {
+		return keypool.QuotaInfo{}, NewAPIError("tavily", http.StatusBadGateway, 0, extractErrorMessage(raw, "upstream returned an error response"))
+	}
 	var parsed tavilyUsageResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return keypool.QuotaInfo{}, NewAPIError("tavily", 0, 0, "decode usage response: "+err.Error(), err)
@@ -174,12 +177,16 @@ func (t *Tavily) fetchUsage(ctx context.Context, apiKey string) (keypool.QuotaIn
 		used = parsed.Key.Usage
 	}
 
+	var syncedAt time.Time
+	if limit > 0 || parsed.Key.Limit != nil || parsed.Key.Usage > 0 || parsed.Account.PlanLimit > 0 || parsed.Account.PlanUsage > 0 {
+		syncedAt = time.Now()
+	}
 	return keypool.QuotaInfo{
 		Used:       used,
 		Limit:      limit,
 		QuotaKnown: limit > 0,
 		Plan:       parsed.Account.CurrentPlan,
-		SyncedAt:   time.Now(),
+		SyncedAt:   syncedAt,
 	}, nil
 }
 
@@ -455,6 +462,9 @@ func (t *Tavily) postJSON(ctx context.Context, endpoint, apiKey string, payload 
 		return nil, NewTransportError("tavily", err)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if providerResponseBodyLooksLikeError(raw) {
+			return nil, NewAPIError("tavily", http.StatusBadGateway, 0, extractErrorMessage(raw, "upstream returned an error response"))
+		}
 		return raw, nil
 	}
 	return nil, NewAPIError("tavily", resp.StatusCode, keypool.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), extractErrorMessage(raw, resp.Status))

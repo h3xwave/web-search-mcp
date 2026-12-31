@@ -223,6 +223,7 @@ func TestLocaleSegmentsAmbiguityAndBCP47(t *testing.T) {
 		{"it", false}, {"it-it", true}, {"id", false}, {"uk", false},
 		{"pt", true}, {"pt-br", true}, {"zh-hans", true}, {"zh-hant-tw", true},
 		{"es-419", true}, {"sr-latn-rs", true}, {"uk-ua", true},
+		{"no-code", false}, {"hi-fi", false}, {"it-news", false},
 	}
 	for _, tc := range cases {
 		if got := isKnownLocaleSegment(tc.seg); got != tc.want {
@@ -373,6 +374,27 @@ func TestLocaleScriptHeuristicsKeepChineseBrandsAndDropJapanesePages(t *testing.
 	}
 	if isLikelyForeignScript("中文评测：奈雪の茶 好不好喝") {
 		t.Fatal("Chinese review with a Japanese brand particle must be kept")
+	}
+}
+
+func TestChineseContextOverridesJapanesePlaceHints(t *testing.T) {
+	if got := detectQueryLocale("中文 东京 旅游攻略"); got != "zh" {
+		t.Fatalf("Chinese context with Japanese place name = %q, want zh", got)
+	}
+	if !shouldFilterForeignLocale("中文文章提到ポケモン", "zh") {
+		t.Fatal("Chinese queries with incidental kana should still filter foreign locales")
+	}
+}
+
+func TestLocaleScriptHeuristicsHandleJapaneseWithoutParticles(t *testing.T) {
+	if !isLikelyForeignScript("東京スカイツリー 入場料") {
+		t.Fatal("kana-dominant Japanese text without particles should be foreign")
+	}
+	if isLikelyForeignScript("中文文章提到ポケモン") {
+		t.Fatal("Chinese content with a Japanese brand should not be foreign")
+	}
+	if isLikelyChineseContent("東京都 天気予報") {
+		t.Fatal("Japanese Han-only text with Japanese hints should not be Chinese")
 	}
 }
 

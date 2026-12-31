@@ -303,11 +303,15 @@ func detectQueryLocale(text string) string {
 	}
 	// Japanese-only place/grammar hints outrank shared Han characters, including
 	// mixed Japanese+Latin queries such as "東京 weather".
-	if han > 0 && hasJapaneseOnlyHint(text) {
+	chineseContext := hasChineseContext(text)
+	if han > 0 && hasJapaneseOnlyHint(text) && !chineseContext {
 		return "ja"
 	}
 	switch {
 	case kana > 0:
+		if chineseContext && han > 0 {
+			return "zh"
+		}
 		if han == 0 || (hasJapaneseParticle(text) && han <= 6) || (kana*2 > han && han <= 5) {
 			return "ja"
 		}
@@ -316,6 +320,9 @@ func detectQueryLocale(text string) string {
 		}
 		return "zh"
 	case hangul > 0:
+		if chineseContext && han > 0 {
+			return "zh"
+		}
 		if han == 0 || (hangul*2 > han && han <= 5) {
 			return "ko"
 		}
@@ -367,21 +374,10 @@ func shouldFilterForeignLocale(text, locale string) bool {
 	case "mixed":
 		return true
 	case "zh":
-		// Once the query is confidently Chinese, filter foreign locale pages even
-		// when it is short. Japanese-only hints are classified as ja above.
-		return !hasJapaneseOnlyHint(text) && !containsKanaOrHangul(text)
+		return true
 	default:
 		return false
 	}
-}
-
-func containsKanaOrHangul(text string) bool {
-	for _, r := range text {
-		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
-			return true
-		}
-	}
-	return false
 }
 
 func localePreferenceScore(locale, queryLang string) int {
@@ -507,6 +503,9 @@ func isLikelyForeignScript(text string) bool {
 			diacritic++
 		}
 	}
+	if hasJapaneseOnlyHint(text) && !hasChineseContext(text) {
+		return true
+	}
 	// A Chinese sentence may contain a Japanese/Korean product name.  Strong
 	// Chinese context wins over the incidental script so the locale filter
 	// does not remove a useful result.
@@ -518,7 +517,7 @@ func isLikelyForeignScript(text string) bool {
 	// script signal, not a single brand-name glyph.
 	// Do not classify a page containing both kana and Hangul as one
 	// language: mixed brand names are common in Chinese content.
-	if kana >= 2 && hangul == 0 && (han == 0 || (kana*2 > han && hasJapaneseParticle(text))) {
+	if kana >= 4 && hangul == 0 && (han == 0 || kana > han || (kana*2 > han && hasJapaneseParticle(text))) {
 		return true
 	}
 	if kana > 0 && hangul == 0 && han > 0 && hasJapaneseParticle(text) && han <= 8 {
@@ -553,6 +552,9 @@ func isLikelyChineseContent(text string) bool {
 	if han < 2 || hangul > 0 || cyrillic > 0 {
 		return false
 	}
+	if hasJapaneseOnlyHint(text) && !hasChineseContext(text) {
+		return false
+	}
 	// High-signal Chinese vocabulary is more reliable than the shared Han
 	// script, and also covers Chinese text containing a short brand name.
 	if hasChineseContext(text) {
@@ -578,9 +580,11 @@ func isLikelyChineseContent(text string) bool {
 // conservative: this is a keep-signal, never a drop-signal.
 func hasChineseContext(text string) bool {
 	for _, marker := range []string{
-		"中文", "文章", "页面", "内容", "说明", "提到", "评测", "测评", "推荐",
-		"参数", "品牌", "好不好", "天气", "今天", "如何", "教程", "指南",
-		"安装", "使用", "体验", "价格", "购买", "评价", "介绍", "和", "以及",
+		"中文", "简体", "繁体", "汉语", "页面", "说明", "提到",
+		"评测", "测评", "推荐", "参数", "品牌", "好不好", "今天",
+		"如何", "教程", "指南", "安装", "体验", "价格", "购买",
+		"评价", "介绍", "旅游", "攻略", "美食", "国内", "大陆", "台湾",
+		"香港",
 	} {
 		if strings.Contains(text, marker) {
 			return true
