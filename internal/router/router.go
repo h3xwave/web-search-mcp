@@ -540,39 +540,49 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 					decTrace.Fallback = "tech_guard"
 					r.decisionRouter.MarkProviderSelectionDiscarded()
 				}
-				if dec.Fresh && !hints.FreshHint {
-					hints.FreshHint = true
-					if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
-						effectiveStrategy = "hedged"
-					}
-				}
-				if dec.TimeRange != "" && effectiveReq.RecencyDays <= 0 && strings.TrimSpace(effectiveReq.TimeRange) == "" {
-					effectiveReq.TimeRange = dec.TimeRange
-					effectiveReq.RecencyDays = timeRangeToDays(dec.TimeRange)
-				}
-				if dec.Strategy == "fused" && r.cfg.Routing.DecisionRouter.AllowStrategy &&
-					(req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && len(chain) >= 2 {
-					effectiveStrategy = "fused"
-				}
-				if dec.RewrittenQuery != "" {
-					effectiveReq.Query = dec.RewrittenQuery
-				}
-				// Decision-model rewrites can introduce constraints that the initially
-				// compatible chain did not have (for example a long query for Doubao or
-				// a time range for Jina). Re-filter after mutation; if the decision leaves
-				// no compatible provider, ignore the incompatible rewrite/selection and
-				// keep the chain and request that were valid before the decision.
-				filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
-				if len(filtered) == 0 {
+				if protectTechChain {
+					// A Chinese-general model selection is intentionally ignored for an explicit
+					// technical/academic query. Do not keep any coupled decision fields: a rewrite,
+					// freshness hint, time range, or strategy would otherwise silently change the
+					// user's request while retaining the pre-guard provider chain.
 					chain = preDecisionChain
 					effectiveReq = preDecisionReq
 					effectiveStrategy = preDecisionStrategy
 				} else {
-					chain = filtered
-					// Let decision-model routing keep Zhihu site search on community queries
-					// unless zhihu itself is managed by chinese_weights.
-					if !protectTechChain && dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
-						keepDecisionPrimary = true
+					if dec.Fresh && !hints.FreshHint {
+						hints.FreshHint = true
+						if (req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && r.cfg.Routing.SearchStrategy == "auto" {
+							effectiveStrategy = "hedged"
+						}
+					}
+					if dec.TimeRange != "" && effectiveReq.RecencyDays <= 0 && strings.TrimSpace(effectiveReq.TimeRange) == "" {
+						effectiveReq.TimeRange = dec.TimeRange
+						effectiveReq.RecencyDays = timeRangeToDays(dec.TimeRange)
+					}
+					if dec.Strategy == "fused" && r.cfg.Routing.DecisionRouter.AllowStrategy &&
+						(req.Strategy == "" || strings.EqualFold(req.Strategy, "auto")) && len(chain) >= 2 {
+						effectiveStrategy = "fused"
+					}
+					if dec.RewrittenQuery != "" {
+						effectiveReq.Query = dec.RewrittenQuery
+					}
+					// Decision-model rewrites can introduce constraints that the initially
+					// compatible chain did not have (for example a long query for Doubao or
+					// a time range for Jina). Re-filter after mutation; if the decision leaves
+					// no compatible provider, ignore the incompatible rewrite/selection and
+					// keep the chain and request that were valid before the decision.
+					filtered := r.filterSearchersForRequest(chain, effectiveReq, req.Provider)
+					if len(filtered) == 0 {
+						chain = preDecisionChain
+						effectiveReq = preDecisionReq
+						effectiveStrategy = preDecisionStrategy
+					} else {
+						chain = filtered
+						// Let decision-model routing keep Zhihu site search on community queries
+						// unless zhihu itself is managed by chinese_weights.
+						if dec.Provider == "zhihu" && r.cfg.Routing.ChineseWeights["zhihu"] <= 0 && len(chain) > 0 && chain[0].Name() == "zhihu" {
+							keepDecisionPrimary = true
+						}
 					}
 				}
 			}
