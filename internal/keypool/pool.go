@@ -18,7 +18,7 @@ import (
 	"github.com/h3xwave/web-search-mcp/internal/state"
 )
 
-var embeddedURLRe = regexp.MustCompile(`(?i)(?:https?://|www\.)[^\s()<>]+|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/[^\s,;()<>]*)?`)
+var embeddedURLRe = regexp.MustCompile(`(?i)(?:https?://|www\.)[^\s()<>]+|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/[^\s()<>]*)?`)
 
 const (
 	StrategySmart      = "smart"
