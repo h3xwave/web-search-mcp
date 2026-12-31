@@ -164,7 +164,13 @@ func TestRouterOptInGrokRoutingOnExplicitXQueries(t *testing.T) {
 	r := NewWithProviders(cfg, []provider.Searcher{keen, grok}, nil)
 
 	// 1. Ordinary queries (including ambiguous "X" terms) must NEVER touch Grok.
-	for _, q := range []string{"Go memory model", "macOS X install guide", "x86 assembly tutorial"} {
+	for _, q := range []string{
+		"Go memory model",
+		"macOS X install guide",
+		"x86 assembly tutorial",
+		"x.computer language reference",
+		"notwitter.com migration guide",
+	} {
 		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: q, NoCache: true})
 		if err != nil {
 			t.Fatalf("Search(%q) failed: %v", q, err)
