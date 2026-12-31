@@ -170,7 +170,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_search",
-		Description: "Search the web with bilingual (CN/EN) intent-aware adaptive routing (optional decision model), smart quota-aware multi-key pooling, single/hedged/fused (RRF) strategies, and singleflight coalescing. Leave provider empty/auto for automatic routing, or pick explicitly (e.g. zhihu for Zhihu community reviews/opinions, zhihu_global for Chinese web-wide search including external Chinese media/blogs/GitHub, yuanbao/doubao for Chinese web, keenable/tavily/exa for English/global docs & research).",
+		Description: "Search the web with bilingual (CN/EN) intent-aware adaptive routing (optional decision model), smart quota-aware multi-key pooling, single/hedged/fused (RRF) strategies, and singleflight coalescing. Leave provider empty/auto for automatic routing, or pick explicitly (e.g. zhihu for Zhihu community reviews/opinions, zhihu_global for Chinese web-wide search including external Chinese media/blogs/GitHub, yuanbao/doubao for Chinese web, keenable/tavily/exa for English/global docs & research, or grok for optional Grok/X real-time search).",
 		Annotations: readOnlyOpen,
 	}, s.handleWebSearch)
 
@@ -182,7 +182,7 @@ func New(cfg *config.Config, r *router.Router) *Server {
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "web_fetch",
-		Description: "Fetch and extract one URL (url) or up to 5 URLs concurrently (urls) as clean Markdown using adaptive Keenable / Tavily / Firecrawl / Jina routing with automatic failover to local Readability. Supports offset pagination in single-URL mode and shared character-budget water-filling in batch mode, backed by an in-memory cache.",
+		Description: "Fetch and extract one URL (url) or up to 5 URLs concurrently (urls) as clean Markdown using built-in keyless specialists (GitHub issues/PRs/releases, StackExchange, arXiv, Wikipedia) followed by adaptive Keenable / Tavily / Firecrawl / Jina routing with automatic failover to local Readability. External page content is wrapped in untrusted content fences; supports offset pagination in single-URL mode and shared character-budget water-filling in batch mode, backed by an in-memory cache.",
 		Annotations: readOnlyOpen,
 	}, s.handleWebFetch)
 
@@ -458,7 +458,7 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 	}
 	b.WriteString(fenceUntrustedPageContent(body.String()))
 	if !res.ReturnedAll {
-		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", resp.URL, resp.Provider, res.ContentID)
+		fmt.Fprintf(&b, "\n\n[Tip: call web_read with url=%q, provider=%q, section=\"sN\", content_id=%q to read any section in full]", sanitizeUntrustedHeaderField(in.URL), resp.Provider, res.ContentID)
 	}
 	return textResult(b.String()), nil, nil
 }
@@ -619,74 +619,118 @@ func formatSearchResponseWithBudget(resp *provider.SearchResponse, explain bool,
 	}
 	fmt.Fprintf(&b, " | %d results | %dms%s\n\n", len(resp.Results), resp.Elapsed.Milliseconds(), flags)
 
+	traceBlock := ""
+	traceRunes := 0
+	if explain && resp.Trace != nil {
+		if rawTrace, err := json.Marshal(resp.Trace); err == nil {
+			traceBlock = "\n\nRouting-Trace: " + string(rawTrace)
+			traceRunes = utf8.RuneCountInString(traceBlock)
+		}
+	}
+
+	bodyBudget := maxTotalChars
+	if maxTotalChars > 0 && traceRunes > 0 {
+		if traceRunes < maxTotalChars-100 {
+			bodyBudget = maxTotalChars - traceRunes
+		} else {
+			// Budget is too small to preserve Routing-Trace intact without slicing JSON.
+			traceBlock = ""
+			traceRunes = 0
+		}
+	}
+
 	if len(resp.Results) == 0 {
 		b.WriteString("No results found.")
 	} else {
 		usedRunes := utf8.RuneCountInString(b.String())
-		omitted := 0
+		headers := make([]string, len(resp.Results))
+		entries := make([]string, len(resp.Results))
+		entryRunes := make([]int, len(resp.Results))
+		totalEntriesRunes := 0
 		for i, r := range resp.Results {
-			headerBlock := formatSearchResultHeader(i+1, r)
-			fullBlock := headerBlock
+			headers[i] = formatSearchResultHeader(i+1, r)
+			fullBlock := headers[i]
 			if r.Snippet != "" {
 				fullBlock += r.Snippet + "\n"
 			}
-			sep := ""
-			sepRunes := 0
+			entries[i] = fullBlock
+			entryRunes[i] = utf8.RuneCountInString(fullBlock)
+			totalEntriesRunes += entryRunes[i]
 			if i > 0 {
-				sep = "\n"
-				sepRunes = 1
+				totalEntriesRunes++ // blank separator line
 			}
-			blockRunes := utf8.RuneCountInString(fullBlock)
-			if maxTotalChars > 0 && usedRunes+sepRunes+blockRunes > maxTotalChars {
-				remaining := maxTotalChars - usedRunes - sepRunes
-				headerRunes := utf8.RuneCountInString(headerBlock)
-				if i == 0 {
-					b.WriteString(headerBlock)
-					usedRunes += headerRunes
-					if r.Snippet != "" {
-						snipBudget := remaining - headerRunes - 1
-						if snipBudget > 16 {
-							trimmed := truncateRunesEllipsis(r.Snippet, snipBudget)
-							b.WriteString(trimmed)
-							b.WriteByte('\n')
-							usedRunes += utf8.RuneCountInString(trimmed) + 1
-						}
-					}
-					omitted = len(resp.Results) - 1
-					break
-				}
-				if r.Snippet != "" && remaining-headerRunes >= 80 {
-					trimmed := truncateRunesEllipsis(r.Snippet, remaining-headerRunes-1)
-					b.WriteString(sep)
-					b.WriteString(headerBlock)
-					b.WriteString(trimmed)
-					b.WriteByte('\n')
-					omitted = len(resp.Results) - (i + 1)
-					break
-				}
-				omitted = len(resp.Results) - i
-				break
-			}
-			b.WriteString(sep)
-			b.WriteString(fullBlock)
-			usedRunes += sepRunes + blockRunes
 		}
-		if omitted > 0 {
-			fmt.Fprintf(&b, "\n[Output truncated: %d more result(s) omitted to fit %d-char response budget; refine query or lower count/search_context_size]", omitted, maxTotalChars)
+
+		if maxTotalChars <= 0 || usedRunes+totalEntriesRunes <= bodyBudget {
+			for i, fullBlock := range entries {
+				if i > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(fullBlock)
+			}
+		} else {
+			omitted := 0
+			formatNotice := func(n int) string {
+				return fmt.Sprintf("\n[Output truncated: %d more result(s) omitted to fit %d-char response budget; refine query or lower count/search_context_size]", n, maxTotalChars)
+			}
+			for i, r := range resp.Results {
+				sep := ""
+				sepRunes := 0
+				if i > 0 {
+					sep = "\n"
+					sepRunes = 1
+				}
+				tailReserve := 0
+				if i+1 < len(resp.Results) {
+					tailReserve = utf8.RuneCountInString(formatNotice(len(resp.Results) - (i + 1)))
+				}
+				if usedRunes+sepRunes+entryRunes[i]+tailReserve > bodyBudget {
+					headerBlock := headers[i]
+					headerRunes := utf8.RuneCountInString(headerBlock)
+					if i == 0 {
+						omitted = len(resp.Results) - 1
+						remaining := bodyBudget - usedRunes - tailReserve
+						b.WriteString(headerBlock)
+						usedRunes += headerRunes
+						if r.Snippet != "" {
+							snipBudget := remaining - headerRunes - 1
+							if snipBudget > 16 {
+								trimmed := truncateRunesEllipsis(r.Snippet, snipBudget)
+								b.WriteString(trimmed)
+								b.WriteByte('\n')
+								usedRunes += utf8.RuneCountInString(trimmed) + 1
+							}
+						}
+						break
+					}
+					remWithThis := bodyBudget - usedRunes - sepRunes - tailReserve
+					if r.Snippet != "" && remWithThis-headerRunes >= 80 {
+						trimmed := truncateRunesEllipsis(r.Snippet, remWithThis-headerRunes-1)
+						b.WriteString(sep)
+						b.WriteString(headerBlock)
+						b.WriteString(trimmed)
+						b.WriteByte('\n')
+						omitted = len(resp.Results) - (i + 1)
+						break
+					}
+					omitted = len(resp.Results) - i
+					break
+				}
+				b.WriteString(sep)
+				b.WriteString(entries[i])
+				usedRunes += sepRunes + entryRunes[i]
+			}
+			if omitted > 0 {
+				b.WriteString(formatNotice(omitted))
+			}
 		}
 	}
 
-	if explain && resp.Trace != nil {
-		rawTrace, err := json.Marshal(resp.Trace)
-		if err == nil {
-			b.WriteString("\n\nRouting-Trace: ")
-			b.Write(rawTrace)
-		}
-	}
 	out := strings.TrimRight(b.String(), "\n")
+	if traceBlock != "" {
+		out += traceBlock
+	}
 	if maxTotalChars > 0 && utf8.RuneCountInString(out) > maxTotalChars {
-		// The budget is a contract for the complete text response, including
-		// truncation notices and optional routing diagnostics appended above.
 		return truncateRunesEllipsis(out, maxTotalChars)
 	}
 	return out
@@ -972,7 +1016,7 @@ func formatBatchFetchErrors(items []provider.BatchFetchItem, explain bool) strin
 		if item.Err != nil {
 			errMsg = item.Err.Error()
 		}
-		fmt.Fprintf(&b, "- [%d/%d] %s: %s", i+1, len(items), item.URL, errMsg)
+		fmt.Fprintf(&b, "- [%d/%d] %s: %s", i+1, len(items), sanitizeUntrustedHeaderField(item.URL), errMsg)
 		if explain {
 			appendRoutingTrace(&b, item.Trace)
 		}

@@ -574,4 +574,28 @@ func TestSpecialistBudgetAndGrokConfigDefaultsAndValidation(t *testing.T) {
 	if strings.Contains(err.Error(), "secret") {
 		t.Fatalf("grok base_url validation error leaked credential: %v", err)
 	}
+
+	t.Setenv("GROK_ENABLED", "true")
+	t.Setenv("GROK_API_KEY", "xai-env-1,xai-env-2")
+	t.Setenv("GROK_BASE_URL", "http://127.0.0.1:8000")
+	t.Setenv("GROK_MODEL", "grok-4.2")
+	t.Setenv("GROK_PROTOCOL", "chat")
+	t.Setenv("GROK_AUTO_ON_X_QUERY", "false")
+	t.Setenv("WEB_SEARCH_MCP_FETCH_SPECIALISTS", "false")
+	t.Setenv("GITHUB_TOKEN", "ghp_env_tok")
+	t.Setenv("WEB_SEARCH_MCP_SEARCH_MAX_TOTAL_CHARS", "16000")
+	cfgEnv := Default()
+	applyEnvOverrides(cfgEnv)
+	normalize(cfgEnv, "")
+	if !cfgEnv.Providers.Grok.Enabled || len(cfgEnv.Providers.Grok.APIKeys) != 2 ||
+		cfgEnv.Providers.Grok.Protocol != "chat" || cfgEnv.Providers.Grok.Model != "grok-4.2" ||
+		cfgEnv.Providers.Grok.AutoOnXQueryEnabled() {
+		t.Fatalf("Grok env overrides failed: %+v", cfgEnv.Providers.Grok)
+	}
+	if cfgEnv.Fetch.SpecialistsEnabled() || cfgEnv.Fetch.GitHubToken != "ghp_env_tok" {
+		t.Fatalf("Fetch env overrides failed: %+v", cfgEnv.Fetch)
+	}
+	if cfgEnv.Routing.SearchMaxTotalChars != 16000 {
+		t.Fatalf("SearchMaxTotalChars env override = %d, want 16000", cfgEnv.Routing.SearchMaxTotalChars)
+	}
 }

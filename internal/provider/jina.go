@@ -285,10 +285,7 @@ func detectJinaTargetError(warning, content string) (int, string, bool) {
 	}
 	trimmed := strings.TrimSpace(content)
 	if trimmed != "" {
-		if len(trimmed) > 600 {
-			trimmed = trimmed[:600]
-		}
-		candidates = append(candidates, trimmed)
+		candidates = append(candidates, leadingRunes(trimmed, 600))
 	}
 	for _, sample := range candidates {
 		m := jinaTargetErrorPattern.FindStringSubmatch(sample)
@@ -305,11 +302,25 @@ func detectJinaTargetError(warning, content string) (int, string, bool) {
 			code == http.StatusGone ||
 			code == http.StatusTooManyRequests ||
 			code == http.StatusUnavailableForLegalReasons ||
-			code >= 500 {
+			(code >= 500 && code <= 599) {
 			return code, strings.TrimSpace(m[0]), true
 		}
 	}
 	return 0, "", false
+}
+
+func leadingRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func (j *Jina) postJSON(ctx context.Context, endpoint, apiKey string, payload any, accept string) ([]byte, error) {

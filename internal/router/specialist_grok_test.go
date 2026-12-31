@@ -99,9 +99,58 @@ func TestRouterPrependsSpecialistAndFallsBackCleanly(t *testing.T) {
 	if err != nil || resp3.Provider != "firecrawl" || spec.calls.Load() != specCallsBefore {
 		t.Fatalf("prompt extraction should bypass specialist, got resp=%+v err=%v", resp3, err)
 	}
+	resp4, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://github.com/org/repo/issues/3", Provider: "firecrawl"})
+	if err != nil || resp4.Provider != "firecrawl" || spec.calls.Load() != specCallsBefore {
+		t.Fatalf("explicit provider override should bypass specialist, got resp=%+v err=%v", resp4, err)
+	}
+
+	// 4. Explicit specialist in fetch_order is skipped on non-matching URLs (no wasted HTTP 400 attempt).
+	cfgExplicit := config.Default()
+	cfgExplicit.Server.StateFile = ""
+	cfgExplicit.Routing.Policy = "ordered"
+	cfgExplicit.Routing.FetchOrder = []string{"specialist", "firecrawl"}
+	cfgExplicit.Fetch.AllowPrivateURLs = true
+	spec2 := &stubSpecialistFetcher{
+		supports: func(u string) bool { return strings.Contains(u, "github.com/") },
+		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			return nil, provider.NewRequestError("specialist", "should not be called")
+		},
+	}
+	paid2 := &stubCountingFetcher{
+		name: "firecrawl",
+		fetchFn: func(_ context.Context, req provider.FetchRequest) (*provider.FetchResponse, error) {
+			return &provider.FetchResponse{Provider: "firecrawl", URL: req.URL, Content: "ok"}, nil
+		},
+	}
+	r2 := NewWithProviders(cfgExplicit, nil, []provider.Fetcher{spec2, paid2})
+	if res, err := r2.Fetch(context.Background(), provider.FetchRequest{URL: "https://example.com/plain"}); err != nil || res.Provider != "firecrawl" || spec2.calls.Load() != 0 {
+		t.Fatalf("non-matching URL should skip specialist in fetch_order, got res=%+v err=%v specCalls=%d", res, err, spec2.calls.Load())
+	}
+
+	// 5. Open circuit on specialist skips it on matching URLs.
+	for i := 0; i < 6; i++ {
+		r.fetchStats.RecordFailure("specialist")
+	}
+	specCallsCircuit := spec.calls.Load()
+	if res, err := r.Fetch(context.Background(), provider.FetchRequest{URL: "https://github.com/org/repo/issues/99"}); err != nil || res.Provider != "firecrawl" || spec.calls.Load() != specCallsCircuit {
+		t.Fatalf("open specialist circuit must skip specialist, got res=%+v err=%v specCallsDelta=%d", res, err, spec.calls.Load()-specCallsCircuit)
+	}
+
+	// 6. fetch.specialists=false disables automatic specialist prepending.
+	off := false
+	cfgOff := config.Default()
+	cfgOff.Server.StateFile = ""
+	cfgOff.Routing.FetchOrder = []string{"firecrawl"}
+	cfgOff.Fetch.AllowPrivateURLs = true
+	cfgOff.Fetch.Specialists = &off
+	specOffCalls := spec2.calls.Load()
+	rOff := NewWithProviders(cfgOff, nil, []provider.Fetcher{spec2, paid2})
+	if res, err := rOff.Fetch(context.Background(), provider.FetchRequest{URL: "https://github.com/org/repo/issues/10"}); err != nil || res.Provider != "firecrawl" || spec2.calls.Load() != specOffCalls {
+		t.Fatalf("fetch.specialists=false should skip specialist, got res=%+v err=%v", res, err)
+	}
 }
 
-func TestDetectFetchBlockPageCatchesReaderTargetErrorWarning(t *testing.T) {
+func TestDetectFetchBlockPageCatchesJinaTargetErrorWarningOnly(t *testing.T) {
 	reason := detectFetchBlockPage("https://example.com/gone", &provider.FetchResponse{
 		Provider: "jina",
 		URL:      "https://example.com/gone",
@@ -109,6 +158,14 @@ func TestDetectFetchBlockPageCatchesReaderTargetErrorWarning(t *testing.T) {
 	})
 	if reason == "" {
 		t.Fatal("expected detectFetchBlockPage to flag Jina Target URL returned error 410 warning")
+	}
+	// Legitimate pages from other fetchers quoting Jina's warning text must not be blocked.
+	if reason2 := detectFetchBlockPage("https://github.com/org/repo/issues/7", &provider.FetchResponse{
+		Provider: "specialist",
+		URL:      "https://github.com/org/repo/issues/7",
+		Content:  "Warning: Target URL returned error 404: Not Found\n\nHere is how we reproduced the Jina bug in our issue report.",
+	}); reason2 != "" {
+		t.Fatalf("non-Jina fetcher quoting warning text must not be blocked: %q", reason2)
 	}
 }
 
@@ -163,13 +220,14 @@ func TestRouterOptInGrokRoutingOnExplicitXQueries(t *testing.T) {
 
 	r := NewWithProviders(cfg, []provider.Searcher{keen, grok}, nil)
 
-	// 1. Ordinary queries (including ambiguous "X" terms) must NEVER touch Grok.
+	// 1. Ordinary queries (including ambiguous "X" terms and -site:x.com exclusions) must NEVER touch Grok.
 	for _, q := range []string{
 		"Go memory model",
 		"macOS X install guide",
 		"x86 assembly tutorial",
 		"x.computer language reference",
 		"notwitter.com migration guide",
+		"-site:x.com golang release notes",
 	} {
 		resp, err := r.Search(context.Background(), provider.SearchRequest{Query: q, NoCache: true})
 		if err != nil {
@@ -179,8 +237,15 @@ func TestRouterOptInGrokRoutingOnExplicitXQueries(t *testing.T) {
 			t.Fatalf("ordinary query %q routed to %q, want keenable", q, resp.Provider)
 		}
 	}
+	if respBlocked, err := r.Search(context.Background(), provider.SearchRequest{
+		Query:          "twitter announcements",
+		BlockedDomains: []string{"twitter.com"},
+		NoCache:        true,
+	}); err != nil || respBlocked.Provider != "keenable" {
+		t.Fatalf("blocked twitter.com should not route to grok, got resp=%+v err=%v", respBlocked, err)
+	}
 	if grokCalls.Load() != 0 {
-		t.Fatalf("grok should not be called on ordinary queries, got %d calls", grokCalls.Load())
+		t.Fatalf("grok should not be called on ordinary/excluded queries, got %d calls", grokCalls.Load())
 	}
 
 	// 2. Explicit X/Twitter query routes to Grok automatically.
@@ -200,9 +265,32 @@ func TestRouterOptInGrokRoutingOnExplicitXQueries(t *testing.T) {
 	}
 	failGrok.Store(false)
 
-	// 4. Explicit provider="grok" works for any query.
+	// 4. Open circuit on Grok skips auto-pinning on X queries.
+	for i := 0; i < 6; i++ {
+		r.searchStats.RecordFailure("grok")
+	}
+	grokBeforeOpen := grokCalls.Load()
+	if respOpen, err := r.Search(context.Background(), provider.SearchRequest{Query: "推特 开源项目", NoCache: true}); err != nil || respOpen.Provider != "keenable" || grokCalls.Load() != grokBeforeOpen {
+		t.Fatalf("open grok circuit should skip auto X pinning, got resp=%+v err=%v delta=%d", respOpen, err, grokCalls.Load()-grokBeforeOpen)
+	}
+
+	// 5. Explicit provider="grok" works for any query.
 	respExplicit, err := r.Search(context.Background(), provider.SearchRequest{Query: "any topic", Provider: "grok", NoCache: true})
 	if err != nil || respExplicit.Provider != "grok" {
 		t.Fatalf("explicit provider=grok failed: resp=%+v err=%v", respExplicit, err)
+	}
+
+	// 6. auto_on_x_query=false disables automatic X routing while keeping explicit provider="grok".
+	autoOff := false
+	cfgNoAuto := config.Default()
+	cfgNoAuto.Server.StateFile = ""
+	cfgNoAuto.Routing.Policy = "ordered"
+	cfgNoAuto.Routing.SearchOrder = []string{"keenable"}
+	cfgNoAuto.Providers.Grok.Enabled = true
+	cfgNoAuto.Providers.Grok.AutoOnXQuery = &autoOff
+	grokNoAutoBefore := grokCalls.Load()
+	rNoAuto := NewWithProviders(cfgNoAuto, []provider.Searcher{keen, grok}, nil)
+	if res, err := rNoAuto.Search(context.Background(), provider.SearchRequest{Query: "twitter announcements", NoCache: true}); err != nil || res.Provider != "keenable" || grokCalls.Load() != grokNoAutoBefore {
+		t.Fatalf("auto_on_x_query=false must not auto-route to grok, got res=%+v err=%v", res, err)
 	}
 }

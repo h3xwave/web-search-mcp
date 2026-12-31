@@ -34,6 +34,19 @@ func TestGrokProtocolResolution(t *testing.T) {
 	if ep := g3.resolveEndpoint("chat"); ep != "http://127.0.0.1:3000/v1/chat/completions" {
 		t.Fatalf("/v1 chat endpoint should not double /v1: %q", ep)
 	}
+
+	g4 := NewGrok(config.GrokConfig{Enabled: true, Protocol: "auto", BaseURL: "https://api.x.ai/v1/chat/completions", Model: "grok-4", APIKeys: []string{"k1"}}, http.DefaultClient, time.Hour)
+	if got := g4.effectiveProtocol(); got != "chat" {
+		t.Fatalf("explicit /v1/chat/completions on api.x.ai should resolve to chat, got %q", got)
+	}
+	if ep := g4.resolveEndpoint(g4.effectiveProtocol()); ep != "https://api.x.ai/v1/chat/completions" {
+		t.Fatalf("chat endpoint on api.x.ai = %q", ep)
+	}
+
+	longUTF8 := "https://example.com/" + strings.Repeat("中文路径", 25)
+	if title := grokFallbackTitle(longUTF8); !strings.HasSuffix(title, "...") || strings.ContainsRune(title, '\uFFFD') {
+		t.Fatalf("grokFallbackTitle corrupted UTF-8 path: %q", title)
+	}
 }
 
 func TestGrokResponsesSearchExtractsWebAndXCitations(t *testing.T) {

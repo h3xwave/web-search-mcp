@@ -102,7 +102,11 @@ func (g *Grok) effectiveProtocol() string {
 		return "chat"
 	default:
 		base := g.baseURL()
-		if strings.HasSuffix(strings.ToLower(base), "/responses") {
+		low := strings.ToLower(base)
+		if strings.HasSuffix(low, "/chat/completions") {
+			return "chat"
+		}
+		if strings.HasSuffix(low, "/responses") {
 			return "responses"
 		}
 		if u, err := url.Parse(base); err == nil && strings.EqualFold(u.Hostname(), "api.x.ai") {
@@ -543,8 +547,8 @@ func grokFallbackTitle(rawURL string) string {
 	if p == "" {
 		return u.Host
 	}
-	if len(p) > 60 {
-		p = p[:60] + "..."
+	if runes := []rune(p); len(runes) > 60 {
+		p = string(runes[:60]) + "..."
 	}
 	return u.Host + "/" + p
 }

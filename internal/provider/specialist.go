@@ -30,6 +30,8 @@ const (
 
 var (
 	digitsOnlyRe         = regexp.MustCompile(`^\d+$`)
+	ghOwnerRe            = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	ghRepoRe             = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	seSubdomainRe        = regexp.MustCompile(`^[a-z0-9-]+$`)
 	arxivModernIDRe      = regexp.MustCompile(`^\d{4}\.\d{4,5}(?:v\d+)?$`)
 	arxivLegacyIDRe      = regexp.MustCompile(`^[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?$`)
@@ -143,6 +145,9 @@ func matchSpecialistTarget(rawURL string) (specialistTarget, bool) {
 		segs := splitCleanPath(u.Path)
 		if len(segs) >= 4 {
 			owner, repo, section := segs[0], segs[1], strings.ToLower(segs[2])
+			if !isValidGitHubSlug(owner, repo) {
+				return specialistTarget{}, false
+			}
 			switch section {
 			case "issues":
 				if len(segs) == 4 && digitsOnlyRe.MatchString(segs[3]) {
@@ -158,7 +163,7 @@ func matchSpecialistTarget(rawURL string) (specialistTarget, bool) {
 				}
 				if len(segs) >= 5 && strings.EqualFold(segs[3], "tag") {
 					tag := strings.Join(segs[4:], "/")
-					if tag != "" {
+					if tag != "" && !strings.Contains(tag, "..") {
 						return specialistTarget{kind: specGitHubRelease, owner: owner, repo: repo, tag: tag}, true
 					}
 				}
@@ -211,11 +216,22 @@ func splitCleanPath(p string) []string {
 	parts := strings.Split(trimmed, "/")
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
-		if part != "" {
-			out = append(out, part)
+		if part == "" {
+			continue
 		}
+		if part == "." || part == ".." {
+			return nil
+		}
+		out = append(out, part)
 	}
 	return out
+}
+
+func isValidGitHubSlug(owner, repo string) bool {
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) {
+		return false
+	}
+	return repo != "." && repo != ".."
 }
 
 func stackExchangeSiteForHost(host string) (string, bool) {
@@ -327,7 +343,7 @@ func (s *SpecialistFetcher) doGET(ctx context.Context, endpoint string, headers 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, NewAPIErrorWithPolicy(specialistProviderName, ErrorScopeTarget, false, 0, 0, RedactAttemptError(err), err)
+		return nil, NewTransportError(specialistProviderName, errors.New(RedactAttemptError(err)))
 	}
 	defer resp.Body.Close()
 
@@ -339,14 +355,17 @@ func (s *SpecialistFetcher) doGET(ctx context.Context, endpoint string, headers 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, NewAPIErrorWithPolicy(specialistProviderName, ErrorScopeTarget, false, 0, 0, RedactAttemptError(err), err)
+		return nil, NewTransportError(specialistProviderName, errors.New(RedactAttemptError(err)))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// HTTP 429 and 5xx indicate a specialist upstream/provider failure and
-		// must participate in retry, failure statistics, and circuit cooldowns.
-		// Target-level 4xx (for example a missing GitHub issue) remain non-retryable
-		// so a bad URL does not poison the specialist provider.
-		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		// HTTP 429, 5xx, and GitHub's 403 rate-limit responses indicate an upstream
+		// specialist failure that should feed failure stats and circuit cooldowns.
+		// Target-level 4xx (for example a missing/private GitHub issue) remain
+		// non-retryable ErrorScopeTarget so one bad URL does not trip the breaker.
+		isGitHubRateLimit := resp.StatusCode == http.StatusForbidden &&
+			(strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				strings.TrimSpace(resp.Header.Get("Retry-After")) != "")
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || isGitHubRateLimit
 		scope := ErrorScopeTarget
 		if retryable {
 			scope = ErrorScopeProvider
@@ -689,6 +708,24 @@ func (s *SpecialistFetcher) fetchStackExchange(ctx context.Context, rawURL strin
 			_ = json.Unmarshal(aRaw, &ansResp)
 		}
 	}
+	if q.AcceptedAnswerID > 0 {
+		hasAccepted := false
+		for _, item := range ansResp.Items {
+			if item.AnswerID == q.AcceptedAnswerID {
+				hasAccepted = true
+				break
+			}
+		}
+		if !hasAccepted {
+			if accRaw, accErr := s.doGET(ctx, fmt.Sprintf("%s/answers/%d?site=%s&filter=withbody", base, q.AcceptedAnswerID, site), headers); accErr == nil {
+				var accResp seAnswersResp
+				if json.Unmarshal(accRaw, &accResp) == nil && len(accResp.Items) > 0 {
+					accResp.Items[0].IsAccepted = true
+					ansResp.Items = append(ansResp.Items, accResp.Items[0])
+				}
+			}
+		}
+	}
 
 	sort.SliceStable(ansResp.Items, func(i, j int) bool {
 		if ansResp.Items[i].IsAccepted != ansResp.Items[j].IsAccepted {
@@ -696,6 +733,9 @@ func (s *SpecialistFetcher) fetchStackExchange(ctx context.Context, rawURL strin
 		}
 		return ansResp.Items[i].Score > ansResp.Items[j].Score
 	})
+	if len(ansResp.Items) > specialistMaxSEAnswers {
+		ansResp.Items = ansResp.Items[:specialistMaxSEAnswers]
+	}
 
 	title := html.UnescapeString(strings.TrimSpace(q.Title))
 	var b strings.Builder

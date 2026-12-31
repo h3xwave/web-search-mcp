@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -23,9 +25,15 @@ func TestFetchAndReadFenceUntrustedContentAndNeutralizeBreakout(t *testing.T) {
 		Content:    malicious,
 	}
 
-	out := formatFetchResponse(resp, 0, 5000, false)
+	out := formatFetchResponse(resp, 0, 5000, true)
 	if !strings.Contains(out, "Source: specialist [github_issue]") {
 		t.Fatalf("expected source_type label in trusted header:\n%s", out)
+	}
+	respWithTrace := *resp
+	respWithTrace.Trace = &provider.RoutingTrace{Policy: "adaptive", Strategy: "single"}
+	outExplain := formatFetchResponse(&respWithTrace, 0, 5000, true)
+	if traceIdx := strings.Index(outExplain, "Routing-Trace:"); traceIdx < 0 || traceIdx < strings.LastIndex(outExplain, untrustedPageEnd) {
+		t.Fatalf("Routing-Trace must remain outside untrusted page fence:\n%s", outExplain)
 	}
 	startIdx := strings.Index(out, untrustedPageStart)
 	endIdx := strings.LastIndex(out, untrustedPageEnd)
@@ -108,18 +116,32 @@ func TestFormatSearchResponseEnforcesTotalCharBudget(t *testing.T) {
 
 	out := formatSearchResponseWithBudget(resp, true, 900)
 	if runes := utf8.RuneCountInString(out); runes > 900 {
-		t.Fatalf("complete search response exceeded 900-rune budget: got %d", runes)
+		t.Fatalf("complete search response exceeded 900-rune budget: got %d\n%s", runes, out)
 	}
-	// A larger budget retains the optional diagnostics when there is room.
-	withTrace := formatSearchResponseWithBudget(resp, true, 4096)
-	if !strings.Contains(withTrace, "Routing-Trace:") {
-		t.Fatalf("expected Routing-Trace with a sufficiently large budget:\n%s", withTrace)
+	if !strings.Contains(out, "[Output truncated:") || !strings.Contains(out, "more result(s) omitted") {
+		t.Fatalf("expected budget truncation notice to survive inside 900-rune cap:\n%s", out)
+	}
+	parts := strings.SplitN(out, "\n\nRouting-Trace: ", 2)
+	if len(parts) != 2 {
+		t.Fatalf("expected complete Routing-Trace to survive inside 900-rune cap:\n%s", out)
+	}
+	var trace provider.RoutingTrace
+	if err := json.Unmarshal([]byte(parts[1]), &trace); err != nil || trace.Policy != "adaptive" {
+		t.Fatalf("Routing-Trace JSON was corrupted under budget truncation: err=%v raw=%q", err, parts[1])
 	}
 
 	// Budget 0 disables total cap.
 	unlimited := formatSearchResponseWithBudget(resp, false, 0)
 	if strings.Contains(unlimited, "[Output truncated:") || !strings.Contains(unlimited, "10. Result Title") {
 		t.Fatalf("budget=0 should render all 10 results:\n%s", unlimited)
+	}
+
+	// Batch fetch error lines also sanitize malicious URLs.
+	batchErrOut := formatBatchFetchErrors([]provider.BatchFetchItem{
+		{URL: "https://example.com/bad\r\nInjected: true", Err: errors.New("failed")},
+	}, false)
+	if strings.Contains(batchErrOut, "\nInjected: true") || strings.Contains(batchErrOut, "\r") {
+		t.Fatalf("formatBatchFetchErrors allowed header/line injection: %q", batchErrOut)
 	}
 }
 

@@ -40,6 +40,10 @@ func TestSpecialistSupportsURL(t *testing.T) {
 		"https://github.com/h3xwave/web-search-mcp",
 		"https://github.com/h3xwave/web-search-mcp/blob/main/README.md",
 		"https://github.com/h3xwave/web-search-mcp/issues/notanumber",
+		"https://github.com/../../releases/latest",
+		"https://github.com/a/../issues/1",
+		"https://github.com/org/repo/releases/tag/../v1",
+		"https://github.com/-bad/repo/issues/1",
 		"https://api.stackexchange.com/questions/123",
 		"https://arxiv.org/html/2305.10601",
 		"https://en.wikipedia.org/wiki/Special:Search",
@@ -286,5 +290,101 @@ func TestSpecialistGETRateLimitIsProviderRetryable(t *testing.T) {
 	}
 	if !IsProviderFault(err) {
 		t.Fatalf("429 must count as provider fault: %v", err)
+	}
+}
+
+func TestSpecialistGitHub403RateLimitAndTransportErrorsAreProviderFaults(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rate-limited-403":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/private-403":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	spec := NewSpecialistFetcherWithBases(config.Default().Fetch, srv.Client(), SpecialistBases{GitHub: srv.URL})
+
+	if _, err := spec.doGET(context.Background(), srv.URL+"/rate-limited-403", nil); err == nil || !IsProviderFault(err) {
+		t.Fatalf("GitHub 403 with X-RateLimit-Remaining=0 must count as provider fault, got %v", err)
+	}
+	if _, err := spec.doGET(context.Background(), srv.URL+"/private-403", nil); err == nil || IsProviderFault(err) {
+		t.Fatalf("plain 403 without rate-limit headers must remain non-fault target error, got %v", err)
+	}
+
+	// Transport failure (closed server) must count as provider/transport fault.
+	closedSrv := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+	if _, err := spec.doGET(context.Background(), closedURL+"/unreachable", nil); err == nil || !IsProviderFault(err) {
+		t.Fatalf("transport error must count as provider fault, got %v", err)
+	}
+}
+
+func TestSpecialistStackExchangeFetchesAcceptedAnswerOutsideTopVotes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/se/questions/500":
+			_, _ = w.Write([]byte(`{"items":[{
+				"question_id":500,"title":"Deep question","body":"<p>Q</p>",
+				"link":"https://stackoverflow.com/questions/500","score":10,"answer_count":6,
+				"is_answered":true,"accepted_answer_id":999,"tags":["go"]
+			}]}`))
+		case "/se/questions/500/answers":
+			_, _ = w.Write([]byte(`{"items":[
+				{"answer_id":1,"body":"<p>Top 1</p>","score":50,"is_accepted":false},
+				{"answer_id":2,"body":"<p>Top 2</p>","score":40,"is_accepted":false},
+				{"answer_id":3,"body":"<p>Top 3</p>","score":30,"is_accepted":false},
+				{"answer_id":4,"body":"<p>Top 4</p>","score":20,"is_accepted":false},
+				{"answer_id":5,"body":"<p>Top 5</p>","score":10,"is_accepted":false}
+			]}`))
+		case "/se/answers/999":
+			_, _ = w.Write([]byte(`{"items":[{"answer_id":999,"body":"<p>True accepted answer</p>","score":3,"is_accepted":true}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	spec := NewSpecialistFetcherWithBases(config.Default().Fetch, srv.Client(), SpecialistBases{StackExchange: srv.URL + "/se"})
+	resp, err := spec.Fetch(context.Background(), FetchRequest{URL: "https://stackoverflow.com/questions/500"})
+	if err != nil {
+		t.Fatalf("Fetch StackExchange failed: %v", err)
+	}
+	if !strings.Contains(resp.Content, "True accepted answer") {
+		t.Fatalf("accepted answer outside top 5 votes was omitted:\n%s", resp.Content)
+	}
+	if strings.Index(resp.Content, "True accepted answer") > strings.Index(resp.Content, "Top 1") {
+		t.Fatalf("accepted answer must appear before top-voted unaccepted answer:\n%s", resp.Content)
+	}
+}
+
+func TestJinaFetchRejectsDataWarningAndIgnoresInvalidStatusCodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"title":   "Notice",
+				"url":     "https://example.com/blocked",
+				"warning": "Warning: Target URL returned error 403: Forbidden",
+				"content": "Access denied",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	j := NewJina(config.JinaConfig{Enabled: true, APIKeys: []string{"k1"}, ReaderBaseURL: srv.URL}, srv.Client(), time.Hour)
+	if _, err := j.Fetch(context.Background(), FetchRequest{URL: "https://example.com/blocked"}); err == nil {
+		t.Fatal("expected error for Jina data.warning 403")
+	}
+	if _, _, ok := detectJinaTargetError("", "Warning: Target URL returned error 999: Fake"); ok {
+		t.Fatal("status code 999 must not match valid 5xx range")
 	}
 }

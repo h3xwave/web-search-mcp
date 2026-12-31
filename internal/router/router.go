@@ -532,7 +532,8 @@ func (r *Router) searchInternal(ctx context.Context, req provider.SearchRequest)
 		if r.cfg.Providers.Grok.AutoOnXQueryEnabled() &&
 			(req.Provider == "" || strings.EqualFold(req.Provider, "auto")) &&
 			isExplicitXTwitterQuery(effectiveReq) {
-			if g, ok := r.registry.Searcher("grok"); ok && g.Configured() {
+			if g, ok := r.registry.Searcher("grok"); ok && g.Configured() &&
+				!r.searchStats.IsCircuitOpen(g.Name()) && r.hasHealthyCapacity(g) {
 				chain = prependSearcher(chain, g)
 				grokPinnedOnX = true
 				hintsSummary = append(hintsSummary, "x_query=grok")
@@ -2226,6 +2227,7 @@ func isAuthOrChallengePath(rawURL string) bool {
 var (
 	xTwitterWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(twitter|tweets?)(?:$|[^a-z0-9_])`)
 	xTwitterDomainRe     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)*(?:x\.com|twitter\.com)(?:$|[^a-z0-9_.-])`)
+	negatedSiteTokenRe   = regexp.MustCompile(`(?i)(?:^|\s)-site:\S+`)
 	fetchTargetWarningRe = regexp.MustCompile(`(?im)^Warning:\s*Target URL returned error\s+(401|403|404|410|429|451|5\d\d)\b[^\r\n]*`)
 )
 
@@ -2233,20 +2235,29 @@ func (r *Router) prependMatchingSpecialist(chain []provider.Fetcher, req provide
 	if req.Provider != "" && !strings.EqualFold(req.Provider, "auto") {
 		return chain
 	}
+	// Strip any URLMatcher (e.g. specialist listed in routing.fetch_order) that
+	// does not support this URL so non-matching URLs never emit wasted HTTP 400 attempts.
+	filtered := make([]provider.Fetcher, 0, len(chain))
+	for _, f := range chain {
+		if matcher, ok := f.(provider.URLMatcher); ok && !matcher.SupportsURL(req.URL) {
+			continue
+		}
+		filtered = append(filtered, f)
+	}
 	if strings.TrimSpace(req.Prompt) != "" || !r.cfg.Fetch.SpecialistsEnabled() {
-		return chain
+		return filtered
 	}
 	spec, ok := r.registry.Fetcher("specialist")
-	if !ok || !spec.Configured() {
-		return chain
+	if !ok || !spec.Configured() || r.fetchStats.IsCircuitOpen(spec.Name()) {
+		return filtered
 	}
 	matcher, ok := spec.(provider.URLMatcher)
 	if !ok || !matcher.SupportsURL(req.URL) {
-		return chain
+		return filtered
 	}
-	out := make([]provider.Fetcher, 0, len(chain)+1)
+	out := make([]provider.Fetcher, 0, len(filtered)+1)
 	out = append(out, spec)
-	for _, f := range chain {
+	for _, f := range filtered {
 		if f.Name() != spec.Name() {
 			out = append(out, f)
 		}
@@ -2265,16 +2276,25 @@ func prependSearcher(chain []provider.Searcher, head provider.Searcher) []provid
 	return out
 }
 
+func isXTwitterHost(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.TrimPrefix(norm, "https://")
+	norm = strings.TrimPrefix(norm, "http://")
+	if idx := strings.IndexByte(norm, '/'); idx >= 0 {
+		norm = norm[:idx]
+	}
+	norm = strings.TrimPrefix(norm, "*.")
+	return norm == "x.com" || strings.HasSuffix(norm, ".x.com") || norm == "twitter.com" || strings.HasSuffix(norm, ".twitter.com")
+}
+
 func isExplicitXTwitterQuery(req provider.SearchRequest) bool {
-	for _, d := range req.AllowedDomains {
-		norm := strings.ToLower(strings.TrimSpace(d))
-		norm = strings.TrimPrefix(norm, "https://")
-		norm = strings.TrimPrefix(norm, "http://")
-		if idx := strings.IndexByte(norm, '/'); idx >= 0 {
-			norm = norm[:idx]
+	for _, d := range req.BlockedDomains {
+		if isXTwitterHost(d) {
+			return false
 		}
-		norm = strings.TrimPrefix(norm, "*.")
-		if norm == "x.com" || strings.HasSuffix(norm, ".x.com") || norm == "twitter.com" || strings.HasSuffix(norm, ".twitter.com") {
+	}
+	for _, d := range req.AllowedDomains {
+		if isXTwitterHost(d) {
 			return true
 		}
 	}
@@ -2282,6 +2302,9 @@ func isExplicitXTwitterQuery(req provider.SearchRequest) bool {
 	if q == "" {
 		return false
 	}
+	// Strip explicit negative site filters (e.g. "-site:x.com") so queries that
+	// exclude X/Twitter do not route to Grok even when query_hints is disabled.
+	q = strings.TrimSpace(negatedSiteTokenRe.ReplaceAllString(q, " "))
 	if xTwitterDomainRe.MatchString(q) {
 		return true
 	}
@@ -2297,14 +2320,12 @@ func detectFetchBlockPage(requestedURL string, resp *provider.FetchResponse) str
 	if resp == nil {
 		return ""
 	}
-	trimmedBody := strings.TrimSpace(resp.Content)
-	if trimmedBody != "" {
-		prefix := trimmedBody
-		if len(prefix) > 600 {
-			prefix = prefix[:600]
-		}
-		if m := fetchTargetWarningRe.FindString(prefix); m != "" {
-			return fmt.Sprintf("reader reported target error (%s)", strings.TrimSpace(m))
+	if strings.EqualFold(resp.Provider, "jina") {
+		if trimmedBody := strings.TrimSpace(resp.Content); trimmedBody != "" {
+			prefix := truncateRunes(trimmedBody, 600)
+			if m := fetchTargetWarningRe.FindString(prefix); m != "" {
+				return fmt.Sprintf("reader reported target error (%s)", strings.TrimSpace(m))
+			}
 		}
 	}
 	reqIsAuth := isAuthOrChallengePath(requestedURL)
