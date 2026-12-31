@@ -422,7 +422,6 @@ func (s *Server) handleWebRead(ctx context.Context, _ *mcp.CallToolRequest, in w
 		b.WriteString(fenceUntrustedPageContent(sec.Text))
 		return textResult(truncateWebReadOutput(b.String(), maxChars)), nil, nil
 	}
-	}
 
 	res := doc.SelectByFocus(in.Focus, maxChars)
 	var b strings.Builder
