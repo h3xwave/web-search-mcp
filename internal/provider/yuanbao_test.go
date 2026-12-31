@@ -239,8 +239,8 @@ func TestYuanbaoUnknownMessageDoesNotRotateOrCoolKeys(t *testing.T) {
 	defer server.Close()
 
 	p := NewYuanbao(config.YuanbaoConfig{
-		Enabled:  true,
-		APIKeys:  []string{"y-one", "y-two"},
+		Enabled: true,
+		APIKeys: []string{"y-one", "y-two"},
 		BaseURL: server.URL,
 	}, server.Client(), time.Minute)
 	_, err := p.Search(context.Background(), SearchRequest{Query: "go"})
