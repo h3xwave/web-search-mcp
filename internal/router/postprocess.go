@@ -192,6 +192,13 @@ func isKnownLocaleSegment(seg string) bool {
 				if !knownLocaleRegion(sub) {
 					return false
 				}
+			} else if len(sub) == 3 {
+				// Only the registered UN M.49 region used by common web locale
+				// paths is accepted. Arbitrary numeric path segments (e.g. /it-101/)
+				// must not become locale variants.
+				if sub != "419" {
+					return false
+				}
 			}
 		}
 	}
@@ -229,7 +236,9 @@ func knownLocaleRegion(region string) bool {
 // /it/ or /id/ as standalone locales without a region/script subtag.
 func ambiguousBareLocale(lang string) bool {
 	switch lang {
-	case "it", "id", "no", "cs", "ms", "uk", "ar", "hi", "tr":
+	case "it", "id", "no", "cs", "ms", "uk", "ar", "hi", "tr",
+		"my", "ml", "hr", "is", "ca", "es", "fi", "fil", "ga", "eu",
+		"et", "lv", "lt", "sk", "sq", "bs":
 		return true
 	default:
 		return false
@@ -276,7 +285,7 @@ func detectQueryLocale(text string) string {
 		}
 	}
 	switch {
-	case kana >= 2:
+	case kana > 0 && (kana >= 2 || (han > 0 && hasJapaneseParticle(text))):
 		return "ja"
 	case hangul > 0:
 		return "ko"
@@ -388,10 +397,11 @@ func filterForeignLocaleForChinese(results []provider.SearchResult) []provider.S
 	kept := make([]provider.SearchResult, 0, len(results))
 	for _, res := range results {
 		_, loc := extractLocaleFromURL(res.URL)
-		if isForeignNonChineseNonEnglishLocale(loc) && countHan(res.Snippet) < 4 {
+		content := res.Title + " " + res.Snippet
+		if isForeignNonChineseNonEnglishLocale(loc) && !isLikelyChineseContent(content) {
 			continue
 		}
-		if loc == "" && isLikelyForeignScript(res.Title+" "+res.Snippet) {
+		if loc == "" && isLikelyForeignScript(content) {
 			continue
 		}
 		kept = append(kept, res)
@@ -432,16 +442,57 @@ func isLikelyForeignScript(text string) bool {
 			diacritic++
 		}
 	}
-	if kana >= 4 && (han == 0 || kana >= han) {
+	// Hiragana/Katakana or Hangul are stronger signals than a few Han
+	// characters shared by Japanese/Korean pages. Require a meaningful
+	// script signal, not a single brand-name glyph.
+	if kana >= 2 && (han == 0 || kana*2 >= han || hasJapaneseParticle(text)) {
 		return true
 	}
-	if hangul >= 4 && (han == 0 || hangul >= han) {
+	if kana > 0 && han > 0 && hasJapaneseParticle(text) {
+		return true
+	}
+	if hangul >= 2 && (han == 0 || hangul*2 >= han) {
 		return true
 	}
 	if cyrillic >= 4 && han == 0 {
 		return true
 	}
 	return han == 0 && diacritic >= 4
+}
+
+// isLikelyChineseContent keeps a page under a foreign-looking locale only
+// when its title/snippet is genuinely Chinese rather than Japanese/Korean text
+// that happens to contain shared Han characters.
+func isLikelyChineseContent(text string) bool {
+	var han, kana, hangul, cyrillic int
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			han++
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		case unicode.Is(unicode.Cyrillic, r):
+			cyrillic++
+		}
+	}
+	if han < 2 || hangul > 0 || cyrillic > 0 {
+		return false
+	}
+	if kana == 0 {
+		return true
+	}
+	return kana <= 1 && !hasJapaneseParticle(text)
+}
+
+func hasJapaneseParticle(text string) bool {
+	for _, particle := range []string{"の", "に", "は", "を", "が", "と", "で", "へ", "や", "も", "から", "まで"} {
+		if strings.Contains(text, particle) {
+			return true
+		}
+	}
+	return false
 }
 
 func countHan(text string) int {
