@@ -492,7 +492,7 @@ func buildGrokSearchResults(req SearchRequest, answerText string, structured []g
 	// If Grok returned a factual synthesis without extractable URLs (e.g. a relay
 	// that stripped citations), return it as a single labeled synthesis entry unless
 	// domain filters explicitly restricted output to specific hosts.
-	if len(results) == 0 && strings.TrimSpace(answerText) != "" && len(req.AllowedDomains) == 0 {
+	if len(results) == 0 && strings.TrimSpace(answerText) != "" && len(req.AllowedDomains) == 0 && len(req.BlockedDomains) == 0 {
 		results = append(results, SearchResult{
 			Title:   "Grok Live Search Summary: " + strings.TrimSpace(req.Query),
 			Snippet: strings.TrimSpace(answerText),
