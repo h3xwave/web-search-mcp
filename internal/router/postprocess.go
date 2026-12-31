@@ -229,7 +229,6 @@ func ambiguousBareLocale(lang string) bool {
 	}
 }
 
-
 // latinLocaleStopWords is a lightweight language guess for Latin-script queries.
 // It is only used to pick a locale variant during deduplication, never to drop
 // results solely on this heuristic.
@@ -437,7 +436,6 @@ func isLikelyForeignScript(text string) bool {
 	}
 	return han == 0 && diacritic >= 4
 }
-
 
 func countHan(text string) int {
 	count := 0
