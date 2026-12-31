@@ -264,19 +264,32 @@ func (d *DecisionRouter) Status() *DecisionRouterStatus {
 	return st
 }
 
-// MarkProviderSelectionDiscarded adjusts the applied counter when a decision
-// result was produced but its provider selection was intentionally ignored by
-// a router guard such as the code-docs tech-chain protection.
-func (d *DecisionRouter) MarkProviderSelectionDiscarded() {
+// MarkDecisionDiscarded adjusts decision application counters when a decision
+// result was produced but the router ultimately restored the pre-decision request.
+func (d *DecisionRouter) MarkDecisionDiscarded(usedFallbackModel bool) {
 	if d == nil {
 		return
 	}
 	for {
 		cur := d.applied.Load()
 		if cur <= 0 || d.applied.CompareAndSwap(cur, cur-1) {
-			return
+			break
 		}
 	}
+	if usedFallbackModel {
+		for {
+			cur := d.fallbackModelApplied.Load()
+			if cur <= 0 || d.fallbackModelApplied.CompareAndSwap(cur, cur-1) {
+				break
+			}
+		}
+	}
+}
+
+// MarkProviderSelectionDiscarded is kept for callers that only discard the
+// provider choice; new rollback paths should use MarkDecisionDiscarded.
+func (d *DecisionRouter) MarkProviderSelectionDiscarded() {
+	d.MarkDecisionDiscarded(false)
 }
 
 func (d *DecisionRouter) isPrimaryCoolingDown(now time.Time) bool {
