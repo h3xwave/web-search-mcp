@@ -155,23 +155,18 @@ func TestFormatSearchResultHeaderSanitizesAllExternalMetadata(t *testing.T) {
 		t.Fatalf("search header retained control character: %q", out)
 	}
 	if strings.Contains(out, "\nInjected: true") || strings.Contains(out, "\nInjected-Date: true") || strings.Contains(out, "\nInjected-Meta: true") {
-		t.Fatalf("search header allowed injected line:
-%s", out)
+		t.Fatalf("search header allowed injected line:\n%s", out)
 	}
 	if !strings.Contains(out, "Title Injected: true [redacted-fence]") {
-		t.Fatalf("title was not sanitized as expected:
-%s", out)
+		t.Fatalf("title was not sanitized as expected:\n%s", out)
 	}
 	if !strings.Contains(out, "(2026-01-01 Injected-Date: true)") {
-		t.Fatalf("published_at was not sanitized as expected:
-%s", out)
+		t.Fatalf("published_at was not sanitized as expected:\n%s", out)
 	}
 	if !strings.Contains(out, "[source one+second source]") {
-		t.Fatalf("sources were not sanitized as expected:
-%s", out)
+		t.Fatalf("sources were not sanitized as expected:\n%s", out)
 	}
 	if !strings.Contains(out, "[meta Injected-Meta: true]") {
-		t.Fatalf("meta was not sanitized as expected:
-%s", out)
+		t.Fatalf("meta was not sanitized as expected:\n%s", out)
 	}
 }
