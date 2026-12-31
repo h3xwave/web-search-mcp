@@ -150,8 +150,19 @@ func validateWebSearchInput(in webSearchInput, cfg *config.Config) error {
 	if in.RecencyDays < 0 {
 		return fmt.Errorf("recency_days must be non-negative")
 	}
-	if !oneOf(in.Strategy, "single", "hedged", "fused", "auto") || !oneOf(in.TimeRange, "day", "week", "month", "year", "d", "w", "m", "y") || !oneOf(in.SearchDepth, "auto", "basic", "fast", "ultra-fast", "advanced") || !oneOf(in.Mode, "pro", "realtime") || !oneOf(in.SearchContextSize, "low", "medium", "high") {
-		return fmt.Errorf("invalid web_search enum value")
+	for _, item := range []struct {
+		field, value string
+		allowed      []string
+	}{
+		{"strategy", in.Strategy, []string{"single", "hedged", "fused", "auto"}},
+		{"time_range", in.TimeRange, []string{"day", "week", "month", "year", "d", "w", "m", "y"}},
+		{"search_depth", in.SearchDepth, []string{"auto", "basic", "fast", "ultra-fast", "advanced"}},
+		{"mode", in.Mode, []string{"pro", "realtime"}},
+		{"search_context_size", in.SearchContextSize, []string{"low", "medium", "high"}},
+	} {
+		if !oneOf(item.value, item.allowed...) {
+			return fmt.Errorf("invalid %s %q (want %s)", item.field, item.value, strings.Join(item.allowed, ", "))
+		}
 	}
 	if cfg == nil {
 		return fmt.Errorf("server configuration is unavailable")
@@ -164,7 +175,7 @@ func validateImageSearchInput(in imageSearchInput) error {
 		return fmt.Errorf("count must be 0 (default) or between 1 and 20")
 	}
 	if !oneOf(in.SafeSearch, "off", "moderate", "strict") {
-		return fmt.Errorf("safe_search must be off, moderate, or strict")
+		return fmt.Errorf("invalid safe_search %q (want off, moderate, or strict)", in.SafeSearch)
 	}
 	return nil
 }

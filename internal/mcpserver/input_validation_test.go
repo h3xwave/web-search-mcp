@@ -31,6 +31,13 @@ func TestInputValidationAllowsOmittedOptionalValues(t *testing.T) {
 	}
 }
 
+func TestInputValidationReportsEnumField(t *testing.T) {
+	err := validateWebSearchInput(webSearchInput{SearchContextSize: "huge"}, config.Default())
+	if err == nil || !strings.Contains(err.Error(), "search_context_size") {
+		t.Fatalf("expected field-specific enum error, got %v", err)
+	}
+}
+
 func TestInputValidationRejectsNaNAndCountsRunes(t *testing.T) {
 	cfg := config.Default()
 	nan := math.NaN()

@@ -601,7 +601,7 @@ func TestSpecialistBudgetAndGrokConfigDefaultsAndValidation(t *testing.T) {
 }
 
 func TestServerPathCannotShadowHealthEndpoint(t *testing.T) {
-	for _, path := range []string{"", "healthz", "/healthz"} {
+	for _, path := range []string{"", "healthz", "/healthz", "/healthz/", " /mcp ", "/mcp?x=1", "/mcp#frag", "/mcp/{bad"} {
 		cfg := Default()
 		cfg.Server.Path = path
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "server.path") {
