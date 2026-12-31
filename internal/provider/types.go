@@ -363,9 +363,12 @@ func runKeyedPool[T any](
 	for _, cand := range candidates {
 		processed++
 		if !pool.ReserveAttempt(cand.Index) {
-			// Another request owns this candidate's reservation. Do not call
-			// CancelAttempt here: that would decrement the other request's
-			// monthInFlight counter or clear its half-open probe lease.
+			// Another request owns this candidate's reservation. Release only this
+			// caller's half-open probe lease; never decrement the other request's
+			// monthInFlight counter.
+			if cand.HalfOpen {
+				pool.ReleaseProbe(cand.Index)
+			}
 			continue
 		}
 		var resp T
