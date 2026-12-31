@@ -499,6 +499,18 @@ func (p *Pool) ReleaseUnused(candidates []Candidate, fromIdx int) {
 	}
 }
 
+// ReleaseProbe releases only the half-open probe lease. It deliberately does not
+// touch monthly in-flight accounting because the caller may not own a reservation.
+func (p *Pool) ReleaseProbe(index int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.slots) {
+		return
+	}
+	p.slots[index].probeInFlight = false
+	p.slots[index].probeExpiresAt = time.Time{}
+}
+
 // CancelAttempt releases a half-open lease when a call fails due to caller cancellation
 // (not an upstream key problem).
 func (p *Pool) CancelAttempt(index int) {
