@@ -244,7 +244,7 @@ func TestDetectQueryLocale(t *testing.T) {
 		"how to install git":       "en",
 		"comment installer python": "fr",
 		"東京 天気":                    "zh",
-		"東京 の天気":                   "zh",
+		"東京 の天気":                   "ja",
 		"北京今天天气预报":                 "zh",
 		"如何安装 macOS 教程":            "mixed",
 	}
@@ -330,5 +330,45 @@ func TestForeignScriptHeuristicRequiresDominantScript(t *testing.T) {
 	}
 	if isLikelyForeignScript("中文文章提到ポケモン和설화수") {
 		t.Fatal("incidental kana/hangul must not classify a Chinese page as foreign")
+	}
+}
+
+
+func TestLocaleHeuristicsRejectAmbiguousPathsAndScripts(t *testing.T) {
+	for _, seg := range []string{"my", "ml", "hr", "is", "ca", "es", "fi", "fil"} {
+		if isKnownLocaleSegment(seg) {
+			t.Fatalf("ambiguous bare segment %q must not be treated as locale", seg)
+		}
+	}
+	for _, seg := range []string{"it-101", "cs-101", "en-101"} {
+		if isKnownLocaleSegment(seg) {
+			t.Fatalf("arbitrary numeric locale %q must be rejected", seg)
+		}
+	}
+	if !isKnownLocaleSegment("es-419") {
+		t.Fatal("registered numeric locale es-419 should remain valid")
+	}
+	if got := detectQueryLocale("東京 の天気予報"); got != "ja" {
+		t.Fatalf("Japanese query locale = %q, want ja", got)
+	}
+	if got := detectQueryLocale("中文文章提到ポケモン"); got != "ja" {
+		t.Fatalf("mixed Japanese-script query locale = %q, want ja", got)
+	}
+	if isLikelyForeignScript("中文文章包含駅和黒糖品牌名") {
+		t.Fatal("incidental Han characters must not classify Chinese content as foreign")
+	}
+	if !isLikelyForeignScript("東京都の天気予報") {
+		t.Fatal("Japanese page text must be classified as foreign")
+	}
+}
+
+func TestLocaleFilterUsesChineseContentRatherThanHanCount(t *testing.T) {
+	results := []provider.SearchResult{
+		{Title: "JP", URL: "https://example.com/ja/page", Snippet: "東京都の天気予報"},
+		{Title: "ZH", URL: "https://example.com/ja/article", Snippet: "iPhone 参数"},
+	}
+	got := filterForeignLocaleForChinese(results)
+	if len(got) != 1 || got[0].Title != "ZH" {
+		t.Fatalf("locale filter = %+v, want only Chinese page", got)
 	}
 }
