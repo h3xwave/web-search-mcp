@@ -445,13 +445,15 @@ func isLikelyForeignScript(text string) bool {
 	// Hiragana/Katakana or Hangul are stronger signals than a few Han
 	// characters shared by Japanese/Korean pages. Require a meaningful
 	// script signal, not a single brand-name glyph.
-	if kana >= 2 && (han == 0 || kana*2 >= han || hasJapaneseParticle(text)) {
+	// Do not classify a page containing both kana and Hangul as one
+	// language: mixed brand names are common in Chinese content.
+	if kana >= 2 && hangul == 0 && (han == 0 || kana*2 >= han || hasJapaneseParticle(text)) {
 		return true
 	}
-	if kana > 0 && han > 0 && hasJapaneseParticle(text) {
+	if kana > 0 && hangul == 0 && han > 0 && hasJapaneseParticle(text) {
 		return true
 	}
-	if hangul >= 2 && (han == 0 || hangul*2 >= han) {
+	if hangul >= 2 && kana == 0 && (han == 0 || hangul*2 >= han) {
 		return true
 	}
 	if cyrillic >= 4 && han == 0 {
