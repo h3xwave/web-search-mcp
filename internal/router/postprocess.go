@@ -388,7 +388,7 @@ func filterForeignLocaleForChinese(results []provider.SearchResult) []provider.S
 	kept := make([]provider.SearchResult, 0, len(results))
 	for _, res := range results {
 		_, loc := extractLocaleFromURL(res.URL)
-		if isForeignNonChineseNonEnglishLocale(loc) && countHan(res.Title+" "+res.Snippet) < 4 {
+		if isForeignNonChineseNonEnglishLocale(loc) && countHan(res.Snippet) < 4 {
 			continue
 		}
 		if loc == "" && isLikelyForeignScript(res.Title+" "+res.Snippet) {
