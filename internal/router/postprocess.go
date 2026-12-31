@@ -38,7 +38,11 @@ func postprocessSearchResponse(resp *provider.SearchResponse, hints query.Hints,
 		queryLocale = hints.Language
 	}
 	resp.Results = dedupeMultiLocaleResults(resp.Results, queryLocale)
-	if queryLocale == "zh" || queryLocale == "mixed" {
+	// Han-only queries can contain Japanese/Korean place names and are not
+	// reliable enough to discard foreign-locale pages. Require a stronger
+	// Chinese signal before applying the destructive locale filter; mixed
+	// queries already provide an explicit Chinese/Latin signal.
+	if queryLocale == "mixed" || (queryLocale == "zh" && countHan(queryText) >= 5) {
 		resp.Results = filterForeignLocaleForChinese(resp.Results)
 	}
 	resp.Results = capPerAccountAndFoldNearDuplicates(resp.Results)
