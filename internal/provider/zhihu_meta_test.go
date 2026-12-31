@@ -219,4 +219,7 @@ func TestZhihuPromoSignalsAvoidBroadFalsePositives(t *testing.T) {
 	if !hasZhihuPromoSignals("【产品描述】建议零售价 198 元，推文价 99 元，戳图加购", "") {
 		t.Fatal("explicit PR/group-buy copy was not detected")
 	}
+	if hasZhihuPromoSignals("M4 这颗芯片的性能评测", "这款产品搭载两颗芯片，性能稳定") {
+		t.Fatal("ordinary chip review was misclassified as promotion")
+	}
 }

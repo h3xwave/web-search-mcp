@@ -140,11 +140,20 @@ func TestPostprocessCleaningDoesNotRewriteCodeOrMixedProducts(t *testing.T) {
 	results := []provider.SearchResult{
 		{Title: "同一问题回答甲", URL: "https://www.zhihu.com/question/1/answer/1", Meta: "作者：张三 · 知乎回答", Snippet: "独立内容甲"},
 		{Title: "同一问题回答乙", URL: "https://www.zhihu.com/question/1/answer/2", Meta: "作者：张三 · 知乎回答", Snippet: "独立内容乙"},
+		{Title: "唇膜榜单", URL: "https://www.jd.com/phb/mask", Snippet: "唇膜可作口红打底，适合干燥唇部"},
 	}
 	resp := &provider.SearchResponse{Results: results}
 	postprocessSearchResponse(resp, query.Hints{Language: "zh"}, "润唇膏 口红 对比")
-	if len(resp.Results) != 2 {
+	if len(resp.Results) != 3 {
 		t.Fatalf("mixed product query should not drop valid results: %+v", resp.Results)
+	}
+	if cleanResultSnippet("AI生成图片说明正文") != "AI生成图片说明正文" {
+		t.Fatal("normal AI-generated image prose was removed")
+	}
+	gov := provider.SearchResult{URL: "https://www.gov.cn/news"}
+	tagSourceTypeMeta(&gov)
+	if !strings.Contains(gov.Meta, "政府/公共机构") {
+		t.Fatalf("root gov.cn label missing: %q", gov.Meta)
 	}
 }
 

@@ -429,9 +429,6 @@ func hasZhihuPromoSignals(title, snippet string) bool {
 	if strings.Contains(combined, "0.00001%") && containsAnyPromoSignal(combined, "提升", "除菌", "抑菌", "净化") {
 		return true
 	}
-	if strings.Contains(combined, "颗芯片") && containsAnyPromoSignal(combined, "产品", "电机", "性能", "宫菱") {
-		return true
-	}
 	return false
 }
 

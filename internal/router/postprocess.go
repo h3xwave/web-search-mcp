@@ -18,8 +18,8 @@ const (
 var (
 	dupProtoRe        = regexp.MustCompile(`(?i)https?://(https?://)`)
 	escapedTildeRe    = regexp.MustCompile(`\\(~)`)
-	originalHeadRe    = regexp.MustCompile(`(?m)^\s*#{1,6}\s*(?:原标题|原標題)\s*[:：]?\s*`)
-	listMarkerRe      = regexp.MustCompile(`(?m)^\s*l\s+([\p{Han}])`)
+	originalHeadRe    = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]*(?:原标题|原標題)[ \t]*[:：]?[ \t]*`)
+	listMarkerRe      = regexp.MustCompile(`(?m)^[ \t]*l[ \t]+([\p{Han}])`)
 	sohuArticleRe     = regexp.MustCompile(`^/a/\d+_(\d+)`)
 	localeSegRe       = regexp.MustCompile(`(?i)^[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|[0-9]{3}))*$`)
 	dedupTextReplacer = strings.NewReplacer(
@@ -127,7 +127,7 @@ func isBoilerplateFooterLine(line string) bool {
 
 func isImageCaptionLine(line string) bool {
 	line = strings.TrimSpace(line)
-	return strings.HasPrefix(line, "AI生成图") ||
+	return line == "AI生成图" || strings.HasPrefix(line, "AI生成图：") || strings.HasPrefix(line, "AI生成图 ") ||
 		(strings.Contains(line, "人民日报健康客户端图") && strings.Contains(line, "摄"))
 }
 
@@ -157,7 +157,7 @@ func tagSourceTypeMeta(res *provider.SearchResult) {
 	if err != nil {
 		return
 	}
-	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 	path := strings.ToLower(u.Path)
 	label := ""
 	switch {
@@ -187,7 +187,7 @@ func filterObviousProductMismatches(results []provider.SearchResult, queryText s
 	for _, res := range results {
 		u, _ := url.Parse(res.URL)
 		text := strings.ToLower(res.Title + " " + res.Snippet)
-		if strings.Contains(text, "口红") && !strings.Contains(strings.ToLower(res.Snippet), "润唇") && u != nil && strings.Contains(strings.ToLower(u.Path), "/phb/") {
+		if strings.Contains(text, "口红") && !strings.Contains(strings.ToLower(res.Snippet), "润唇") && !strings.Contains(strings.ToLower(res.Snippet), "唇膜") && !strings.Contains(strings.ToLower(res.Snippet), "护唇") && u != nil && strings.Contains(strings.ToLower(u.Path), "/phb/") {
 			continue
 		}
 		out = append(out, res)
@@ -773,14 +773,17 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 		}
 		titleKey := normalizeDedupText(res.Title)
 		host := resultHost(res)
-		if len([]rune(titleKey)) >= 8 {
-			if previousHost, exists := seenTitles[titleKey]; exists && previousHost != "" && host != "" && previousHost != host {
-				continue
-			}
-		}
 		prefixKey := normalizeDedupText(res.Snippet)
 		if len([]rune(prefixKey)) > 100 {
 			prefixKey = string([]rune(prefixKey)[:100])
+		}
+		if len([]rune(titleKey)) >= 8 {
+			if previousHost, exists := seenTitles[titleKey]; exists && previousHost != "" && host != "" && previousHost != host {
+				previousPrefix := seenPrefixes["title:"+titleKey]
+				if !sameDedupPrefix(previousPrefix, prefixKey) {
+					continue
+				}
+			}
 		}
 		if len([]rune(prefixKey)) >= 40 {
 			if previousHost, exists := seenPrefixes[prefixKey]; exists && previousHost != "" && host != "" && previousHost != host {
@@ -803,10 +806,11 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 		if acct != "" {
 			accountCount[acct]++
 		}
-		if len([]rune(titleKey)) >= 8 {
+		if host != "" && len([]rune(titleKey)) >= 8 {
 			seenTitles[titleKey] = host
+			seenPrefixes["title:"+titleKey] = prefixKey
 		}
-		if len([]rune(prefixKey)) >= 40 {
+		if host != "" && len([]rune(prefixKey)) >= 40 {
 			seenPrefixes[prefixKey] = host
 		}
 		kept = append(kept, res)
@@ -816,6 +820,22 @@ func capPerAccountAndFoldNearDuplicates(results []provider.SearchResult) []provi
 		return results
 	}
 	return kept
+}
+
+func sameDedupPrefix(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ar := []rune(a)
+	br := []rune(b)
+	n := 80
+	if len(ar) < n {
+		n = len(ar)
+	}
+	if len(br) < n {
+		n = len(br)
+	}
+	return n >= 40 && string(ar[:n]) == string(br[:n])
 }
 
 func normalizeDedupText(text string) string {
